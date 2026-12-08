@@ -113,7 +113,7 @@ def _wra_rows(over=None):
         "dbo.CurtailmentConstraints": [["0"]],
         "LEFT JOIN dbo.Elements el": [["0"]],
         "IsFromPostCFD=1": [["0"]],
-        "dbo.WROutputs": [["1", "0"]],
+        "dbo.WROutputs": [["1", "0", "0", "0"]],
     }
     rows.update(over or {})
     return rows
@@ -469,6 +469,34 @@ class TestCfdPreflight(unittest.TestCase):
         self.assertEqual(receipt["exitCode"], 5)
         self.assertTrue(_check(receipt, "cfd_input_files_residual")["ok"])
 
+    def test_retry_mode_downgrades_residual_inputs(self):
+        """2026-12-08 失败重发：库面已证明 failed 的对象，CFDInputFiles 残留告警放行。
+
+        依据（IL 实测）：新宿主进程 Add → PrepareCFD → TryCleanFiles 清理文件关联
+        并删盘文件；同一进程手工复位后重发才会 EF Attach 重复主键（59157）。
+        """
+        subject = msh.cfd_preflight(
+            FakeDB(_cfd_rows({"FROM dbo.CFDInputFiles": [["3"]]})).query,
+            DB_NAME, CASE_ID, COMP_ID, apply=True,
+            allow_residual_inputs=True)
+        self.assertTrue(subject["ok"], subject["checks"])
+        check = _check({"preflight": {"checks": subject["checks"]}},
+                       "cfd_input_files_residual")
+        self.assertTrue(check["ok"])
+        self.assertIn("重发模式", check["detail"])
+        self.assertTrue(any("CFDInputFiles 残留" in text
+                            for text in subject["warnings"]), subject["warnings"])
+
+    def test_retry_mode_never_relaxes_result_files_redline(self):
+        # 红线 10d 不因重发模式放宽：已有结果文件的 CFD 一律拒绝。
+        subject = msh.cfd_preflight(
+            FakeDB(_cfd_rows({"FROM dbo.CFDOutputs": [["1", "2"]]})).query,
+            DB_NAME, CASE_ID, COMP_ID, apply=True,
+            allow_residual_inputs=True)
+        self.assertFalse(subject["ok"])
+        self.assertFalse(_check({"preflight": {"checks": subject["checks"]}},
+                                "cfd_result_files")["ok"])
+
     def test_happy_path_report_values(self):
         receipt, db = _run(msh.KIND_CFD, _cfd_rows(), mode=msh.MODE_DRY_RUN)
         self.assertTrue(receipt["preflight"]["ok"])
@@ -650,14 +678,14 @@ class TestWraPreflightFailures(unittest.TestCase):
         self.assertFalse(_check(receipt, "no_postcfd_entry_elements")["ok"])
 
     def test_wr_outputs_row_missing(self):
-        receipt, _ = _run(msh.KIND_WRA, _wra_rows({"dbo.WROutputs": [["0", "NO_ROW"]]}),
+        receipt, _ = _run(msh.KIND_WRA, _wra_rows({"dbo.WROutputs": [["0", "NO_ROW", "0", "0"]]}),
                           mode=msh.MODE_APPLY, host_cmd=self.SENTINEL,
                           waiter=_fake_waiter())
         self._assert_no_host(receipt)
         self.assertFalse(_check(receipt, "wr_outputs_row")["ok"])
 
     def test_wra_apply_with_existing_results(self):
-        receipt, _ = _run(msh.KIND_WRA, _wra_rows({"dbo.WROutputs": [["1", "2"]]}),
+        receipt, _ = _run(msh.KIND_WRA, _wra_rows({"dbo.WROutputs": [["1", "2", "0", "0"]]}),
                           mode=msh.MODE_APPLY, host_cmd=self.SENTINEL,
                           waiter=_fake_waiter())
         self._assert_no_host(receipt)
@@ -665,6 +693,51 @@ class TestWraPreflightFailures(unittest.TestCase):
         self.assertFalse(check["ok"])
         self.assertIn("ExecutionStatus=2", check["detail"])
         self.assertTrue(receipt["preflight"]["alreadyHasResults"])
+
+    def _wra_preflight(self, outs_row, *, retry):
+        return msh.wra_preflight(
+            FakeDB(_wra_rows({"dbo.WROutputs": [outs_row]})).query,
+            DB_NAME, CASE_ID, "综合1", apply=True, waiter=_fake_waiter(),
+            allow_failed_rerun=retry)
+
+    def test_retry_mode_allows_failed_rerun_without_result_files(self):
+        """WROutputs=2 + ErrorCode 非空 + 无结果文件 = MUP 失败收尾形态，允许重发。
+
+        依据（IL 实测）：WRAAnalysisController.ComputationFinish 错误分支
+        set_ErrorCode + FinalStatus=6 后调用 TryCleanFiles 清结果文件。
+        """
+        subject = self._wra_preflight(["1", "2", "1", "0"], retry=True)
+        self.assertTrue(subject["ok"], subject["checks"])
+        self.assertTrue(subject["failedRerun"])
+        self.assertFalse(subject["alreadyHasResults"],
+                         "失败重发不是已有结果，批量不得归入 skipped")
+        check = _check({"preflight": {"checks": subject["checks"]}},
+                       "synthesis_results_empty")
+        self.assertTrue(check["ok"])
+        self.assertIn("重发模式", check["detail"])
+        self.assertTrue(any("上次计算已失败" in text
+                            for text in subject["warnings"]), subject["warnings"])
+
+    def test_retry_mode_refuses_when_result_files_exist(self):
+        subject = self._wra_preflight(["1", "2", "1", "2"], retry=True)
+        self.assertFalse(subject["ok"])
+        self.assertFalse(subject["failedRerun"])
+        check = _check({"preflight": {"checks": subject["checks"]}},
+                       "synthesis_results_empty")
+        self.assertFalse(check["ok"])
+        self.assertIn("结果文件", check["detail"])
+
+    def test_retry_mode_refuses_status2_without_error_code(self):
+        # status=2 且 ErrorCode 空 = 真正算完；重发模式也不得放行。
+        subject = self._wra_preflight(["1", "2", "0", "0"], retry=True)
+        self.assertFalse(subject["ok"])
+        self.assertFalse(subject["failedRerun"])
+
+    def test_failed_shape_still_refused_without_retry_mode(self):
+        subject = self._wra_preflight(["1", "2", "1", "0"], retry=False)
+        self.assertFalse(subject["ok"])
+        self.assertFalse(_check({"preflight": {"checks": subject["checks"]}},
+                                "synthesis_results_empty")["ok"])
 
     def test_subject_multi_match_fails(self):
         receipt, _ = _run(msh.KIND_WRA, _wra_rows(
@@ -1068,6 +1141,63 @@ def _run_batch(subjects, *, query=None, mode=msh.MODE_APPLY, host_cmd=None,
         host_cmd=host_cmd, env_extra=merged_env,
         timeout_min=1, poll_seconds=0.1, on_event=on_event,
         cancel_check=cancel_check)
+
+
+class TestBatchRetryModeWiring(unittest.TestCase):
+    """2026-12-08 失败重发：retry_mode 只放宽预检，且必须在 receipt 留痕。"""
+
+    @staticmethod
+    def _failed_preflight(**kwargs):
+        return {"ok": False, "checks": [], "warnings": [], "case": {},
+                "subject": {}, "alreadyHasResults": False}
+
+    def test_cfd_preflight_gets_allow_residual_inputs(self):
+        seen = {}
+
+        def _pre(query, db, case, token, apply, allow_residual_inputs=False):
+            seen["allow"] = allow_residual_inputs
+            return self._failed_preflight()
+
+        with mock.patch.object(msh, "cfd_preflight", _pre):
+            receipt = msh.run_send_batch(
+                msh.KIND_CFD, db=DB_NAME, case=CASE_ID, subjects=[COMP_ID],
+                login="admin", mode=msh.MODE_APPLY,
+                query=lambda db, sql: [["0"]], retry_mode=True)
+        self.assertTrue(seen["allow"])
+        self.assertTrue(receipt["retryMode"])
+        self.assertFalse(receipt["ok"])
+
+    def test_wra_preflight_gets_allow_failed_rerun(self):
+        seen = {}
+
+        def _pre(query, db, case, token, apply, **kwargs):
+            seen.update(kwargs)
+            return self._failed_preflight()
+
+        with mock.patch.object(msh, "wra_preflight", _pre):
+            receipt = msh.run_send_batch(
+                msh.KIND_WRA, db=DB_NAME, case=CASE_ID,
+                subjects=[ANALYSIS_COMP_ID], login="admin",
+                mode=msh.MODE_APPLY, query=lambda db, sql: [["0"]],
+                retry_mode=True)
+        self.assertTrue(seen.get("allow_failed_rerun"))
+        self.assertTrue(receipt["retryMode"])
+        self.assertFalse(receipt["ok"])
+
+    def test_default_mode_keeps_flags_off_and_receipt_false(self):
+        seen = {}
+
+        def _pre(query, db, case, token, apply, allow_residual_inputs=False):
+            seen["allow"] = allow_residual_inputs
+            return self._failed_preflight()
+
+        with mock.patch.object(msh, "cfd_preflight", _pre):
+            receipt = msh.run_send_batch(
+                msh.KIND_CFD, db=DB_NAME, case=CASE_ID, subjects=[COMP_ID],
+                login="admin", mode=msh.MODE_APPLY,
+                query=lambda db, sql: [["0"]])
+        self.assertFalse(seen["allow"])
+        self.assertFalse(receipt["retryMode"])
 
 
 class TestBatchEnv(unittest.TestCase):

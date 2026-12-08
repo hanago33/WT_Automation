@@ -1604,6 +1604,30 @@ class WizardPanelHarness(unittest.TestCase):
             resume=True, resume_skip_cfd=True, resume_skip_wra=False)
         self.assertEqual(self.app.wizard_out_var.get(), tmp)
 
+    def test_resume_with_internal_dir_layout_restores_deliver_root(self):
+        """2026-12-08 文件隔离：manifest 在 `<交付目录>/_链路中间` 时，续跑要把
+        wizard_out_var 还原成交付目录，不能把 `_链路中间` 当交付目录再套一层。"""
+        from pathlib import Path
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        internal = Path(tmp) / WT_Launcher.LauncherApp.CHAIN_INTERNAL_DIRNAME
+        internal.mkdir()
+        (internal / "excel_build_manifest.json").write_text(
+            json.dumps({"compute": {"jobs": {"cfd": {"1": {}}}}}), encoding="utf-8")
+        self.app.project_work_dir = tmp
+        self.app._wizard_last_db = "MUPLocalDb_x_verify"
+        self.app._wizard_last_out_dir = str(internal)
+        self.app._wizard_last_deliver_dir = ""
+        self.app._wizard_last_allow_prod = False
+        self.app._excel_chain_running = False
+        self.app._wizard_preparing = False
+        self.app._wizard_launch_chain = MagicMock()
+        self.app._wizard_resume_after_failure()
+        self.assertEqual(self.app.wizard_out_var.get(), tmp)
+        self.app._wizard_launch_chain.assert_called_once()
+        self.assertTrue(self.app._wizard_launch_chain.call_args.kwargs["resume_skip_cfd"])
+
     def test_resume_without_previous_run_prompts_and_does_not_start(self):
         self.app._wizard_last_db = ""
         self.app._wizard_launch_chain = MagicMock()
@@ -1762,6 +1786,33 @@ class WizardPanelHarness(unittest.TestCase):
                 lambda message, tag=None: None)
         self.assertEqual(code, 0)
         self.assertTrue(run.call_args.kwargs["allow_prod"])
+
+    def test_chain_worker_forwards_export_output_dir_as_deliver_dir(self):
+        """2026-12-08 文件隔离：生成工作簿时导出行 output-dir 固定为交付目录，
+        与 run_chain 的链路中间件目录（out_dir）分开，避免与 m1/m4/m10 混放。"""
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        xlsx = os.path.join(tmp, "_链路中间", "book.xlsx")
+        os.makedirs(os.path.dirname(xlsx))
+        with open(xlsx, "wb") as stream:
+            stream.write(b"x")
+        deliver = os.path.join(tmp, "04-WT输出")
+        os.makedirs(deliver)
+        fill_result = MagicMock(ok=True, warnings=[], missing=[], errors=[],
+                                rows={}, workbook_path=xlsx)
+        with patch("mup_project_excel_fill.build_workbook",
+                   return_value=fill_result) as build, \
+                patch("mup_excel_build.run_chain",
+                      return_value={"ok": True, "steps": []}):
+            code, _manifest = self.app._excel_chain_worker(
+                {"xlsx": xlsx, "mode": "build", "db": "MUPLocalDb_x_verify",
+                 "out_dir": os.path.dirname(xlsx), "deliver_dir": deliver,
+                 "work_dir": tmp, "template": os.path.join(tmp, "t.xlsx"),
+                 "apply": False, "send_synthesis": True},
+                lambda message, tag=None: None)
+        self.assertEqual(code, 0)
+        overrides = build.call_args.kwargs["overrides"]
+        self.assertEqual(overrides["export_output_dir"], deliver)
 
     def test_copy_db_build_refuses_production_name(self):
         ok, message = WT_Launcher.LauncherApp._copy_db_build("MUPLocalDb")

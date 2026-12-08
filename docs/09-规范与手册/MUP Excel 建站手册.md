@@ -9,6 +9,8 @@
 > §2 链序、§3 红线），依据内网全链在第 11 步被「CFD 没有结果」拦死的实测。
 > 2026-12-01 增补：自动导出综合1–3（`products` 列、§5.13）、跳过等待综合4 Mapping
 > （`--skip-mapping-wait`、§5.9.1）、TI/TISD 缺失降级提示、结果下载 FTP 直连兜底。
+> 2026-12-08 增补：发送失败重发兜底（`--send-retry-max/--send-retry-backoff-seconds`、
+> §5.9.1）、交付物与链路中间件分目录（`<交付目录>/_链路中间`、§5.13）。
 
 ## 1. 它是什么、不是什么
 
@@ -1178,6 +1180,34 @@ element（建点元素） → mapping（建绘图，挂默认配置） → confi
   `terminal_failure` 这种词；`receipt.dispatched` 才是「作业真的派发过」的判据
   （`sent` 只是本批清单，被 TLS 闸门拦下时它非空但什么都没提交）。
 
+**失败重发兜底（`--send-retry-max` / `--send-retry-backoff-seconds`，2026-12-08）**
+
+日常任务里个别 CFD/综合会因集群资源不足失败（其余对象算完）。链内兜底：
+
+1. **每轮尝试后都做 DB 复核**（`mup_compute_wait once=True`）。只有复核为 `failed`
+   的对象进入重发名单；`done`（跳过）、`cancelled`（可能来自用户/集群取消，
+   `1000#Cancelled` 不含原因）、`running`/`pending`（可能还在排队）、`gaps`
+   （status=2 但结果族不全）与 `unknown` 一律不重发。
+2. **重发名单只来自库面事实**。综合的复核目标 id 是 `WRAAnalysis.Id`，发送主体是
+   `ComputationObject.Id`：按 `manifest.compute.synthesisIds` 与计划的 `analysis_id`
+   反查；反查不到记 `subjectsUnresolved`，只告警、不猜、不发。
+3. **重发模式只放宽预检，不放宽红线**：第 2+ 次尝试带 `retry_mode`，允许
+   ① CFD 残留 `CFDInputFiles` 关联（新宿主进程的 `PrepareCFD → TryCleanFiles`
+   会清理文件关联并删盘文件后再执行；同一进程手工复位后重发才会 EF Attach
+   重复主键）；② 综合 `WROutputs=2 + ErrorCode 非空 + WRAnalysisResultFiles=0`
+   （MUP `ComputationFinish` 失败收尾形态）。**有结果文件的对象仍按红线 10d 拒绝**；
+   status=2 且 ErrorCode 为空视为算完，拒绝重发。
+4. **有界**：`--send-retry-max`（缺省 1，0=关闭）限重发次数，每次前退避
+   `--send-retry-backoff-seconds`（缺省 300 秒；等待期间响应「停止」，用户停止不重发）。
+   总尝试次数 = 1 + N；`--send-timeout-min` 是**每次尝试**的等待上限。
+5. **证据**：每次尝试各一条 `step.calls[]`（`attempt`、`retryMode`、`subjects`、
+   `subjectsStatus`、`verify`），作业号按对象合并进 `compute.jobs`（不覆盖旧作业号）；
+   `manifest.compute.retry` 记录本轮策略。仍失败时 `step.reason` 写出
+   「累计尝试 N 次」与仍未完成/无法归属的对象。
+6. 预检失败（一个对象都没派发）不重发：没有库面失败事实，重试只会撞同一道预检；
+   TLS 闸门/配置错误同理。Mapping 后台通道（`--skip-mapping-wait`）仍是
+   **尽力而为**，不在本兜底内。
+
 **可视化与日志**
 
 - 计算状态卡（向导第 3 步）实时显示逐对象状态：宿主事件 → `wt_gate_state`
@@ -1604,7 +1634,7 @@ W32 软降级是另一条判据，不能拿它豁免限功率缺规则。receipt
 | `case` | str | | CaseGUID 或站点名（身份链令牌，优先于 `site`）；站点名在本链 `--db` 的只读通道里解析（2026-12-02 起与建站同库，不再只看 LocalDB） |
 | `site` | str | | `case` 缺省时的令牌；再缺省走 `default_site` |
 | `synthesis` | int | ✔ | `{CaseGUID}_synthesis_{n}.wrp` 的 `n`；自动行按 `name` 绑定本链实际综合号（见下） |
-| `output-dir` | path | ✔ | 所选产物 + manifest 落盘目录（生成器自动行=<项目>/04-WT输出） |
+| `output-dir` | path | ✔ | 所选产物 + manifest 落盘目录（生成器自动行=**交付目录**：GUI 全链为 `<交付目录>` 根；manifest/计划/回滚/work dirs/发送回执/导出 fetch+journal 在 `<交付目录>/_链路中间`，§5.13.1） |
 | `name` | str | | 输出文件名前缀；不允许路径分隔符、冒号（含盘符）、Windows 非法字符（`* ? " < > |`）、控制字符或首尾空白。同目录多行必须唯一（manifest 用它命名） |
 | `products` | str | | 逗号分隔的产物：`excel,iec,frequency,turbulence,production`；留空=旧语义五件套全导出。自动行按综合号显式写：综合1=`excel,iec,turbulence,frequency`，综合2/3=`excel,iec`。`iec` 依赖 `excel`（IEC 总结与总表同一轮生成） |
 | `context` | path | | ExportContext JSON；缺省尝试从 LocalDB 构建 |
@@ -1613,7 +1643,7 @@ W32 软降级是另一条判据，不能拿它豁免限功率缺规则。receipt
 | `sent-at` | str | | 综合发送时间（ISO-8601 或 epoch 秒）。给了才评估 freshness 门（.wrp 太旧即 failed）；留空=不评估，manifest 记 `freshness gate not evaluated` |
 | `wait-synthesis-timeout-min` | float | | apply 时在**导出前**等待该 Case 下 `synthesis` 号对应的综合算完，最长 N 分钟；留空/非正数 = 不等（旧行为）。超时/失败/取消均停链，并在 `step.waits` 给出状态与 ErrorCode |
 | `wait-synthesis-poll-seconds` | int | | 等待综合的轮询间隔秒（默认 30，最小 1）；只读 SELECT |
-| `server-result` | bool | | `true`=综合结果字节只在服务器库的 FTP vault：导出前先用宿主 fetch 模式把该综合的 `.wrp` 下载到 `<output-dir>/_server_fetch/run-<run_id>/order-<n>`（每行独立目录；只读；大小/MD5 复核）再解析；缺省 `false`=读本地 vault。vault 地址/凭据只走连接配置环境变量，不写进工作簿 |
+| `server-result` | bool | | `true`=综合结果字节只在服务器库的 FTP vault：导出前先用宿主 fetch 模式把该综合的 `.wrp` 下载到 `<out-dir>/_server_fetch/run-<run_id>/order-<n>`（链路中间件目录；无 `--out-dir` 的旧调用回落到 `<output-dir>`；每行独立目录；只读；大小/MD5 复核）再解析；缺省 `false`=读本地 vault。vault 地址/凭据只走连接配置环境变量，不写进工作簿 |
 
 **自动导出行（2026-12-01）**：`mup_project_excel_fill` 在标准版式综合页生成后，自动写
 综合 1–3 的 `export-result` 行（第 4 条 `-Mapping` 不写）：
@@ -1678,12 +1708,29 @@ manifest 分开记 `products`（本次实际交付）、`requested_products`（�
 
 > Mapping 的风速云图（`.kmz`）不在离线导出范围，只能走 MUP GUI 的「导出 Google Earth」。
 
+**5.13.1 交付物与链路中间件分目录（2026-12-08）**
+
+GUI 全链（向导「保存位置」=交付目录，缺省 `<项目>/04-WT输出`）把两类文件分开：
+
+- **交付目录根**：综合结果 m1/m4/m10（`.wrp`）、导出 Excel/IEC/湍流/频率等最终产物；
+- **`<交付目录>/_链路中间`**：本次生成的工作簿、`excel_build_manifest.json`、
+  各步 plan/rollback、work dirs、发送回执、导出 `apply/export-*/files_journal-*.json`
+  与 `_server_fetch`。
+
+向导的续跑/「打开输出目录」用交付目录；续跑直接从 `_链路中间` 读 manifest
+（旧运行 manifest 在产物目录根时仍兼容）。副本库的本地 vault 仍在交付目录根
+（MUP 读取面，续跑按大小/MD5 skip 沿用）。
+
+CLI 调用方自己给 `--out-dir` 与导出行 `output-dir`：两者**相同**时，导出预检会给出
+`file-isolation` 提示（不拦链，但明说中间件会和交付物混放），请把导出行指向独立交付目录，
+或把 `--out-dir` 指到中间件目录。
+
 **服务器结果（`server-result=true`，内网）**：结果字节在服务器库的 FTP vault 时，
 导出通道按 `case`（CaseGUID）+ `synthesis` 只读解析 `WRAAnalysis.Id`，再查
 `WRAnalysisResultFiles × Files`；apply 时拉起 `MupSendHost.exe` 的 `MUP_SEND_KIND=fetch`
-把 `.wrp` 落到 `<output-dir>/_server_fetch/run-<run_id>/order-<n>`（每行独立目录，避免同目录多条导出行互相覆盖回执/日志；通道内部 `overwrite=True`），
+把 `.wrp` 落到 `<out-dir>/_server_fetch/run-<run_id>/order-<n>`（链路中间件目录；无 `--out-dir` 时回落到 `<output-dir>`；每行独立目录，避免同目录多条导出行互相覆盖回执/日志；通道内部 `overwrite=True`），
 逐文件复核大小与 `Files.Hash`（16 字节 MD5）后才调用 `export_case(wrp_path=...)`。
-`<output-dir>/_server_fetch/run-<run_id>/order-<n>/fetch_receipt.json` 保留逐文件证据，manifest 的 `calls[].fetch` 记摘要。
+`<out-dir>/_server_fetch/run-<run_id>/order-<n>/fetch_receipt.json` 保留逐文件证据，manifest 的 `calls[].fetch` 记摘要。
 `mup_result_fetch` 的通道可选 `auto|host|ftp`（CLI `--transport`）：`auto`（缺省）先用宿主，
 宿主失败/未回传全部文件时自动改走 Python `ftp` 直连（`mup_ftp_vault`，TYPE I），
 下载后仍按库 `Size`/`Hash` 复核——这是内网宿主 `Resolve` 对真实 `.wrp` 报 550 时的兜底。

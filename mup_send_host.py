@@ -563,13 +563,22 @@ def _prepare_host_cmd(host_cmd, host_exe, receipt, warnings):
 # ---------------------------------------------------------------------------
 # CFD 预检（全只读）
 # ---------------------------------------------------------------------------
-def cfd_preflight(query, db, case_token, subject_token, apply):
+def cfd_preflight(query, db, case_token, subject_token, apply,
+                  allow_residual_inputs=False):
     """CFD 重算发送前置：subject 必须是本 Case 的 DASCFDObject、DataContainer
     存在、CFDOutputs 恰 1 行；``--apply`` 时 ``CFDResultFiles`` 必须为 0
     （红线 10d）；无结果但有 ``CFDInputFiles`` 关联行 ⇒ 复位残留，拒绝重发。
     返回 frame：
 
     ``{"ok", "checks", "warnings", "case", "subject", "alreadyHasResults"}``
+
+    ``allow_residual_inputs``（重发模式，2026-12-08）：失败重发只针对库面证明
+    ``failed`` 的对象。失败收尾时 MUP 自己的 ``ExecutionEndedCallback`` 会清理
+    结果文件，但可能留下 ``CFDInputFiles`` 关联行；上一轮同一宿主进程里手工复位
+    后重发会 EF Attach 重复主键（内网待办A 59157 前），而**新宿主进程** Add 会
+    重新走 ``DASController.PrepareCFD`` → ``TryCleanFiles``（IL 实测：清理
+    ComputationObject.Files 并删盘文件）后再执行。因此重发模式把该残留降级为
+    告警而不是拦下；结果文件（红线 10d）照旧拒绝。
     """
     checks = []
     warnings = []
@@ -661,12 +670,23 @@ def cfd_preflight(query, db, case_token, subject_token, apply):
                             ).format(cfd=mup_compute_wait._lit(cfd_id)))
                             input_files = int(ins[0][0]) if ins else -1
                             residual = (not already) and input_files > 0
-                            checks.append(_chk(
-                                "cfd_input_files_residual", not residual, input_files,
-                                ("存在 {} 行 CFDInputFiles 残留（输出已复位但输入关联未清）；"
-                                 "重发会 EF Attach 重复主键（内网待办A 59157 前根因）。"
-                                 "先按红线清理该 CFD 的输入文件关联行").format(input_files)
-                                if residual else ""))
+                            if residual and allow_residual_inputs:
+                                warnings.append(
+                                    "CFD {} 有 {} 行 CFDInputFiles 残留：重发模式允许继续；"
+                                    "新宿主进程的 Add 会在 PrepareCFD 里清理文件关联"
+                                    "（TryCleanFiles）后重新执行".format(
+                                        str(subject_info.get("compId") or token),
+                                        input_files))
+                                checks.append(_chk(
+                                    "cfd_input_files_residual", True, input_files,
+                                    "重发模式：残留输入关联随 Add 的 TryCleanFiles 清理"))
+                            else:
+                                checks.append(_chk(
+                                    "cfd_input_files_residual", not residual, input_files,
+                                    ("存在 {} 行 CFDInputFiles 残留（输出已复位但输入关联未清）；"
+                                     "重发会 EF Attach 重复主键（内网待办A 59157 前根因）。"
+                                     "先按红线清理该 CFD 的输入文件关联行").format(input_files)
+                                    if residual else ""))
                         except Exception as exc:  # noqa: BLE001
                             checks.append(_chk("cfd_input_files_residual", False, "",
                                                "读库失败: {}".format(exc)))
@@ -717,13 +737,21 @@ def _wra_subject_where(subject_token):
 def wra_preflight(query, db, case_token, subject_token, apply, waiter=None,
                   timeout_seconds=mup_compute_wait.DEFAULT_TIMEOUT_SECONDS,
                   poll_seconds=mup_compute_wait.DEFAULT_POLL_SECONDS,
-                  allow_gaps=False, wait_once=False):
+                  allow_gaps=False, wait_once=False,
+                  allow_failed_rerun=False):
     """综合发送前置：解析 case/subject → 只读检查（参数/CFD 链接/限功率/
     综合号/元素/气象装配/输出行）→ WROutputs 恰 1 行 + apply 结果为空
     → 等 CFD 算完（fail-closed）。
 
     ``wait_once=True``：CFD 等待只做一次快照盘点、不轮询。dry-run/nosubmit
     默认用它（不让只读检查卡住几小时）；apply 必须完整等待。
+
+    ``allow_failed_rerun``（重发模式，2026-12-08）：MUP 的失败收尾把
+    ``WROutputs.ExecutionStatus`` 写成 2 且 ``ErrorCode`` 非空（``ComputationFinish``
+    IL：错误分支 set_ErrorCode + FinalStatus=6 + TryCleanFiles）。这既不是「已有
+    结果」，也不能按普通 apply 语义放行。重发模式只在**库面证明失败且没有结果
+    文件**（``WRAnalysisResultFiles`` 为 0）时放行；另有结果文件或 ErrorCode 为空
+    的 status=2 仍按红线拒绝。
 
     返回 frame 同 ``cfd_preflight``，另含 ``cfdIds``（WRAAnalysis_CFDs 链接，
     即 ComputationObject.Id 身份，供等待器与 receipt）。
@@ -734,6 +762,7 @@ def wra_preflight(query, db, case_token, subject_token, apply, waiter=None,
     subject_info = {"analysisId": None, "compId": None, "name": "",
                     "synthesisNumber": None, "direction": None, "stability": None}
     already = None
+    failed_rerun = False
     cfd_ids = []
     case_id = None
     p_curt = "UNKNOWN"
@@ -1118,23 +1147,51 @@ def wra_preflight(query, db, case_token, subject_token, apply, waiter=None,
             _fail("no_postcfd_entry_elements", "", "读库失败: {}".format(exc))
         # ---- WROutputs 恰 1 行；apply 时综合结果为空 ----
         # 判据只用 WROutputs.ExecutionStatus（不用 PostCFDOutputs.ExecutionStatus）。
+        # 重发模式还要两条只读事实：ErrorCode（失败收尾的非空标记）与
+        # WRAnalysisResultFiles 行数（有结果文件就不许重发）。
         try:
             outs = query(db, (
                 "SELECT "
                 "(SELECT COUNT(*) FROM dbo.WROutputs WHERE WRAnalysis_Id={a}), "
                 "ISNULL((SELECT CASE WHEN ExecutionStatus IS NULL THEN 'NULL' "
                 "ELSE CONVERT(nvarchar(4), ExecutionStatus) END "
-                "FROM dbo.WROutputs WHERE WRAnalysis_Id={a}), 'NO_ROW');"
+                "FROM dbo.WROutputs WHERE WRAnalysis_Id={a}), 'NO_ROW'), "
+                "ISNULL((SELECT CASE WHEN NULLIF(LTRIM(RTRIM(ErrorCode)), '') IS NULL "
+                "THEN '0' ELSE '1' END "
+                "FROM dbo.WROutputs WHERE WRAnalysis_Id={a}), '0'), "
+                "(SELECT COUNT(*) FROM dbo.WRAnalysisResultFiles WHERE WRId={a});"
             ).format(a=lit_a))
-            o_count, o_status = (str(outs[0][i]).strip() for i in range(2)) if outs \
-                else ("0", "NO_ROW")
+            o_count, o_status, o_error, o_files = (
+                str(outs[0][i]).strip() for i in range(4)) if outs \
+                else ("0", "NO_ROW", "0", "0")
             checks.append(_chk("wr_outputs_row", o_count == "1", o_count,
                                "" if o_count == "1" else
                                "WROutputs 应恰 1 行"))
             already = o_status == "2"
-            if apply and already:
-                checks.append(_chk("synthesis_results_empty", False, o_status,
-                                   "ExecutionStatus=2：已有综合结果，不允许重发"))
+            error_flag = o_error == "1"
+            try:
+                files_count = int(o_files)
+            except (TypeError, ValueError):
+                files_count = -1
+            failed_rerun = bool(allow_failed_rerun and already and error_flag
+                                and files_count == 0)
+            if apply and already and not failed_rerun:
+                checks.append(_chk(
+                    "synthesis_results_empty", False, o_status,
+                    ("ExecutionStatus=2 且已有 {} 个结果文件，不允许重发（红线）".format(
+                        files_count) if files_count != 0 else
+                     "ExecutionStatus=2 且 ErrorCode 为空：视为已有结果，不允许重发"
+                     "（确属失败请确认 ErrorCode 已写回；重发需要库面证明失败）")))
+            elif failed_rerun:
+                warnings.append(
+                    "综合 {} 上次计算已失败（ExecutionStatus=2 且 ErrorCode 非空、"
+                    "无结果文件）：重发模式允许重新发送".format(
+                        subject_info.get("analysisId") or subject_token or ""))
+                checks.append(_chk(
+                    "synthesis_results_empty", True, o_status,
+                    "重发模式：上次失败且无结果文件，允许重发"))
+                # 失败重发不是「已有结果」：run_send_batch 不得把它归入 skipped。
+                already = False
             else:
                 checks.append(_chk("synthesis_results_empty", True, o_status,
                                    "已有结果" if already else ""))
@@ -1172,6 +1229,7 @@ def wra_preflight(query, db, case_token, subject_token, apply, waiter=None,
     return {"ok": ok, "checks": checks, "warnings": warnings,
             "case": case_info, "subject": subject_info,
             "alreadyHasResults": already, "cfdIds": cfd_ids,
+            "failedRerun": bool(failed_rerun),
             "enabled": {"curtailment": p_curt == "1",
                         "largePark": p_large == "1"}}
 
@@ -1552,7 +1610,8 @@ def run_send_batch(kind, *, db, case, subjects, login, mode=MODE_APPLY,
                    wait_cfds=None,
                    process_grace_sec=PROCESS_GRACE_SECONDS, insecure_tls=False,
                    mup_dir=None, settings=None, log_path=None, events_path=None,
-                   on_event=None, cancel_check=None, priority=DEFAULT_SEND_PRIORITY):
+                   on_event=None, cancel_check=None, priority=DEFAULT_SEND_PRIORITY,
+                   retry_mode=False):
     """批量发送：逐个只读预检 → 一个宿主进程 → 每个对象恰好一次 ``Add``。
 
     与单个 ``run_send`` 的区别只在宿主调用方式：所有对象在同一进程里注册，
@@ -1568,6 +1627,10 @@ def run_send_batch(kind, *, db, case, subjects, login, mode=MODE_APPLY,
     此时 receipt 记 ``cancelled=True`` / ``exitCode=None`` / ``reason="cancelled_by_user"``
     / ``ok=False``，但 ``dispatched`` 保持 True（进程确实拉起过）——已提交的 HPC
     作业可能仍在集群运行，调用方不得据此回滚。已产生的事件照常解析。
+    ``retry_mode``（2026-12-08 失败重发）：只由链内兜底循环给出，且只传库面已证明
+    ``failed`` 的对象。它放宽两处**预检**（CFDInputFiles 残留告警化；综合
+    WROutputs=2+ErrorCode 非空且无结果文件时允许重发），不改变宿主 Add 语义，
+    也不放宽红线 10d（有结果文件的对象仍拒绝）。
     """
     if kind not in (KIND_CFD, KIND_WRA):
         raise ValueError("kind 必须是 {} / {}".format(KIND_CFD, KIND_WRA))
@@ -1601,7 +1664,8 @@ def run_send_batch(kind, *, db, case, subjects, login, mode=MODE_APPLY,
     case_info = None
     for token in tokens:
         if kind == KIND_CFD:
-            pre = cfd_preflight(query, db, case, token, apply=apply_mode)
+            pre = cfd_preflight(query, db, case, token, apply=apply_mode,
+                                allow_residual_inputs=bool(retry_mode))
         else:
             wait_once = False if apply_mode else (
                 True if wait_cfds is None else not bool(wait_cfds))
@@ -1609,7 +1673,8 @@ def run_send_batch(kind, *, db, case, subjects, login, mode=MODE_APPLY,
                 query, db, case, token, apply=apply_mode, waiter=waiter,
                 timeout_seconds=max(0.0, float(timeout_min)) * 60.0,
                 poll_seconds=poll_seconds, allow_gaps=allow_gaps,
-                wait_once=wait_once)
+                wait_once=wait_once,
+                allow_failed_rerun=bool(retry_mode))
         warnings.extend(pre["warnings"])
         if case_info is None:
             case_info = pre["case"]
@@ -1617,6 +1682,7 @@ def run_send_batch(kind, *, db, case, subjects, login, mode=MODE_APPLY,
             "subject": token,
             "ok": bool(pre["ok"]),
             "alreadyHasResults": bool(pre.get("alreadyHasResults")),
+            "failedRerun": bool(pre.get("failedRerun")),
             "enabled": dict(pre.get("enabled") or {}),
             "checks": pre["checks"],
             "subjectInfo": pre.get("subject"),
@@ -1649,6 +1715,7 @@ def run_send_batch(kind, *, db, case, subjects, login, mode=MODE_APPLY,
                 "warnings": warnings,
                 "redacted": True,
                 "priority": priority_value,
+                "retryMode": bool(retry_mode),
             }
             return redact_value(receipt, [])
 
@@ -1675,6 +1742,7 @@ def run_send_batch(kind, *, db, case, subjects, login, mode=MODE_APPLY,
         "warnings": warnings,
         "redacted": True,
         "priority": priority_value,
+        "retryMode": bool(retry_mode),
     }
 
     if not send_tokens:

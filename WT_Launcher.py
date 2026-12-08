@@ -10725,8 +10725,24 @@ class LauncherApp:
             self._datalayer_dlg("showerror", "全链构建",
                                 "模板工作簿不存在：{}".format(template))
             return
-        out_dir = str(self.wizard_out_var.get() or "").strip() or \
-            self._excel_chain_default_out_dir(work_dir, stamp)
+        deliver_dir = str(self.wizard_out_var.get() or "").strip() or \
+            os.path.join(work_dir, "04-WT输出")
+        # 文件隔离（2026-12-08 用户口径）：交付物（综合 m1/m4/m10、导出 Excel 等）
+        # 留在交付目录根；manifest/plan/rollback/work dirs/发送回执/导出 fetch 与
+        # journal 全部进 `<交付目录>/_链路中间`，避免两类文件混放。
+        out_dir = self._excel_chain_internal_dir(deliver_dir)
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+        except OSError as exc:
+            self._wizard_set_busy(False)
+            self._wizard_set_progress_indeterminate(False)
+            self._wizard_set_status("链路中间件目录不可用。", "danger")
+            self._datalayer_dlg(
+                "showerror", "全链构建",
+                ("无法创建链路中间件目录（manifest/计划/回滚/导出 fetch 都要落这里）：\n"
+                 "{}\n\n原因：{}\n\n交付物目录：{}\n\n本次没有写任何东西。").format(
+                     out_dir, exc, deliver_dir))
+            return
         if allow_prod:
             # 主库场景：文件必须落在 MUP 实际读取的生产 vault；产物目录下的副本 vault
             # 是错的（MUP 读不到）。留空时用 MUP_PROD_VAULT_ROOT / 内容启发式解析。
@@ -10755,16 +10771,20 @@ class LauncherApp:
                 return
         else:
             # 副本库同样允许 FTP vault（内网只有一个 FTP，副本库测试也写它）；
-            # 空值仍回落到产物目录下的本地副本 vault。
+            # 空值仍回落到交付目录下的本地副本 vault（vault 是 MUP 读取面，
+            # 放交付目录根保持旧路径，续跑时已上传文件才能按 skip 沿用）。
             vault_root = str(self.wizard_vault_var.get() or "").strip() or \
-                self._excel_chain_default_vault(out_dir)
+                self._excel_chain_default_vault(deliver_dir)
         params = {
             "work_dir": work_dir,
             "mode": "build",
             "template": template,
-            "xlsx": self._excel_chain_default_xlsx(work_dir, project_name, stamp),
+            "xlsx": self._excel_chain_internal_xlsx(
+                deliver_dir, project_name, stamp),
             "db": db,
             "out_dir": out_dir,
+            # 交付物目录（导出行的 output-dir）：与链路中间件目录分开。
+            "deliver_dir": deliver_dir,
             "vault_root": vault_root,
             "site_name": site_name if str(self.wizard_site_var.get() or "").strip() else "",
             "synthesis_name": "",
@@ -10790,6 +10810,8 @@ class LauncherApp:
         params.update(self._wizard_param_overrides(
             getattr(self, "project_params", {}) or {}))
         self._wizard_last_out_dir = out_dir
+        # 交付目录（与链路中间件目录分开）：续跑/「打开输出目录」都用它。
+        self._wizard_last_deliver_dir = deliver_dir
         self._wizard_last_error = ""
         self._wizard_last_db = db
         # 全链失败后进「分步执行」修某一步：单步入口默认沿用这条链的目标库
@@ -12298,6 +12320,13 @@ class LauncherApp:
         if not text:
             return False, False
         path = os.path.join(text, "excel_build_manifest.json")
+        if not os.path.isfile(path):
+            # 2026-12-08 文件隔离后 manifest 在 `<交付目录>/_链路中间`；接受两种
+            # 形态，旧运行（manifest 直接在产物目录根）仍能读。
+            alt = os.path.join(text, LauncherApp.CHAIN_INTERNAL_DIRNAME,
+                               "excel_build_manifest.json")
+            if os.path.isfile(alt):
+                path = alt
         try:
             with open(path, "r", encoding="utf-8") as fh:
                 data = json.load(fh)
@@ -12353,18 +12382,26 @@ class LauncherApp:
             self._wizard_prod_confirmed_for = db
         else:
             allow_prod = False
-        # 同一产物目录：manifest/vault 都在这，副本 vault 里已上传的文件才能被 skip。
-        if out_dir and os.path.isdir(out_dir):
-            self.wizard_out_var.set(out_dir)
-        elif out_dir:
+                # 同一产物目录：链路中间件（manifest/journal/work dirs）都在这里；交付目录
+        # 由它派生（`<交付目录>/_链路中间`）。续跑要把两者的关系还原，不能把
+        # wizard_out_var 设成 `_链路中间`（那会再套一层）。
+        deliver_dir = str(getattr(self, "_wizard_last_deliver_dir", "") or "").strip() \
+            or self._excel_chain_deliver_dir_from_internal(out_dir)
+        if deliver_dir and os.path.isdir(deliver_dir):
+            self.wizard_out_var.set(deliver_dir)
+        else:
+            fallback = os.path.join(work_dir, "04-WT输出")
+            self.wizard_out_var.set(fallback)
             self._append_log(
-                "续跑：上一轮产物目录不存在（{}），本轮改用新的默认目录；库内对象与"
-                "已上传文件仍按 skip 沿用（manifest 只影响作业重发判定）。".format(out_dir),
+                "续跑：上一轮交付目录不可用（{!r}），本轮改用 {}；库内对象与已上传"
+                "文件仍按 skip 沿用（manifest 只影响作业重发判定）。".format(
+                    deliver_dir or out_dir or "", fallback),
                 tag="warning")
         skip_cfd, skip_wra = self._wizard_resume_dispatch_state(out_dir)
         self._append_log(
-            "续跑：db={} out_dir={} 已有作业={}，同名对象/文件按 skip 沿用。".format(
-                db, out_dir or "(默认)", "+".join(
+            "续跑：db={} 链路中间={} 交付={} 已有作业={}，同名对象/文件按 skip 沿用。"
+            .format(
+                db, out_dir or "(默认)", deliver_dir or "(默认)", "+".join(
                     [kind for kind, skip in (("cfd", skip_cfd), ("wra", skip_wra)) if skip])
                 or "无"),
             tag="system")
@@ -12376,7 +12413,11 @@ class LauncherApp:
             resume_skip_cfd=skip_cfd, resume_skip_wra=skip_wra)
 
     def _wizard_open_out_dir(self):
-        path = str(getattr(self, "_wizard_last_out_dir", "") or "").strip()
+        # 打开的是交付目录（m1/m4/m10 所在），不是 `_链路中间`；未记录交付目录时
+        # 从链路中间件目录反推（兼容旧运行）。
+        path = str(getattr(self, "_wizard_last_deliver_dir", "") or "").strip() \
+            or self._excel_chain_deliver_dir_from_internal(
+                getattr(self, "_wizard_last_out_dir", ""))
         if not path or not os.path.isdir(path):
             self._datalayer_dlg("showinfo", "全链构建", "还没有输出目录；先执行一次全链构建。")
             return
@@ -18814,6 +18855,41 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         return os.path.join(str(work_dir or ""), "04-WT输出",
                             "excel_chain_{}".format(stamp or cls._excel_chain_stamp()))
 
+    #: 链路中间件子目录名：交付物留在 `04-WT输出` 根，其它东西全部进这里。
+    #: 2026-12-08 用户口径：链路文件与导出中间文件不得和 m1/m4/m10 综合结果混放。
+    CHAIN_INTERNAL_DIRNAME = "_链路中间"
+
+    @classmethod
+    def _excel_chain_internal_dir(cls, deliver_dir):
+        """由交付目录派生链路中间件目录：`<交付目录>/_链路中间`。
+
+        manifest、plan/rollback、work dirs、发送回执、导出 fetch/journal 都落这里；
+        综合 m1/m4/m10 等交付物仍写交付目录根。空目录名返回空串（调用方保持旧口径）。
+        """
+        text = str(deliver_dir or "").strip()
+        return os.path.join(text, cls.CHAIN_INTERNAL_DIRNAME) if text else ""
+
+    @classmethod
+    def _excel_chain_deliver_dir_from_internal(cls, internal_dir):
+        """`<交付目录>/_链路中间` → `<交付目录>`；不是该形态时原样返回。"""
+        text = str(internal_dir or "").rstrip("\\/")
+        parent, base = os.path.split(text)
+        if base == cls.CHAIN_INTERNAL_DIRNAME and parent:
+            return parent
+        return text
+
+    @classmethod
+    def _excel_chain_internal_xlsx(cls, deliver_dir, project_name, stamp=None):
+        """本次生成的工作簿：<交付目录>/_链路中间/<项目名>_全链_<时间戳>.xlsx。
+
+        工作簿是链路中间件（供 run_chain 读取的输入），不再落在交付目录根，
+        避免与综合结果文件混放。
+        """
+        name = str(project_name or "").strip() or "项目"
+        return os.path.join(
+            cls._excel_chain_internal_dir(deliver_dir),
+            "{}_全链_{}.xlsx".format(name, stamp or cls._excel_chain_stamp()))
+
     @classmethod
     def _excel_chain_default_vault(cls, out_dir):
         """默认副本 vault：落在产物目录下的 vault/ 子目录。
@@ -19391,6 +19467,12 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                 "site_name": params.get("site_name", ""),
                 "synthesis_name": params.get("synthesis_name", ""),
             }
+            # 文件隔离（2026-12-08）：导出行的 output-dir 固定为交付目录，
+            # 与 run_chain 的链路中间件目录（out_dir）分开。缺省时生成器仍用
+            # `<work_dir>/04-WT输出`，保持 CLI/旧调用方的口径。
+            deliver_dir = str(params.get("deliver_dir") or "").strip()
+            if deliver_dir:
+                overrides["export_output_dir"] = deliver_dir
             # 项目参数预览的可修改值：未保存的键不传，交给生成器/写者的默认口径。
             for key in WIZARD_BUILD_OVERRIDE_KEYS:
                 value = params.get(key)
@@ -19564,6 +19646,11 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                     send_synthesis=bool(params.get("send_synthesis")),
                     skip_mapping_wait=bool(params.get("skip_mapping_wait")),
                     send_priority=str(params.get("send_priority") or "MEDIUM"),
+                    # 失败重发兜底（2026-12-08）：只重发 DB 复核为 failed 的对象；
+                    # 缺省最多 1 次、退避 300 秒（可在高级参数里覆盖）。
+                    send_retry_max=int(params.get("send_retry_max", 1)),
+                    send_retry_backoff_seconds=float(
+                        params.get("send_retry_backoff_seconds", 300.0)),
                     # 逐事件进度（2026-11-25）：链执行中就把「第 N/M 步开始」「某步
                     # 终态」送到主线程。此前只在 run_chain 返回后一次性补打 [STEP]，
                     # 向导整段停在 0/14，最后一步才跳数——用户实测过。

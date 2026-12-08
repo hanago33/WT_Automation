@@ -5471,8 +5471,12 @@ def _run_export_result_step(step: dict, rows: list[dict], *, db: str, apply: boo
             # 每行独立 fetch 目录：标准版式三条导出行同 output-dir，固定
             # `_server_fetch` 会让后一行覆盖前一行的 fetch_receipt.json 并截断
             # fetch_host.log，manifest 里的回执路径就指向了别人的证据。
-            fetch_dir = (Path(job["output_dir"]) / "_server_fetch"
-                         / "run-{}-order-{}".format(run_id or "na", order))
+            # 文件隔离（2026-12-08）：fetch 是导出中间件，落在链路中间件目录
+            # （--out-dir）下；缺省（无 out_dir 的旧调用）才回落到 output-dir。
+            fetch_base = Path(out_dir) if out_dir is not None \
+                else Path(job["output_dir"])
+            fetch_dir = fetch_base / "_server_fetch" / \
+                "run-{}-order-{}".format(run_id or "na", order)
             try:
                 fetch_result = runner_fetch(job, fetch_dir)
             except Exception as exc:  # noqa: BLE001 —— 通道异常=本步失败
@@ -7233,6 +7237,32 @@ def _check_output_dir(path_text: str, apply: bool) -> dict:
             "detail": "目录尚不存在，父目录可用（写者 apply 时创建）：{}".format(text)}
 
 
+def _same_path(left, right) -> bool:
+    """两段路径是否指向同一目录（大小写不敏感平台按 normcase 收敛）。"""
+    try:
+        return os.path.normcase(os.path.abspath(str(left))) == \
+            os.path.normcase(os.path.abspath(str(right)))
+    except (OSError, ValueError):
+        return False
+
+
+def _output_dirs_mixing(out_dir, output_dirs: list[str]) -> list[str]:
+    """返回与链路中间件目录相同的导出目录清单（文件隔离报错用）。
+
+    判据只比目录身份，不看文件名：链路中间件（manifest/计划/回滚/work dirs/
+    发送回执/导出 journal+fetch）与导出交付物落在同一目录就是混放。
+    """
+    if out_dir is None:
+        return []
+    seen: list[str] = []
+    for dir_text in output_dirs or ():
+        if not str(dir_text or "").strip():
+            continue
+        if _same_path(out_dir, dir_text) and str(dir_text) not in seen:
+            seen.append(str(dir_text))
+    return seen
+
+
 def _export_step_precheck(rows: list[dict], *, db: str, vault_root,
                           out_dir: Path, apply: bool, default_site: Optional[str],
                           base_dirs: list[Path],
@@ -7338,6 +7368,23 @@ def _export_step_precheck(rows: list[dict], *, db: str, vault_root,
         report["checks"].append(dir_check)
         report["output_dirs"].append(dir_text)
 
+    # --- 文件隔离（2026-12-08 用户口径）-----------------------------------------
+    # 链路中间件（manifest/计划/回滚/work dirs/发送回执/导出 journal+fetch）落在
+    # `--out-dir`；导出交付物落在各行 output-dir。两者相同 ⇒ 中间件会和综合结果
+    # 混放。不做静默纠正（用户的 output-dir 是显式选择），但必须把话说清楚。
+    mixing = _output_dirs_mixing(out_dir, output_dirs)
+    if mixing:
+        report["checks"].append({
+            "name": "file-isolation", "ok": None,
+            "detail": ("导出目录与链路中间件目录相同：{}。导出物会落在这个目录根，"
+                       "manifest/_server_fetch/apply 等中间件也会落在这里，两类文件"
+                       "仍会混放；GUI 全链已自动把它们分开（交付目录 vs "
+                       "`<交付目录>/_链路中间`），CLI 请给导出行的 output-dir 一个"
+                       "独立目录，或把 --out-dir 指到中间件目录。".format("；".join(mixing)))})
+        report["notes"].append(
+            "导出目录与链路中间件目录相同（{}）：本次不拦，但文件会混放，"
+            "请改用独立的交付目录。".format("；".join(mixing)))
+
     # --- Case / server-result 通道 ----------------------------------------------
     if rows:
         report["checks"].append({
@@ -7347,7 +7394,8 @@ def _export_step_precheck(rows: list[dict], *, db: str, vault_root,
         report["checks"].append({
             "name": "server-result", "ok": None,
             "detail": ("{} 行声明 server-result：dry-run 只读元数据，apply 经宿主 fetch "
-                       "下载到 <output-dir>/_server_fetch".format(
+                       "下载到 <out-dir>/_server_fetch（链路中间件目录；无 --out-dir "
+                       "时回落到各输出目录）".format(
                            report["server_result_rows"]))
             if report["server_result_rows"] else "本工作簿没有 server-result 行"})
     else:
@@ -7449,7 +7497,8 @@ def _skip_reason(sheet: str, skip_kind: str, tables: dict,
 def _run_compute_send_step(step, *, kind, db, case, subjects, login, mode,
                            timeout_min, poll_seconds, priority=None,
                            send_runner=None,
-                           on_progress=None, cancel_check=None):
+                           on_progress=None, cancel_check=None,
+                           retry_mode=False):
     """链内「发送计算」步：一个宿主进程批量发送并守到终态（CFD / 综合）。
 
     复用内网已验收的 MupSendHost.exe 通路（``mup_send_host.run_send_batch``）：
@@ -7461,6 +7510,9 @@ def _run_compute_send_step(step, *, kind, db, case, subjects, login, mode,
     progress 回调只作观测面，异常不影响判定。
     cancel_check（P0-3）：取消探针，仅在等待宿主轮询时生效；为保护既有测试替身，
     只有非 None 时才以关键字传给 ``runner``。取消时 receipt 带 ``cancelled=True``。
+    retry_mode（2026-12-08 兜底重发）：只在链内重发循环的第 2+ 次尝试为 True；
+    同样只在 True 时透传给 ``runner``（测试替身签名保持不变），
+    最终进入 receipt 的 ``retryMode`` 供审计。
     """
     import mup_send_host as send_mod
 
@@ -7548,6 +7600,9 @@ def _run_compute_send_step(step, *, kind, db, case, subjects, login, mode,
     if priority:
         # 计算作业优先级：只有显式选择时才透传，缺省沿用 send_mod 的默认级别。
         runner_kwargs["priority"] = priority
+    if retry_mode:
+        # 重发模式：只放宽预检（见 mup_send_host.run_send_batch 文档），不放宽红线。
+        runner_kwargs["retry_mode"] = True
     try:
         receipt = runner(kind=kind, db=db, case=case, subjects=list(subjects),
                          login=login, mode=mode, timeout_min=timeout_min,
@@ -7566,6 +7621,7 @@ def _run_compute_send_step(step, *, kind, db, case, subjects, login, mode,
     entry = {
         "kind": kind,
         "subjects": list(subjects),
+        "retryMode": bool(retry_mode),
         "ok": ok,
         "exit_code": slim.get("exitCode"),
         "code": slim.get("reason") or ("error" if error else None),
@@ -7584,6 +7640,71 @@ def _run_compute_send_step(step, *, kind, db, case, subjects, login, mode,
         "receipt": slim,
     }
     return ok, entry
+
+
+#: 失败重发只认这一种库面状态（见 _retry_plan）。
+RETRYABLE_TARGET_STATES = ("failed",)
+
+
+def _retry_plan(kind, frame, subjects, wra_meta=None):
+    """DB 复核 frame → ``(可重发 subjects, 逐对象状态, 无法归属的失败对象)``。
+
+    只认 ``failed``：MUP 的失败收尾会写 ErrorCode，并（CFD/WRA 都在终态错误分支）
+    调用 ``TryCleanFiles`` 清掉结果文件，因此重发有明确依据、也过得了红线 10d。
+    cancelled/running/pending/gaps/bad_outputs/unknown 一律不重发：可能是用户
+    取消、还在跑，或状态形状不应由本工具猜。``frame`` 缺 targets（旧等待器/测试
+    替身）⇒ 不做任何重发（保守）。
+
+    WRA 的目标 id 是 ``WRAAnalysis.Id``，发送主体可能是 ``ComputationObject.Id``：
+    用 ``wra_meta[sid]["analysis_id"]`` / 综合号反查；反查不到就记为 unresolved，
+    不猜、不发。
+    """
+    targets = list((frame or {}).get("targets") or [])
+    if not targets:
+        return [], [], []
+    requested = [str(item) for item in subjects or ()]
+    by_key = {item.upper(): item for item in requested}
+    analysis_to_subject: dict[str, str] = {}
+    number_to_subject: dict[int, str] = {}
+    ambiguous_numbers: set[int] = set()
+    for sid, info in (wra_meta or {}).items():
+        sid_text = str(sid)
+        analysis = str((info or {}).get("analysis_id") or "").strip()
+        if analysis:
+            analysis_to_subject[analysis.upper()] = sid_text
+        number = (info or {}).get("number")
+        if isinstance(number, int):
+            if number in number_to_subject and number_to_subject[number] != sid_text:
+                ambiguous_numbers.add(number)
+            number_to_subject[number] = sid_text
+    matched: set[str] = set()
+    statuses = []
+    unresolved = []
+    for target in targets:
+        if not isinstance(target, dict):
+            continue
+        tid = str(target.get("id") or "").strip()
+        state = str(target.get("state") or "")
+        label = str(target.get("label") or tid)
+        subject = by_key.get(tid.upper()) if tid else None
+        if subject is None and kind != "cfd":
+            subject = analysis_to_subject.get(tid.upper()) if tid else None
+            if subject is None:
+                number = target.get("synthesisNumber")
+                if isinstance(number, int) and number not in ambiguous_numbers:
+                    subject = number_to_subject.get(number)
+        statuses.append({
+            "id": tid or None, "label": label, "state": state,
+            "errorCode": str(target.get("errorCode") or "")[:200],
+            "subject": subject,
+        })
+        if state in RETRYABLE_TARGET_STATES:
+            if subject:
+                matched.add(subject)
+            elif tid or label:
+                unresolved.append({"id": tid or None, "label": label})
+    retry = [item for item in requested if item in matched]
+    return retry, statuses, unresolved
 
 
 def _default_send_login():
@@ -7686,6 +7807,8 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
               send_timeout_min: float = 240.0,
               send_poll_seconds: float = 20.0,
               send_priority: Optional[str] = None,
+              send_retry_max: int = 1,
+              send_retry_backoff_seconds: float = 300.0,
               on_step_start: Optional[Callable] = None,
               on_step: Optional[Callable] = None,
               on_compute: Optional[Callable] = None,
@@ -7754,6 +7877,13 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
     Mapping 改由独立后台宿主进程发送/等待，本链不阻塞，导出只处理综合 1–3。
     后台进程的 pid/日志/receipt 记入 manifest.compute.mappingSend。无法按名称
     区分 Mapping 时给出告警并退回整批等待（不猜综合号）。
+    send_retry_max / send_retry_backoff_seconds（2026-12-08 失败重发兜底）：
+    send-cfd / send-synthesis 每轮尝试后都用 DB 面复核一次，只把复核为 ``failed``
+    的对象重发（MUP 失败收尾会写 ErrorCode 并清结果文件；见 mup_send_host 的
+    ``retry_mode``）；最多重发 send_retry_max 次（缺省 1），每次前退避
+    send_retry_backoff_seconds 秒（缺省 300；可被「停止」打断）。cancelled/
+    running/pending/gaps/unknown 一律不重发；红线 10d（有结果文件）不放宽。
+    `send_retry_max=0` 关闭兜底，行为与旧版「一次发送失败即停链」一致。
     on_compute（2026-11-27）：发送步的进度回调 ``(stage, payload)``；payload 与写入
     ``logs/gate_state.json`` 的 progress 同源（states/percent/jobs/elapsedSeconds），
     总控台据此打 ``[COMPUTE]`` 日志行；回调异常不影响发送与判定。
@@ -8498,6 +8628,10 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                 "jobs": dict(compute_state.get("jobs") or {}),
                 "mappingSend": dict(compute_state.get("mapping_send") or {}),
                 "enabled": dict(compute_state.get("features") or {}),
+                # 失败重发策略（2026-12-08）：审计要能看出本轮兜底开没开、等多久。
+                "retry": {"max": int(send_retry_max or 0),
+                          "backoffSeconds": max(0.0, float(
+                              send_retry_backoff_seconds or 0.0))},
             },
         }
         if finished:
@@ -8597,9 +8731,33 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
         except Exception:  # noqa: BLE001
             pass
 
+    def _send_backoff_wait(seconds: float) -> bool:
+        """重发前的退避等待（可被用户停止打断）；返回 False=被取消。"""
+        deadline = time.monotonic() + max(0.0, float(seconds))
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return True
+            if cancel_check is not None and cancel_check():
+                return False
+            time.sleep(min(1.0, remaining))
+
     def _send_step(kind_val: str, sheet_val: str, subjects_val, case_val,
                    order_val: int, numbers_val=None) -> bool:
-        """跑一次发送步并把终态挂进 steps；返回 True=继续链。"""
+        """跑发送步（含失败重发兜底）并把终态挂进 steps；返回 True=继续链。
+
+        兜底策略（2026-12-08 用户口径）：
+          1. 每次尝试后都用 DB 面（wait_runner once=True）独立复核；
+          2. 只把复核为 ``failed`` 的对象重发（MUP 失败收尾已写 ErrorCode 并清结果
+             文件；``DASController.PrepareCFD`` / ``WRAAnalysisController.PrepareWRA``
+             的 IL 也表明重发走正常准备流程），其余状态一律不猜；
+          3. 次数由 ``send_retry_max`` 限死，第 2+ 次尝试带 ``retry_mode``（放宽
+             CFDInputFiles 残留 / 综合 status=2+ErrorCode 且无结果文件的预检），
+             红线 10d（有结果文件）不放宽；
+          4. 退避期间响应「停止」；用户停止不重发；
+          5. 每次尝试各留一条 call 证据（attempt/retryMode/subjectsStatus），
+             最终仍失败时文案列出剩余未完成对象。
+        """
         send_step_started = time.monotonic()
         stage_val = "cfd" if kind_val == "cfd" else "comprehensive"
         step_val: dict[str, Any] = {
@@ -8637,83 +8795,141 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
             except Exception:  # noqa: BLE001 —— 预检只是证据面，不拦前台批量
                 pass
         ok_val = False
+        max_attempts = 1 + max(0, int(send_retry_max or 0))
+        attempt = 0
+        retry_subjects = list(subjects_val)
         entry: dict = {}
-        try:
-            ok_val, entry = _run_compute_send_step(
-                step_val, kind=kind_val, db=db, case=case_val,
-                subjects=subjects_val, login=(_send_login_value()),
-                mode=mode, timeout_min=send_timeout_min,
-                poll_seconds=send_poll_seconds, priority=send_priority,
-                send_runner=send_runner,
-                on_progress=lambda payload: _publish_compute(stage_val, payload),
-                cancel_check=cancel_check)
-        except Exception as exc:  # noqa: BLE001 —— 失败也要留下明确的步终态
-            ok_val = False
-            entry = {"kind": kind_val, "subjects": list(subjects_val),
-                     "ok": False, "exit_code": None, "code": "error",
-                     "message": "{}发送异常：{}: {}".format(
-                         sheet_val, type(exc).__name__, exc),
-                     "counts": {}, "jobs": {}}
-        receipt_val = entry.get("receipt") or {}
-        host_val = receipt_val.get("host") or {}
-        # 发送 receipt 里的告警（跳过 TLS 校验、生产库提醒、连接配置告警等）进报告：
-        # 这些是操作员在向导/日志里唯一能看到的环境事实。
-        for warn_val in receipt_val.get("warnings") or []:
-            text_val = str(warn_val or "").strip()
-            if text_val and text_val not in warnings:
-                warnings.append(text_val)
-        # P0-3：宿主报告「被用户取消」——记进 compute_state，主循环据此把本步的
-        # 失败文案换成「用户停止」，并保留已派发事实（红线：不回滚）。
-        if bool(receipt_val.get("cancelled")):
-            compute_state["cancelled"] = True
-        # 「已派发」只认宿主进程真的被拉起（receipt.dispatched）：全部对象都已有
-        # 结果（nothing_to_send）或被 TLS 闸门拦下时宿主根本没起，链失败照旧
-        # 可以自动回滚。旧 receipt 没有 dispatched 字段时退回 sent 判定。
-        legacy_sent = "dispatched" not in receipt_val and bool(entry.get("sent"))
-        if bool(entry.get("dispatched")) or legacy_sent:
-            compute_state["dispatched"] = True
-            # 作业号进报告/清单：内网排障要拿它去 HPC 侧核对（CFD 与综合各一组）。
-            compute_state.setdefault("jobs", {})[kind_val] = dict(entry.get("jobs") or {})
-        # 宿主报告终态后，再用 DB 面独立复核一次（客户端写回 ExecutionStatus 的
-        # 事实来源）：两边都通过才算本步成功。缺省走生产读通道
-        # （_default_wait_runner）；测试/上层注入替身时用替身。
-        # 发送侧的作业类型是 cfd/wra（mup_send_host 的词汇），等待侧只认
-        # cfd/synthesis（mup_compute_wait 的词汇）——在跨域调用这一层映射一次，
-        # 不把 wra 喂进等待器（2026-12-02 内网：send-synthesis 复核报
-        # 「未知等待类型 'wra'」，发送其实已成功）。
-        if ok_val:
-            wait_kind = "cfd" if kind_val == "cfd" else "synthesis"
+        last_statuses: list = []
+        last_unresolved: list = []
+        while True:
+            attempt += 1
+            entry = {}
             try:
-                frame = (wait_runner or _default_wait_runner)(
-                    db=db, kind=wait_kind, case_token=case_val,
-                    cfd_ids=(list(subjects_val) if kind_val == "cfd" else None),
-                    synthesis_numbers=(
-                        list(numbers_val if numbers_val is not None
-                             else compute_state["wra_numbers"])
-                        if kind_val != "cfd" else None),
-                    once=True, allow_gaps=True)
-                entry["verify"] = {
-                    "ok": bool(frame.get("ok")),
-                    "status": frame.get("status"),
-                    "reason": frame.get("reason"),
-                    "counts": frame.get("counts"),
-                }
-                if not frame.get("ok"):
-                    ok_val = False
-                    entry["message"] = (
-                        (entry.get("message") or "") +
-                        "；DB 复核未通过：{}".format(
-                            frame.get("reason") or frame.get("status")))
-            except Exception as exc:  # noqa: BLE001 —— 复核失败按未通过处理
+                ok_val, entry = _run_compute_send_step(
+                    step_val, kind=kind_val, db=db, case=case_val,
+                    subjects=retry_subjects, login=(_send_login_value()),
+                    mode=mode, timeout_min=send_timeout_min,
+                    poll_seconds=send_poll_seconds, priority=send_priority,
+                    send_runner=send_runner,
+                    retry_mode=(attempt > 1),
+                    on_progress=lambda payload: _publish_compute(stage_val, payload),
+                    cancel_check=cancel_check)
+            except Exception as exc:  # noqa: BLE001 —— 失败也要留下明确的步终态
                 ok_val = False
-                entry["verify"] = {"ok": False,
-                                   "reason": "{}: {}".format(type(exc).__name__, exc)}
-                entry["message"] = ((entry.get("message") or "") +
-                                    "；DB 复核异常：{}".format(exc))
-        step_val["calls"].append(entry)
+                entry = {"kind": kind_val, "subjects": list(retry_subjects),
+                         "ok": False, "exit_code": None, "code": "error",
+                         "message": "{}发送异常：{}: {}".format(
+                             sheet_val, type(exc).__name__, exc),
+                         "counts": {}, "jobs": {}}
+            entry["attempt"] = attempt
+            if attempt > 1:
+                entry["retry"] = True
+            receipt_val = entry.get("receipt") or {}
+            # 发送 receipt 里的告警（跳过 TLS 校验、生产库提醒、连接配置告警等）进报告：
+            # 这些是操作员在向导/日志里唯一能看到的环境事实。
+            for warn_val in receipt_val.get("warnings") or []:
+                text_val = str(warn_val or "").strip()
+                if text_val and text_val not in warnings:
+                    warnings.append(text_val)
+            # P0-3：宿主报告「被用户取消」——记进 compute_state，主循环据此把本步的
+            # 失败文案换成「用户停止」，并保留已派发事实（红线：不回滚）。
+            if bool(receipt_val.get("cancelled")):
+                compute_state["cancelled"] = True
+            # 「已派发」只认宿主进程真的被拉起（receipt.dispatched）：全部对象都已有
+            # 结果（nothing_to_send）或被 TLS 闸门拦下时宿主根本没起，链失败照旧
+            # 可以自动回滚。旧 receipt 没有 dispatched 字段时退回 sent 判定。
+            legacy_sent = "dispatched" not in receipt_val and bool(entry.get("sent"))
+            if bool(entry.get("dispatched")) or legacy_sent:
+                compute_state["dispatched"] = True
+                # 作业号进报告/清单：内网排障要拿它去 HPC 侧核对（CFD 与综合各一组）。
+                # 重发会换新作业号：合并而不是覆盖，历次尝试的作业号都要留证据。
+                jobs_for_kind = compute_state.setdefault("jobs", {}).setdefault(
+                    kind_val, {})
+                jobs_for_kind.update(dict(entry.get("jobs") or {}))
+            # 宿主报告终态后，再用 DB 面独立复核（客户端写回 ExecutionStatus 的
+            # 事实来源）；失败尝试也要复核——重发名单只从库面事实里取。
+            # 发送侧的作业类型是 cfd/wra（mup_send_host 的词汇），等待侧只认
+            # cfd/synthesis（mup_compute_wait 的词汇）——在跨域调用这一层映射一次。
+            frame = None
+            if ok_val or bool(entry.get("dispatched")) or legacy_sent:
+                wait_kind = "cfd" if kind_val == "cfd" else "synthesis"
+                try:
+                    frame = (wait_runner or _default_wait_runner)(
+                        db=db, kind=wait_kind, case_token=case_val,
+                        cfd_ids=(list(subjects_val) if kind_val == "cfd" else None),
+                        synthesis_numbers=(
+                            list(numbers_val if numbers_val is not None
+                                 else compute_state["wra_numbers"])
+                            if kind_val != "cfd" else None),
+                        once=True, allow_gaps=True)
+                    entry["verify"] = {
+                        "ok": bool(frame.get("ok")),
+                        "status": frame.get("status"),
+                        "reason": frame.get("reason"),
+                        "counts": frame.get("counts"),
+                    }
+                    if not frame.get("ok"):
+                        ok_val = False
+                        entry["message"] = (
+                            (entry.get("message") or "") +
+                            "；DB 复核未通过：{}".format(
+                                frame.get("reason") or frame.get("status")))
+                except Exception as exc:  # noqa: BLE001 —— 复核失败按未通过处理
+                    ok_val = False
+                    frame = None
+                    entry["verify"] = {"ok": False,
+                                       "reason": "{}: {}".format(type(exc).__name__, exc)}
+                    entry["message"] = ((entry.get("message") or "") +
+                                        "；DB 复核异常：{}".format(exc))
+            # 重发候选只来自本次 DB 复核的 targets（旧等待器/替身没有 targets ⇒ 不重发）。
+            retry_next, statuses, unresolved = _retry_plan(
+                kind_val, frame, list(subjects_val),
+                compute_state.get("wra_meta") or {})
+            if statuses:
+                entry["subjectsStatus"] = statuses
+            if unresolved:
+                entry["subjectsUnresolved"] = unresolved
+                warn_val = ("[发送] 库面状态为 failed 但无法归属到发送名单的对象：{}；"
+                            "不重发，请人工确认").format(
+                                "、".join(str(row.get("label") or row.get("id"))
+                                         for row in unresolved))
+                if warn_val not in warnings:
+                    warnings.append(warn_val)
+            last_statuses = statuses
+            last_unresolved = unresolved
+            step_val["calls"].append(entry)
+            if ok_val:
+                break
+            if compute_state.get("cancelled"):
+                break
+            remaining = max_attempts - attempt
+            if not retry_next or remaining <= 0:
+                break
+            if not _send_backoff_wait(send_retry_backoff_seconds):
+                compute_state["cancelled"] = True
+                entry["retryBackoffCancelled"] = True
+                break
+            entry["retryNext"] = list(retry_next)
+            retry_subjects = retry_next
+        step_val["attempts"] = attempt
+        if ok_val and attempt > 1:
+            entry["message"] = "{}（第 {} 次尝试成功，前 {} 次失败对象已重发）".format(
+                entry.get("message") or "", attempt, attempt - 1)
         step_val["status"] = "ok" if ok_val else "failed"
         if not ok_val:
-            step_val["reason"] = entry.get("message") or "{} 发送未通过".format(sheet_val)
+            reason = str(entry.get("message") or "{} 发送未通过".format(sheet_val))
+            if attempt > 1:
+                reason = "{}；累计尝试 {} 次（重发 {} 次）".format(
+                    reason.rstrip("。"), attempt, attempt - 1)
+            leftover = [row for row in last_statuses if row.get("state") != "done"]
+            if leftover:
+                reason += "；仍未完成的对象：" + "、".join(
+                    "{}（{}）".format(row.get("label") or row.get("id"),
+                                      row.get("state")) for row in leftover)
+            if last_unresolved:
+                reason += "；另有 {} 个失败对象无法归属到发送名单（不重发）".format(
+                    len(last_unresolved))
+            step_val["reason"] = reason
         step_val["duration_ms"] = _step_duration(send_step_started)
         steps.append(step_val)
         _emit_step(step_val)
@@ -9856,6 +10072,10 @@ extra_env=interface_extra_env,
                   "jobs": dict(compute_state.get("jobs") or {}),
                   "mappingSend": dict(compute_state.get("mapping_send") or {}),
                   "enabled": dict(compute_state.get("features") or {}),
+                  # 失败重发策略（2026-12-08）：报告要能看出本轮兜底开没开、等多久。
+                  "retry": {"max": int(send_retry_max or 0),
+                            "backoffSeconds": max(0.0, float(
+                                send_retry_backoff_seconds or 0.0))},
               },
               "in_flight": None}
     if rollback_summary is not None:
@@ -10382,6 +10602,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--send-priority", default=None,
                         help="计算作业优先级 VERYLOW/LOW/MEDIUM/HIGH/CRITICAL"
                              "（缺省 MEDIUM；决定 MUP 把作业排进哪个队列档）")
+    parser.add_argument("--send-retry-max", type=int, default=1,
+                        help="发送步失败兜底：只把 DB 复核为 failed 的 CFD/综合对象"
+                             "重发的次数上限（缺省 1；0=关闭。共 1+N 次尝试；"
+                             "cancelled/running/有结果文件的对象不重发）")
+    parser.add_argument("--send-retry-backoff-seconds", type=float, default=300.0,
+                        help="每次重发前的退避秒数（缺省 300；等集群腾出资源；"
+                             "可被「停止」打断）")
     parser.add_argument("--recover-stale", action="store_true",
                         help="P1-12 方案 C：--apply 重跑同一 --out-dir 时，若上次 running 残留"
                              "被旧 manifest 证明是本链自己没跑完的半成品（likely_completed=false、"
@@ -10464,7 +10691,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                            owner_login=args.owner_login,
                            send_timeout_min=args.send_timeout_min,
                            send_poll_seconds=args.send_poll_seconds,
-                           send_priority=args.send_priority)
+                           send_priority=args.send_priority,
+                           send_retry_max=args.send_retry_max,
+                           send_retry_backoff_seconds=args.send_retry_backoff_seconds)
     except KeyboardInterrupt:
         print("[WARN] 全链执行被用户中断 (KeyboardInterrupt)")
         return EXIT_CHAIN

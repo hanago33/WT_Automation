@@ -2490,6 +2490,26 @@ class TestLauncherHelpers(unittest.TestCase):
         self.assertEqual(path, os.path.join(r"C:\proj\DEMO", "04-WT输出",
                                             "excel_chain_20260101"))
 
+    def test_chain_internal_dir_and_reverse(self):
+        """2026-12-08 文件隔离：交付目录 → `_链路中间`，可反推回交付目录。"""
+        deliver = os.path.join(r"C:\proj\DEMO", "04-WT输出")
+        internal = self.app._excel_chain_internal_dir(deliver)
+        self.assertEqual(internal, os.path.join(deliver, "_链路中间"))
+        self.assertEqual(self.app._excel_chain_deliver_dir_from_internal(internal),
+                         deliver)
+        # 旧运行（产物目录既是交付又是中间件）：不套子目录，反推也不变。
+        self.assertEqual(self.app._excel_chain_deliver_dir_from_internal(deliver),
+                         deliver)
+        self.assertEqual(self.app._excel_chain_internal_dir(""), "")
+
+    def test_chain_internal_xlsx_lives_under_internal_dir(self):
+        deliver = os.path.join(r"C:\proj\DEMO", "04-WT输出")
+        path = self.app._excel_chain_internal_xlsx(deliver, "DEMO", "S")
+        self.assertEqual(path, os.path.join(deliver, "_链路中间",
+                                            "DEMO_全链_S.xlsx"))
+        # 交付目录根不再放工作簿（否则与 m1/m4/m10 混放）。
+        self.assertFalse(path.startswith(os.path.join(deliver, "DEMO_全链_")))
+
     def test_copy_db_whitelist(self):
         for good in ("MUPLocalDb_verify", "MUPLocalDb_test", "MUPLocalDb_SANDBOX"):
             self.assertTrue(self.app._excel_chain_copy_db_ok(good), good)

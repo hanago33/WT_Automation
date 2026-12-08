@@ -152,11 +152,31 @@ def _verify_ok(**kwargs):
             "counts": {"done": len(kwargs.get("cfd_ids") or []) or 1}}
 
 
+def _targets(states):
+    """DB 复核 frame 的 targets（id,state）；ok 仅在全部 done。"""
+    targets = [{"id": sid, "label": sid, "state": state, "errorCode": ""}
+               for sid, state in states]
+    ok = all(state == "done" for _, state in states)
+    return {"ok": ok, "status": "completed" if ok else "failed",
+            "reason": "全部完成" if ok else "有失败对象", "targets": targets}
+
+
+def _wait_sequence(frames):
+    seq = list(frames)
+    state = {"n": 0}
+
+    def _wait(**kwargs):
+        index = min(state["n"], len(seq) - 1)
+        state["n"] += 1
+        return seq[index]
+    return _wait
+
+
 def _run(sheets, *, send_cfd=False, send_synthesis=False, send_runner=None,
          wait_runner=None, apply=True, on_step=None, on_compute=None,
          on_step_start=None, runner=None, plans=None, fail_sheets=(),
          skip_mapping_wait=False, query_rows=None, out_dir=None,
-         send_priority=None):
+         send_priority=None, send_retry_max=1, send_retry_backoff_seconds=0.0):
     calls = []
     path = _write_book(sheets)
     report = eb.run_chain(
@@ -169,6 +189,8 @@ def _run(sheets, *, send_cfd=False, send_synthesis=False, send_runner=None,
         send_runner=send_runner, send_login="tester",
         send_timeout_min=5, send_poll_seconds=1,
         send_priority=send_priority,
+        send_retry_max=send_retry_max,
+        send_retry_backoff_seconds=send_retry_backoff_seconds,
         wait_runner=wait_runner or _verify_ok,
         on_step=on_step, on_compute=on_compute, on_step_start=on_step_start)
     return report, calls
@@ -364,6 +386,112 @@ class TestSendCfdStep(unittest.TestCase):
         self.assertEqual(step["status"], "failed")
         self.assertIn("DB 复核未通过", step["reason"])
 
+    def test_failed_cfd_objects_are_resent_only(self):
+        """2026-12-08 兜底：只重发 DB 复核为 failed 的 CFD，其余对象不重发。"""
+        sends = []
+
+        def _runner(**kwargs):
+            sends.append(kwargs)
+            attempt = len(sends)
+            sent = [CFD_1, CFD_2] if attempt == 1 else list(kwargs["subjects"])
+            event = kwargs.get("on_event")
+            if callable(event):
+                for index, subject in enumerate(sent):
+                    event({"event": "start", "subjectId": subject,
+                           "hpcJobId": (900 if attempt == 1 else 910) + index})
+            if attempt == 1:
+                return {"ok": False, "exitCode": 4, "reason": "compute_failed",
+                        "dispatched": True, "sent": sent, "skipped": [],
+                        "events": [], "jobs": {CFD_1: 900, CFD_2: 901}}
+            return {"ok": True, "exitCode": 0, "reason": "success",
+                    "dispatched": True, "sent": sent, "skipped": [],
+                    "events": [], "jobs": {CFD_2: 910}}
+
+        wait = _wait_sequence([
+            _targets([(CFD_1, "done"), (CFD_2, "failed")]),
+            _targets([(CFD_1, "done"), (CFD_2, "done")]),
+        ])
+        report, _calls = _run(
+            {"site": [SAMPLE_SITE], "cfd": [_cfd_row()]},
+            send_cfd=True, plans={"cfd": CFD_PLAN},
+            send_runner=_runner, wait_runner=wait)
+        self.assertTrue(report["ok"], report.get("stopped"))
+        step = _synthetic(report, "send-cfd")[0]
+        self.assertEqual(step["status"], "ok")
+        self.assertEqual(step["attempts"], 2)
+        self.assertEqual(len(step["calls"]), 2)
+        self.assertEqual(step["calls"][1]["subjects"], [CFD_2],
+                         "只重发 failed 对象，done 的对象不得重发")
+        self.assertTrue(step["calls"][1]["retryMode"])
+        self.assertNotIn("retry_mode", sends[0], "首次尝试不得带重发模式")
+        self.assertTrue(sends[1]["retry_mode"])
+        # 重发换新作业号：两次尝试的作业号都要留证据（不能覆盖）。
+        self.assertEqual(report["compute"]["jobs"]["cfd"][CFD_1], 900)
+        self.assertEqual(report["compute"]["jobs"]["cfd"][CFD_2], 910)
+        self.assertEqual(report["compute"]["retry"],
+                         {"max": 1, "backoffSeconds": 0.0},
+                         "报告要记录本轮兜底策略（审计口径）")
+
+    def test_cancelled_objects_are_not_resent(self):
+        sends = []
+
+        def _runner(**kwargs):
+            sends.append(kwargs)
+            return {"ok": False, "exitCode": 4, "reason": "cancelled_job",
+                    "dispatched": True, "sent": [CFD_1, CFD_2], "skipped": [],
+                    "events": []}
+
+        report, _calls = _run(
+            {"site": [SAMPLE_SITE], "cfd": [_cfd_row()]},
+            send_cfd=True, plans={"cfd": CFD_PLAN}, send_runner=_runner,
+            wait_runner=_wait_sequence([
+                _targets([(CFD_1, "done"), (CFD_2, "cancelled")])]))
+        self.assertFalse(report["ok"])
+        self.assertEqual(len(sends), 1, "cancelled 状态可能来自用户/集群取消，不重发")
+        step = _synthetic(report, "send-cfd")[0]
+        self.assertEqual(step["attempts"], 1)
+        self.assertIn("cancelled", step["reason"])
+
+    def test_retry_is_bounded_and_reports_remaining(self):
+        sends = []
+
+        def _runner(**kwargs):
+            sends.append(kwargs)
+            return {"ok": False, "exitCode": 4, "reason": "compute_failed",
+                    "dispatched": True, "sent": list(kwargs["subjects"]),
+                    "skipped": [], "events": []}
+
+        report, _calls = _run(
+            {"site": [SAMPLE_SITE], "cfd": [_cfd_row()]},
+            send_cfd=True, plans={"cfd": CFD_PLAN}, send_runner=_runner,
+            send_retry_max=2,
+            wait_runner=_wait_sequence([
+                _targets([(CFD_1, "done"), (CFD_2, "failed")])]))
+        self.assertFalse(report["ok"])
+        self.assertEqual(len(sends), 3, "1 次首发 + 2 次重发")
+        step = _synthetic(report, "send-cfd")[0]
+        self.assertEqual(step["attempts"], 3)
+        self.assertIn("累计尝试 3 次（重发 2 次）", step["reason"])
+        self.assertIn("failed", step["reason"])
+
+    def test_retry_can_be_disabled(self):
+        sends = []
+
+        def _runner(**kwargs):
+            sends.append(kwargs)
+            return {"ok": False, "exitCode": 4, "reason": "compute_failed",
+                    "dispatched": True, "sent": [CFD_1, CFD_2], "skipped": [],
+                    "events": []}
+
+        report, _calls = _run(
+            {"site": [SAMPLE_SITE], "cfd": [_cfd_row()]},
+            send_cfd=True, plans={"cfd": CFD_PLAN}, send_runner=_runner,
+            send_retry_max=0,
+            wait_runner=_wait_sequence([
+                _targets([(CFD_1, "done"), (CFD_2, "failed")])]))
+        self.assertFalse(report["ok"])
+        self.assertEqual(len(sends), 1, "send_retry_max=0 = 旧版一次发送失败即停链")
+
     def test_step_start_event_uses_following_step_order(self):
         starts = []
         _run({"site": [SAMPLE_SITE], "cfd": [_cfd_row()]},
@@ -440,6 +568,46 @@ class TestSendSynthesisStep(unittest.TestCase):
         self.assertEqual(len(verified), 1, verified)
         self.assertEqual(verified[0]["kind"], "synthesis")
         self.assertEqual(verified[0]["synthesis_numbers"], [3])
+
+    def test_failed_synthesis_retried_via_analysis_id_mapping(self):
+        """WRA 复核 targets.id 是 WRAAnalysis.Id，重发主体是 ComputationObject_Id：
+        必须按 wra_meta 反查，不能把分析 Id 当发送主体、也不能不重发。"""
+        sends = []
+
+        def _runner(**kwargs):
+            sends.append(kwargs)
+            attempt = len(sends)
+            if attempt == 1:
+                return {"ok": False, "exitCode": 4, "reason": "compute_failed",
+                        "dispatched": True, "sent": [WRA_COMP], "skipped": [],
+                        "events": []}
+            return {"ok": True, "exitCode": 0, "reason": "success",
+                    "dispatched": True, "sent": [WRA_COMP], "skipped": [],
+                    "events": []}
+
+        report, _calls = _run(
+            {"site": [SAMPLE_SITE], "synthesis": [_synthesis_row()]},
+            send_synthesis=True, plans={"synthesis": WRA_PLAN},
+            send_runner=_runner,
+            wait_runner=_wait_sequence([
+                {"ok": False, "status": "failed", "reason": "综合失败",
+                 "targets": [{"id": WRA_ANALYSIS, "label": "综合1",
+                              "state": "failed", "synthesisNumber": 3,
+                              "errorCode": "HPCSolverError"}]},
+                {"ok": True, "status": "completed", "reason": "全部完成",
+                 "targets": [{"id": WRA_ANALYSIS, "label": "综合1",
+                              "state": "done", "synthesisNumber": 3,
+                              "errorCode": ""}]},
+            ]))
+        self.assertTrue(report["ok"], report.get("stopped"))
+        step = _synthetic(report, "send-synthesis")[0]
+        self.assertEqual(step["attempts"], 2)
+        self.assertEqual(step["calls"][1]["subjects"], [WRA_COMP],
+                         "重发主体必须是 ComputationObject_Id")
+        self.assertTrue(sends[1]["retry_mode"])
+        status = step["calls"][0]["subjectsStatus"][0]
+        self.assertEqual(status["subject"], WRA_COMP)
+        self.assertEqual(status["errorCode"], "HPCSolverError")
 
     def test_skipped_receipt_records_name_and_actual_number(self):
         """Case 已有综合时写者从 max+1 编号；skip 回执也必须给出名称→实际号。"""
@@ -1041,6 +1209,56 @@ class TestSendStepMessage(unittest.TestCase):
             "host": {"tls": {"detail": "unable to get local issuer certificate"}}})
         self.assertIn("跳过 TLS 校验", text)
         self.assertIn("unable to get local issuer certificate", text)
+
+
+class TestRetryPlan(unittest.TestCase):
+    """`_retry_plan`：重发名单只来自库面 failed，且必须能归属到发送主体。"""
+
+    def test_only_failed_subjects_are_selected(self):
+        frame = _targets([(CFD_1, "done"), (CFD_2, "failed"),
+                          ("33333333-4444-5555-6666-777777777777", "cancelled")])
+        retry, statuses, unresolved = eb._retry_plan(
+            "cfd", frame, [CFD_1, CFD_2])
+        self.assertEqual(retry, [CFD_2])
+        self.assertEqual(unresolved, [])
+        self.assertEqual([row["state"] for row in statuses],
+                         ["done", "failed", "cancelled"])
+
+    def test_frame_without_targets_disables_retry(self):
+        self.assertEqual(eb._retry_plan("cfd", {"ok": False}, [CFD_1]),
+                         ([], [], []))
+        self.assertEqual(eb._retry_plan("cfd", None, [CFD_1]), ([], [], []))
+
+    def test_synthesis_analysis_id_maps_to_computation_object_id(self):
+        frame = {"ok": False, "targets": [
+            {"id": WRA_ANALYSIS, "label": "综合1", "state": "failed",
+             "synthesisNumber": 3},
+            {"id": "", "label": "综合号 9（尚未建卡）", "state": "pending",
+             "synthesisNumber": 9},
+        ]}
+        retry, statuses, unresolved = eb._retry_plan(
+            "wra", frame, [WRA_COMP],
+            {WRA_COMP: {"analysis_id": WRA_ANALYSIS, "number": 3}})
+        self.assertEqual(retry, [WRA_COMP])
+        self.assertEqual(unresolved, [])
+
+    def test_unmappable_failed_target_is_reported_not_guessed(self):
+        frame = {"ok": False, "targets": [
+            {"id": "deadbeef-0000-0000-0000-000000000000", "label": "未知综合",
+             "state": "failed", "synthesisNumber": 9}]}
+        retry, _statuses, unresolved = eb._retry_plan("wra", frame, [WRA_COMP], {})
+        self.assertEqual(retry, [])
+        self.assertEqual(len(unresolved), 1)
+        self.assertEqual(unresolved[0]["label"], "未知综合")
+
+    def test_retry_follows_requested_order_and_dedupes(self):
+        frame = {"ok": False, "targets": [
+            {"id": CFD_2, "label": "b", "state": "failed"},
+            {"id": CFD_1, "label": "a", "state": "failed"},
+        ]}
+        retry, _statuses, _unresolved = eb._retry_plan(
+            "cfd", frame, [CFD_1, CFD_2])
+        self.assertEqual(retry, [CFD_1, CFD_2])
 
 
 if __name__ == "__main__":

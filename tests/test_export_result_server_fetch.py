@@ -44,7 +44,7 @@ def _step():
             "status": "pending", "calls": [], "probes": {}}
 
 
-def _run_step(row, *, apply, fetch_runner=None, export_runner=None):
+def _run_step(row, *, apply, fetch_runner=None, export_runner=None, out_dir=None):
     step = _step()
     entries = eb._run_export_result_step(
         step, [row], db="MUPDB_verify", apply=apply, default_site=None,
@@ -52,7 +52,7 @@ def _run_step(row, *, apply, fetch_runner=None, export_runner=None):
         reader=lambda db, sql: [], output_probe="export_result_outputs",
         call_index=0, export_runner=export_runner,
         case_resolver=lambda token, vault: (GUID, "stub"),
-        fetch_runner=fetch_runner)
+        fetch_runner=fetch_runner, out_dir=out_dir)
     return step, entries
 
 
@@ -132,6 +132,22 @@ class TestStepFetchWiring(unittest.TestCase):
         self.assertTrue(hits[0][3].startswith("run-"),
                         "每行独立 fetch 目录，避免三条导出行共用回执")
         self.assertEqual(entries, [])
+
+    def test_fetch_dir_lives_under_chain_out_dir(self):
+        """2026-12-08 文件隔离：fetch 是导出中间件，落链路中间件目录（--out-dir），
+        不落交付目录根，避免与 m1/m4/m10 综合结果混放。"""
+        chain_out = Path(tempfile.mkdtemp()) / "04-WT输出" / "_链路中间"
+        seen = []
+
+        def _fetch(job, fetch_dir):
+            seen.append(Path(fetch_dir))
+            return {"ok": False, "exitCode": 2, "reason": "config_error",
+                    "files": []}
+
+        _run_step(_row(), apply=True, fetch_runner=_fetch, out_dir=chain_out)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0].parent.parent, chain_out)
+        self.assertEqual(seen[0].parent.name, "_server_fetch")
 
     def test_fetch_success_passes_receipt_to_runner_and_manifest_entry(self):
         seen = {}
@@ -375,6 +391,34 @@ class TestStaleUnselectedArtifacts(unittest.TestCase):
             warnings_sink=sink)
         self.assertEqual(step["status"], "ok")
         self.assertTrue(any("旧产物还在" in line for line in sink), sink)
+
+
+class TestExportPrecheckFileIsolation(unittest.TestCase):
+    """2026-12-08 用户口径：链路中间件与 m1/m4/m10 不得混放；预检要说清楚。"""
+
+    @staticmethod
+    def _precheck(rows, out_dir):
+        return eb._export_step_precheck(
+            rows, db="MUPDB_verify", vault_root=None, out_dir=Path(out_dir),
+            apply=False, default_site=None,
+            base_dirs=[Path(tempfile.mkdtemp())],
+            allow_production_vault_readonly=False, page_empty=False)
+
+    def test_warns_when_export_dir_equals_chain_out_dir(self):
+        out = tempfile.mkdtemp()
+        report = self._precheck([_row(**{"output-dir": out})], out)
+        checks = [c for c in report["checks"] if c.get("name") == "file-isolation"]
+        self.assertEqual(len(checks), 1)
+        self.assertIsNone(checks[0]["ok"], "混放是提示，不是链失败")
+        self.assertIn("混放", checks[0]["detail"])
+        self.assertTrue(any("混放" in note for note in report["notes"]))
+
+    def test_no_warning_when_export_dir_separated(self):
+        out = tempfile.mkdtemp()
+        deliver = tempfile.mkdtemp()
+        report = self._precheck([_row(**{"output-dir": deliver})], out)
+        checks = [c for c in report["checks"] if c.get("name") == "file-isolation"]
+        self.assertEqual(checks, [])
 
 
 if __name__ == "__main__":
