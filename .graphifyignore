@@ -1,0 +1,4 @@
+# Graphify 图谱构建排除规则
+# docs/viewer/lib/ 是第三方压缩资产（mermaid / katex / prism / marked），
+# 节点数占全图大头但与项目自身结构无关，会污染枢纽节点与社区划分。
+docs/viewer/lib/
