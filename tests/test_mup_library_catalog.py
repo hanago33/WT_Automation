@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import unittest
@@ -13,6 +14,7 @@ import mup_dataset as mds
 import mup_environment_library as mel
 import mup_library_catalog as mlc
 import mup_turbine_library as mtl
+import mup_weather_import as mw
 
 
 class TestMupLibraryCatalog(unittest.TestCase):
@@ -183,11 +185,14 @@ class TestMupLibraryCatalog(unittest.TestCase):
         self.assertFalse(r_prod.ok)
         self.assertEqual(r_prod.code, "DB_GUARD")
 
+        old_name_hex = "OldName".encode("utf-16-le").hex().upper()
+        old_desc_hex = "OldDesc".encode("utf-16-le").hex().upper()
+
         # 3. 重名检测
         def fake_dup(db, sql, timeout=120, var_width=None):
             if "Id <>" in sql:
                 return [["c2"]]
-            return [["c1", "2", "OldName", "OldDesc"]]
+            return [["c1", "2", old_name_hex, old_desc_hex]]
 
         with patch("mup_weather_import._query_rows", side_effect=fake_dup):
             r_dup = mlc.rename_or_update_metadata(
@@ -200,7 +205,10 @@ class TestMupLibraryCatalog(unittest.TestCase):
         def fake_ok(db, sql, timeout=120, var_width=None):
             if "Id <>" in sql:
                 return []
-            return [["c1", "2", "OldName", "OldDesc"]]
+            if "FROM dbo.GeoData" in sql:
+                # extra_cols = ["Nature", "Title"]：Nature 数值列保持明文，Title 为 hex token
+                return [["g1", "2", "1", "OldGeo".encode("utf-16-le").hex().upper()]]
+            return [["c1", "2", old_name_hex, old_desc_hex]]
 
         with patch("mup_weather_import._query_rows", side_effect=fake_ok), \
              patch("mup_weather_import._run_sql", return_value=(True, "", "")) as mock_run:
@@ -217,6 +225,13 @@ class TestMupLibraryCatalog(unittest.TestCase):
             self.assertIn("N'OldName'", rb_txt)
             self.assertIn("N'OldDesc'", rb_txt)
 
+            r_geo = mlc.rename_or_update_metadata(
+                "MUPLocalDb_verify", "geodata", "g1", {"name": "Geo_New"},
+                apply=False, out_dir=out_dir,
+            )
+            self.assertTrue(r_geo.ok)
+            self.assertIn("N'OldGeo'", Path(r_geo.rollback_sql).read_text(encoding="utf-8"))
+
             r_app = mlc.rename_or_update_metadata(
                 "MUPLocalDb_verify", "weather", "c1",
                 {"name": "Mast_New"},
@@ -225,6 +240,161 @@ class TestMupLibraryCatalog(unittest.TestCase):
             self.assertTrue(r_app.ok)
             self.assertEqual(r_app.code, "OK")
             mock_run.assert_called_once()
+
+    def test_rename_chinese_text_uses_hex_literal(self) -> None:
+        out_dir = Path(self.tmp.name) / "audit_zh"
+        old_hex = "OldName".encode("utf-16-le").hex().upper()
+        zh_hex = "旧名".encode("utf-16-le").hex().upper()
+        seen_sqls: list[str] = []
+
+        def fake_query(db, sql, timeout=120, var_width=None):
+            seen_sqls.append(sql)
+            if "Id <>" in sql:
+                return []
+            return [["c1", "2", old_hex]]
+
+        with patch("mup_weather_import._query_rows", side_effect=fake_query):
+            res = mlc.rename_or_update_metadata(
+                "MUPLocalDb_verify", "weather", "c1", {"name": "旧名"},
+                apply=False, out_dir=out_dir,
+            )
+        self.assertTrue(res.ok)
+        apply_txt = Path(res.apply_sql).read_text(encoding="utf-8")
+        self.assertIn(f"CONVERT(nvarchar(max), 0x{zh_hex})", apply_txt)
+        dup_sqls = [s for s in seen_sqls if "Id <>" in s]
+        self.assertTrue(dup_sqls and f"CONVERT(nvarchar(max), 0x{zh_hex})" in dup_sqls[0])
+
+    def test_rename_readback_preserves_pipe_and_newline(self) -> None:
+        out_dir = Path(self.tmp.name) / "audit_fidelity"
+        raw_old = "a|b\n中文"
+        raw_old_hex = raw_old.encode("utf-16-le").hex().upper()
+
+        def fake_query(db, sql, timeout=120, var_width=None):
+            if "Id <>" in sql:
+                return []
+            return [["c1", "2", raw_old_hex]]
+
+        with patch("mup_weather_import._query_rows", side_effect=fake_query):
+            res = mlc.rename_or_update_metadata(
+                "MUPLocalDb_verify", "weather", "c1", {"name": "Mast_Safe"},
+                apply=False, out_dir=out_dir,
+            )
+        self.assertTrue(res.ok)
+        plan = json.loads(Path(res.plan_json).read_text(encoding="utf-8"))
+        self.assertEqual(plan["old_values"]["Name"], raw_old)
+        rb_txt = Path(res.rollback_sql).read_text(encoding="utf-8")
+        self.assertIn(f"CONVERT(nvarchar(max), 0x{raw_old_hex})", rb_txt)
+        self.assertNotIn("¦", rb_txt)
+
+    def test_rename_rejects_nul(self) -> None:
+        out_dir = Path(self.tmp.name) / "audit_nul"
+        res = mlc.rename_or_update_metadata(
+            "MUPLocalDb_verify", "weather", "c1", {"name": "a\x00b"},
+            apply=False, out_dir=out_dir,
+        )
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, "INPUT")
+
+    def test_guard_rejects_copy_db_outside_allowlist(self) -> None:
+        out_dir = Path(self.tmp.name) / "audit_guard"
+        r1 = mlc.rename_or_update_metadata(
+            "MUPLocalDb_copy", "weather", "c1", {"name": "X"},
+            apply=True, out_dir=out_dir,
+        )
+        self.assertFalse(r1.ok)
+        self.assertEqual(r1.code, "DB_GUARD")
+
+        r2 = mlc.safe_delete_item(
+            "MUPLocalDb_copy", "weather", "c1",
+            apply=True, out_dir=out_dir,
+        )
+        self.assertFalse(r2.ok)
+        self.assertEqual(r2.code, "DB_GUARD")
+
+    def test_guard_allows_verify_test_sandbox(self) -> None:
+        for db in ("MUPLocalDb_verify", "MUPLocalDb_test", "MUPLocalDb_sandbox"):
+            with self.subTest(db=db):
+                self.assertIsNone(mlc._check_prod_guard(db, allow_prod=False))
+                self.assertIsNone(mlc._check_prod_guard(db, allow_prod=True))
+        for prod_db in ("MUPLocalDb", "MUPDB"):
+            with self.subTest(prod_db=prod_db):
+                self.assertIsNotNone(mlc._check_prod_guard(prod_db, allow_prod=False))
+                self.assertIsNone(mlc._check_prod_guard(prod_db, allow_prod=True))
+
+    def test_all_write_sql_batches_set_xact_abort(self) -> None:
+        out_dir = Path(self.tmp.name) / "audit_tx"
+        old_hex = "OldName".encode("utf-16-le").hex().upper()
+
+        def fake_query(db, sql, timeout=120, var_width=None):
+            if "Id <>" in sql:
+                return []
+            return [["c1", "2", old_hex]]
+
+        with patch("mup_weather_import._query_rows", side_effect=fake_query):
+            res = mlc.rename_or_update_metadata(
+                "MUPLocalDb_verify", "weather", "c1", {"name": "NewName"},
+                apply=False, out_dir=out_dir,
+            )
+        batches = [
+            Path(res.apply_sql).read_text(encoding="utf-8"),
+            Path(res.rollback_sql).read_text(encoding="utf-8"),
+            mlc._build_weather_delete_sql("MUPLocalDb_verify", "c1"),
+            mlc._build_geodata_delete_sql("MUPLocalDb_verify", "g1", "f1"),
+            mlc._build_turbine_delete_sql("t1", "d1", "pc1", "tc1", "hc1"),
+        ]
+        for sql in batches:
+            self.assertTrue(sql.startswith("SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION;"), sql[:120])
+            self.assertEqual(sql.count("BEGIN TRANSACTION"), 1)
+
+    @unittest.skipUnless(os.environ.get("WT_SQL_LIVE") == "1", "需要真库：设 WT_SQL_LIVE=1")
+    def test_xact_abort_live_tempdb_atomicity(self) -> None:
+        setup_sql = (
+            "DROP TABLE IF EXISTS dbo.xa_c;\n"
+            "DROP TABLE IF EXISTS dbo.xa_p;\n"
+            "CREATE TABLE dbo.xa_p (id INT PRIMARY KEY);\n"
+            "CREATE TABLE dbo.xa_c (id INT PRIMARY KEY, pid INT NOT NULL "
+            "CONSTRAINT FK_xa_c_p FOREIGN KEY REFERENCES dbo.xa_p(id) ON DELETE NO ACTION);\n"
+            "INSERT INTO dbo.xa_p(id) VALUES (1);\n"
+            "INSERT INTO dbo.xa_c(id, pid) VALUES (10, 1), (11, 1);\n"
+        )
+        cleanup_sql = "DROP TABLE IF EXISTS dbo.xa_c;\nDROP TABLE IF EXISTS dbo.xa_p;\n"
+        try:
+            ok_init, out_init, err_init = mw._run_sql("tempdb", setup_sql)
+            self.assertTrue(ok_init, err_init or out_init)
+
+            # 1. 有 SET XACT_ABORT ON：第二句 FK 547 失败，整批回滚 -> 两行都还在 (1|1)
+            tx_abort_sql = (
+                "SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION;\n"
+                "DELETE FROM dbo.xa_c WHERE id = 10;\n"
+                "DELETE FROM dbo.xa_p WHERE id = 1;\n"
+                "COMMIT;\n"
+            )
+            ok_tx, _, _ = mw._run_sql("tempdb", tx_abort_sql)
+            self.assertFalse(ok_tx)
+            rows_after_abort = mw._query_rows(
+                "tempdb",
+                "SELECT (SELECT COUNT(*) FROM dbo.xa_c WHERE id = 10), "
+                "(SELECT COUNT(*) FROM dbo.xa_p WHERE id = 1);",
+            )
+            self.assertEqual(rows_after_abort, [["1", "1"]])
+
+            # 2. 无 XACT_ABORT 对照组：第二句 FK 547 失败但前句已提交 -> 部分提交 (0|1)
+            tx_noabort_sql = (
+                "SET NOCOUNT ON; SET XACT_ABORT OFF; BEGIN TRANSACTION;\n"
+                "DELETE FROM dbo.xa_c WHERE id = 10;\n"
+                "DELETE FROM dbo.xa_p WHERE id = 1;\n"
+                "COMMIT;\n"
+            )
+            ok_ctrl, _, _ = mw._run_sql("tempdb", tx_noabort_sql)
+            self.assertFalse(ok_ctrl)
+            rows_after_ctrl = mw._query_rows(
+                "tempdb",
+                "SELECT (SELECT COUNT(*) FROM dbo.xa_c WHERE id = 10), "
+                "(SELECT COUNT(*) FROM dbo.xa_p WHERE id = 1);",
+            )
+            self.assertEqual(rows_after_ctrl, [["0", "1"]])
+        finally:
+            mw._run_sql("tempdb", cleanup_sql)
 
     def test_safe_delete_blocks_referenced_and_allows_unreferenced(self) -> None:
         out_dir = Path(self.tmp.name) / "del_audit"
