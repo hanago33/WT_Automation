@@ -273,6 +273,42 @@ class TestBuildRowsMapping(unittest.TestCase):
             SYNTH_POINTS)
         self.assertTrue([e for e in errors if "无法确定工程投影" in e], errors)
 
+    def test_resolve_project_epsg_direct_cases(self):
+        # 1. 显式平面 target_epsg 优先
+        epsg, basis, warns = fill.resolve_project_epsg(
+            {"terrain_epsg": 4326, "domain_center_x": 40390100}, target_epsg=4528)
+        self.assertEqual(epsg, 4528)
+        self.assertEqual(basis, "explicit")
+        self.assertEqual(warns, [])
+
+        # 2. 经纬度 tif + 40 带中心 X → 推断 4528 并给出提示
+        epsg, basis, warns = fill.resolve_project_epsg(
+            {"terrain_epsg": 4326, "domain_center_x": 40390100})
+        self.assertEqual(epsg, 4528)
+        self.assertEqual(basis, "inferred_from_center_x")
+        self.assertTrue(any("4326" in w and "4528" in w for w in warns), warns)
+
+        # 3. 显式经纬度 target_epsg=4326：不能当工程投影；有带号时推断并告警，无带号时返回 None
+        epsg, basis, warns = fill.resolve_project_epsg(
+            {"domain_center_x": 40390100}, target_epsg=4326)
+        self.assertEqual(epsg, 4528)
+        self.assertTrue(any("4326" in w and "4528" in w for w in warns), warns)
+        epsg_none, basis_none, _ = fill.resolve_project_epsg(
+            {"domain_center_x": 533190.0}, target_epsg=4326)
+        self.assertIsNone(epsg_none)
+        self.assertEqual(basis_none, "geographic_target_unresolved")
+        # 且 build_rows 不得把 4326 写进 site 行，必须走经纬度错误分支
+        _rows, _w, _m, errs = fill.build_rows(
+            _summary(terrain_epsg="", domain_center_x="533190.0"),
+            SYNTH_POINTS, overrides={"target_epsg": 4326})
+        self.assertTrue(any("不能是经纬度 EPSG:4326" in e for e in errs), errs)
+
+        # 4. 无声明且 X 无带号 → None
+        epsg_u, basis_u, _ = fill.resolve_project_epsg(
+            {"terrain_epsg": "", "domain_center_x": 533190.0})
+        self.assertIsNone(epsg_u)
+        self.assertEqual(basis_u, "unresolved")
+
     def test_mapping_row_height_from_turbine_reference(self):
         # 绘图高度必须来自项目（CFT/.wtg 轮毂高），不能落到金样 125 m
         row = self.rows["mapping"][0]

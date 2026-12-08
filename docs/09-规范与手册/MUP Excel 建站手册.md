@@ -401,6 +401,11 @@ synthesis 行的 `wait-cfd-timeout-min` 与发送宿主发送综合前的完成�
 | `epsg` | int | | 站点声明投影 EPSG，**投影的唯一口径**（2026-11-27）：写者按内置 MUP 目录同款模板生成 WKT（CGCS2000 带前缀 3° 带系 4513–4533、6° 带系 4491–4501；4531 的 725 字符官方文本逐字节锚证），并校验 `center-x` 落在该带（40 带 = 4528 / CM 120 / 假东 40500000）。非模板族 EPSG 写者 `INPUT` 拒绝 → 改用 `wkt-file`。`mup_project_excel_fill` 会按工程解析值自动填本列；tif/资料库没有 EPSG 声明时按站点中心 X 的带号前缀推断（40 带 → 4528），推断不出才要求预览⑤手工指定 |
 | `replace` | bool | | 副本库内删同名站点后重建 |
 
+> **地形 tif EPSG 与工程 EPSG 分离（2026-12-08 统一口径，参见官方问答第 21 期）**：
+> - 地形/粗糙度 tif 的 EPSG 只描述文件自身投影（例如 NASADEM / ESA WorldCover 为 WGS84 Geographic **EPSG:4326**），只用于地形/采样与文件登记；**不能**替代工程投影。
+> - 工程/模型投影描述站点与计算域的平面坐标（如 8 位带前缀 X 的前两位为带号，40 带 → CGCS2000 3° GK **EPSG:4528**）。
+> - `mup_project_excel_fill.resolve_project_epsg` 是建站工作簿生成与 UI 预览/体检卡/计算域覆盖判定的唯一解析入口（`target_epsg` 显式平面 > `terrain_epsg` 平面 > 经纬度 tif 或无声明时按站点中心 X 带号推断）。覆盖判定（`mup_environment_plan.domain_bbox`）必须使用工程 EPSG 把计算域转到 WGS84，不再把 4326 当作计算域平面投影。
+
 ### 5.3 terrain
 
 | 列 | 类型 | 必填 | 说明 |

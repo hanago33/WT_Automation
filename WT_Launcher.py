@@ -1366,45 +1366,36 @@ def _register_vault_files(rows, db, vault_root, epsg, runner=None, name=None,
 
 
 def _project_target_epsg(summary=None, crs_reader=None, default=DEFAULT_REGISTER_EPSG):
-    """项目解析出的目标 EPSG：显式值/tif 声明 > 中心坐标带号前缀 > default。
+    """项目解析出的目标 EPSG：委托 `mup_project_excel_fill.resolve_project_epsg` 统一口径。
 
     crs_reader 可注入（测试用假实现）：crs_reader(path) → {"epsg": int|None}。
     默认值 4531 只在完全没有坐标线索时兜底，不再无条件套用（旧行为会把
     40 带工程按 43 带显示）。
     """
-    data = summary or {}
-    for key in ("target_epsg", "terrain_epsg"):
-        value = data.get(key)
-        try:
-            if value not in (None, ""):
-                return int(value)
-        except (TypeError, ValueError):
-            pass
-    path = str(data.get("terrain_file") or "").strip()
-    if path and crs_reader is not None:
-        try:
-            info = crs_reader(path) or {}
-        except Exception:  # noqa: BLE001 —— 读不到投影就按默认走
-            info = {}
-        epsg = info.get("epsg")
-        try:
-            epsg = int(epsg)
-        except (TypeError, ValueError):
-            epsg = 0
-        # user-defined（32767）不是可用的目标投影，按「取不到」处理。
-        if epsg > 0 and epsg != 32767:
-            return epsg
-    # 解析不到投影时按站点中心 X 的带号前缀兜底（40 带 → 4528）。旧默认 4531
-    # 会把 40 带工程当 43 带显示（内网绘图框歪斜/位置错位的成因），
-    # 只有前缀判断不了（无中心坐标 / 非带前缀坐标）才退回 default。
-    try:
-        center_x = float(data.get("domain_center_x"))
-    except (TypeError, ValueError):
-        center_x = None
-    if center_x is not None:
-        inferred = terrain_io.prefixed_epsg_from_easting(center_x)
-        if inferred is not None:
-            return inferred
+    data = dict(summary or {})
+    crs_epsg = 0
+    if not data.get("terrain_epsg"):
+        path = str(data.get("terrain_file") or "").strip()
+        if path and crs_reader is not None:
+            try:
+                info = crs_reader(path) or {}
+            except Exception:  # noqa: BLE001 —— 读不到投影就按默认走
+                info = {}
+            try:
+                crs_epsg = int(info.get("epsg") or 0)
+            except (TypeError, ValueError):
+                crs_epsg = 0
+            # user-defined（32767）不是可用的目标投影，按「取不到」处理。
+            if crs_epsg > 0 and crs_epsg != 32767:
+                data["terrain_epsg"] = crs_epsg
+            else:
+                crs_epsg = 0
+    import mup_project_excel_fill as _mpef
+    resolved, _, _ = _mpef.resolve_project_epsg(data, target_epsg=data.get("target_epsg"))
+    if resolved is not None:
+        return int(resolved)
+    if crs_epsg > 0:
+        return crs_epsg
     return int(default)
 
 
@@ -6717,17 +6708,35 @@ class LauncherApp:
                  font=("Microsoft YaHei UI", 8), anchor="w", justify="left").pack(
                      side=tk.LEFT, fill=tk.X, expand=True)
 
-        # 覆盖判定用的目标 EPSG（与③同口径：人工覆盖 > tif GeoKeys > 中心坐标带号前缀 > 4531）。
+        # 覆盖判定用的工程投影 EPSG：与建站 mup_project_excel_fill.build_rows 同一口径
+        # （params.targetEpsg > 平面 terrain_epsg > 经纬度 tif/无声明时按中心 X 带号推断）。
+        import mup_project_excel_fill as _mpef
         try:
             import mup_input_contract as _mic_epsg
             _crs_reader_for_plan = _mic_epsg.read_geotiff_crs
-        except Exception:  # noqa: BLE001 —— 读不到投影就按默认 EPSG 走
+        except Exception:  # noqa: BLE001 —— 读不到投影就按 summary 现有字段走
             _crs_reader_for_plan = None
+        _plan_summary = dict(summary or {})
+        if not _plan_summary.get("terrain_epsg") and _crs_reader_for_plan is not None:
+            _tpath = str(_plan_summary.get("terrain_file") or "").strip()
+            if _tpath:
+                try:
+                    _tinfo = _crs_reader_for_plan(_tpath) or {}
+                    _tepsg = int(_tinfo.get("epsg") or 0)
+                    if _tepsg > 0 and _tepsg != 32767:
+                        _plan_summary["terrain_epsg"] = _tepsg
+                except Exception:  # noqa: BLE001
+                    pass
         _epsg_text = str(params.get("targetEpsg") or "").strip()
-        if _epsg_text.isdigit() and int(_epsg_text) > 0:
-            plan_epsg = int(_epsg_text)
-        else:
-            plan_epsg = _project_target_epsg(summary, _crs_reader_for_plan)
+        _explicit_target = (int(_epsg_text)
+                            if (_epsg_text.isdigit() and int(_epsg_text) > 0)
+                            else None)
+        plan_epsg, _plan_epsg_basis, _plan_epsg_warnings = _mpef.resolve_project_epsg(
+            _plan_summary, _explicit_target)
+        _terrain_self_epsg = (
+            _mpef._epsg_value(_plan_summary.get("terrain_epsg"))
+            or _mpef._epsg_from_selection(_plan_summary.get("terrain_selection"))
+        )
 
         # ── 两栏：左=可用资料库（扫描结果），右=挂载顺序（上=先）────────────
         # 地形/粗糙度各一组。项目本地文件自动进右栏最上方（项目实测）；库内分幅
@@ -6750,15 +6759,26 @@ class LauncherApp:
                           "roughness": tk.StringVar(value="显示 0 / 共 0 条")}
         coverage_vars = {"terrain": tk.StringVar(value="地形覆盖：计算中…"),
                          "roughness": tk.StringVar(value="粗糙度覆盖：计算中…")}
-        plan_domain = mep.domain_bbox(summary, plan_epsg)
-        domain_text = "计算域：中心 X={} Y={}；内圆 R={}；外圆 Router={}；EPSG:{}".format(
+        plan_domain = mep.domain_bbox(summary, plan_epsg or 0)
+        _proj_desc = ("工程投影 EPSG:{}".format(plan_epsg)
+                      if plan_epsg is not None else "工程投影 未解析")
+        if _terrain_self_epsg is not None and _terrain_self_epsg != plan_epsg:
+            _proj_desc += "（地形 tif 自身 EPSG:{}，仅用于地形/采样）".format(
+                int(_terrain_self_epsg))
+        domain_text = "计算域：中心 X={} Y={}；内圆 R={}；外圆 Router={}；{}".format(
             summary.get("domain_center_x") or "?",
             summary.get("domain_center_y") or "?",
             summary.get("domain_radius_r") or "?",
             summary.get("domain_outer_radius") or "?",
-            plan_epsg)
+            _proj_desc)
         if plan_domain.get("bbox_wgs84") is None:
-            domain_text += "（{}）".format(plan_domain.get("note") or "覆盖结论未知")
+            if (plan_epsg is None
+                    and plan_domain.get("center_x") is not None
+                    and plan_domain.get("outer_radius") is not None):
+                _unknown_note = "无法确定工程投影 EPSG，覆盖结论按未知处理"
+            else:
+                _unknown_note = plan_domain.get("note") or "覆盖结论未知"
+            domain_text += "（{}）".format(_unknown_note)
         tk.Label(library, text=domain_text, bg=theme["bg"], fg=theme["muted"],
                  font=("Microsoft YaHei UI", 8), anchor="w",
                  justify="left", wraplength=wt_dpi.scale(980)).pack(fill=tk.X, pady=(2, 4))
@@ -6779,7 +6799,7 @@ class LauncherApp:
                 import wt_environment_view as _wev
                 _wev.open_environment_view(
                     dialog, summary, plan_state, points=None,
-                    epsg=plan_epsg, theme=theme, candidates=candidates)
+                    epsg=plan_epsg or 0, theme=theme, candidates=candidates)
             except Exception as _exc:  # noqa: BLE001 —— 可视化失败不阻断参数预览
                 messagebox.showerror(
                     "打开覆盖可视化失败", _redact_credentials(_exc), parent=dialog)
@@ -7155,7 +7175,7 @@ class LauncherApp:
                 results = []
                 for layer in targets:
                     try:
-                        bounds = mep.local_raster_bounds(layer.get("path"), plan_epsg)
+                        bounds = mep.local_raster_bounds(layer.get("path"), plan_epsg or 0)
                     except Exception:  # noqa: BLE001
                         bounds = None
                     results.append((layer, bounds))
@@ -9553,8 +9573,13 @@ class LauncherApp:
                 }
             if isinstance(plan, dict) and (plan.get("terrain") or plan.get("roughness")):
                 import mup_environment_plan as _mep
-                epsg_val = int(summary.get("terrain_epsg") or params_dict.get("targetEpsg") or 0)
-                dom = _mep.domain_bbox(summary, epsg_val)
+                import mup_project_excel_fill as _mpef
+                _epsg_text = str(params_dict.get("targetEpsg") or "").strip()
+                _explicit_target = (int(_epsg_text)
+                                    if (_epsg_text.isdigit() and int(_epsg_text) > 0)
+                                    else None)
+                epsg_val, _, _ = _mpef.resolve_project_epsg(summary, _explicit_target)
+                dom = _mep.domain_bbox(summary, epsg_val or 0)
                 bbox = dom.get("bbox_wgs84")
                 if bbox:
                     def _nature_cov(items):
