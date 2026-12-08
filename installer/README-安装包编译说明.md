@@ -130,6 +130,10 @@ D:\WT_Automation\
 
 **故意不装到 Program Files**：项目把 `logs/`、`launcher_state.json` 写在源码根，装到只读目录会直接报错。`D:\WT_Automation` 可写，规避这个问题。
 
+> 注意：安装目录里还会有一份仓库自带的 `启动WT自动化总控台.bat`，它内部写死 `D:\wt_python`（内网路径）。
+> 测试机请用桌面快捷方式或 `WT Console.bat` 启动，不要双击那个文件。
+> 这两个文件名不同，不会互相覆盖；`deploy_release` 更新时也不会改动 `WT Console.bat`。
+
 ### 后续更新：直接用 deploy_release
 
 源码铺在 `{app}` 根、而不是 `{app}\app` 子目录，就是为了让内网现有的更新流程**原样可用**：
