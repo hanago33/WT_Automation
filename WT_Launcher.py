@@ -1365,6 +1365,48 @@ def _register_vault_files(rows, db, vault_root, epsg, runner=None, name=None,
     return results
 
 
+def _register_target_epsg(summary=None, crs_reader=None,
+                          default=DEFAULT_REGISTER_EPSG):
+    """登记到资料库的默认 EPSG：文件/目标自身口径，不是工程投影口径。
+
+    优先级：显式 target_epsg > summary.terrain_epsg > tif GeoKeys >
+    中心坐标带号前缀 > default。登记的是 vault 文件本身，NASADEM 分幅
+    （EPSG:4326）必须按 4326 登记；不能拿工程投影 4528 顶替，否则 MUP
+    会按错误投影解释该 tif。工程预览/覆盖判定请用 `_project_target_epsg`。
+    """
+    data = summary or {}
+    for key in ("target_epsg", "terrain_epsg"):
+        value = data.get(key)
+        try:
+            if value not in (None, ""):
+                return int(value)
+        except (TypeError, ValueError):
+            pass
+    path = str(data.get("terrain_file") or "").strip()
+    if path and crs_reader is not None:
+        try:
+            info = crs_reader(path) or {}
+        except Exception:  # noqa: BLE001 —— 读不到投影就按默认走
+            info = {}
+        epsg = info.get("epsg")
+        try:
+            epsg = int(epsg)
+        except (TypeError, ValueError):
+            epsg = 0
+        # user-defined（32767）不是可用的目标投影，按「取不到」处理。
+        if epsg > 0 and epsg != 32767:
+            return epsg
+    try:
+        center_x = float(data.get("domain_center_x"))
+    except (TypeError, ValueError):
+        center_x = None
+    if center_x is not None:
+        inferred = terrain_io.prefixed_epsg_from_easting(center_x)
+        if inferred is not None:
+            return inferred
+    return int(default)
+
+
 def _project_target_epsg(summary=None, crs_reader=None, default=DEFAULT_REGISTER_EPSG):
     """项目解析出的目标 EPSG：委托 `mup_project_excel_fill.resolve_project_epsg` 统一口径。
 
@@ -7305,7 +7347,7 @@ class LauncherApp:
         except Exception:  # noqa: BLE001 —— 读不到投影就按默认 EPSG 走
             _crs_reader = None
         epsg_var = tk.StringVar(
-            value=str(_project_target_epsg(summary, _crs_reader)))
+            value=str(_register_target_epsg(summary, _crs_reader)))
         tk.Label(register_ctrl, text="登记 EPSG", bg=theme["bg"], fg=theme["muted"],
                  font=("Microsoft YaHei UI", 8, "bold"), anchor="w").pack(fill=tk.X)
         tk.Entry(register_ctrl, textvariable=epsg_var, width=12,
