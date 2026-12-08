@@ -220,7 +220,7 @@ def test_profile_module_used_when_available(monkeypatch):
     fake_prof = {
         "name": "内网-测试",
         "db": "MUPLocalDb_verify",
-        "vault_root": "H:/ProgramData/Meteodyn/MUP",
+        "vault_root": "X:/vault",
         "login": "liaot",
         "password": "SECRET-PW",
         "conn_str": "Server=secret-host;Database=secret-db",
@@ -231,7 +231,7 @@ def test_profile_module_used_when_available(monkeypatch):
     info = it.load_connection_info(env={})
     assert info["name"] == "内网-测试"
     assert info["db"] == "MUPLocalDb_verify"
-    assert info["vault_root"] == "H:/ProgramData/Meteodyn/MUP"
+    assert info["vault_root"] == "X:/vault"
     assert info["login"] == "liaot"
     # 绝不显示口令/连接串
     assert "SECRET-PW" not in json.dumps(info)
