@@ -1,6 +1,6 @@
 # MUP 资料库管理逆向与安全边界规范
 
-> 本文档为阶段 2 产物，基于对 MUP（`H:\Program Files\Meteodyn\MeteodynUniverse\`）托管程序集的 **REA（Reverse Engineer Anything）** 静态分析与本地库 `MUPLocalDb` 只读 Schema/外键核查（仅用于理解表结构与删除/引用约束，绝不触碰授权/加密狗逻辑）。
+> 本文档为阶段 2 产物，基于对 MUP（`%ProgramFiles%\Meteodyn\MeteodynUniverse\`）托管程序集的 **REA（Reverse Engineer Anything）** 静态分析与本地库 `MUPLocalDb` 只读 Schema/外键核查（仅用于理解表结构与删除/引用约束，绝不触碰授权/加密狗逻辑）。
 
 ---
 

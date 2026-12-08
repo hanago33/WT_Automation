@@ -32,7 +32,7 @@
 ### 2.2 第二阶段：MUP 三大资料库 REA 逆向、引用检查与维护面板（`a5719dd`）
 
 1. **REA 静态取证与约束梳理**：
-   - 取证目标限于 MUP 业务程序集（`MTDClimatologyServices.dll`、`MTDClimatologyDomainModelContext.dll`、`MTDClimatologyWpf.dll`、`MTDGeoDataServices.dll`、`MTDGeoDataDomainModelContext.dll`、`MTDGeoDataWpf.dll`、`MTDFileServices.dll`、`MTDWindTurbineTypeServices.dll`、`MTDWindTurbineTypeDomainModelContext.dll`、`MTDWindTurbineTypesWpf.dll`、`MTDSiteDomainModelContext.dll`、`MTDWRAAnalysisDomainModelContext.dll`、`MTDCFDDomainModelContext.dll`、`MTDManagementCommand.dll`）与本地 `MUPLocalDb` 只读外键检查（56 条外键关系），明确记录于 [MUP资料库管理逆向与安全边界规范.md](file:///H:/ORCA/Workspaces_1/WT_Automation/pyside6-env-view/docs/09-规范与手册/MUP资料库管理逆向与安全边界规范.md)。
+   - 取证目标限于 MUP 业务程序集（`MTDClimatologyServices.dll`、`MTDClimatologyDomainModelContext.dll`、`MTDClimatologyWpf.dll`、`MTDGeoDataServices.dll`、`MTDGeoDataDomainModelContext.dll`、`MTDGeoDataWpf.dll`、`MTDFileServices.dll`、`MTDWindTurbineTypeServices.dll`、`MTDWindTurbineTypeDomainModelContext.dll`、`MTDWindTurbineTypesWpf.dll`、`MTDSiteDomainModelContext.dll`、`MTDWRAAnalysisDomainModelContext.dll`、`MTDCFDDomainModelContext.dll`、`MTDManagementCommand.dll`）与本地 `MUPLocalDb` 只读外键检查（56 条外键关系），明确记录于 [MUP资料库管理逆向与安全边界规范.md](../../09-规范与手册/MUP资料库管理逆向与安全边界规范.md)。
    - **安全审计底线**：全程不分析、不触碰授权/加密狗模块（`MTDAccessAuthorization`、`MTDLicenceModel` 等）。
 2. **数据层实现**（`mup_library_catalog.py`）：
    - **目录扫描复用**：地形/粗糙度复用 `mup_environment_library.scan_db`，风机复用 `mup_turbine_library.scan`，气象一次聚合高度层/矩阵与引用统计，避免 N+1 查询；
