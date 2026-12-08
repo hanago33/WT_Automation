@@ -16728,7 +16728,7 @@ class LauncherApp:
                 continue
             from pathlib import Path as _Path
             tim_path = str(rc.get("mastImportFilePath") or "").strip()
-            cfg = "" if rc.get("configSource") == "none" else str(rc.get("configFilePath") or "").strip()
+            cfg = wt_project_workdir_parser.config_xml_from_rc(rc)
             ti_path = str(rc.get("tiFilePath") or "").strip()
             tisd_path = str(rc.get("tisFilePath") or "").strip()
             height, h_note = bqt.weather_measure_height(tim_path, cfg)

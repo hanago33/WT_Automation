@@ -917,6 +917,23 @@ def find_mast_config_xml(input_root, mast_name):
     return candidates[0], candidates
 
 
+def config_xml_from_rc(rc) -> str:
+    """runtime_config → 该塔的按塔配置 XML 路径（唯一口径）。
+
+    `parse_all_masts` / `parse_project_work_dir` 保证：
+      · configSource == "file" → 必有 configFilePath；
+      · configSource == "none" → 必无 configFilePath（该塔走「不导入配置」的基础流程）。
+    来源未判定（缺失或其它值）时返回 ""：不猜路径，由调用方按「无 XML」处理。
+    """
+    rc = rc or {}
+    source = str(rc.get("configSource") or "").strip().lower()
+    if source == "none":
+        return ""
+    if source != "file":
+        return ""
+    return str(rc.get("configFilePath") or "").strip()
+
+
 def _resolve_roughness_slot(input_root, project_params):
     """粗糙度槽位（P0）：项目文件 > 显式索引名 > MUP 内置默认索引。
 
@@ -1727,6 +1744,7 @@ def parse_all_masts(work_dir, project_params=None, flow_path=None):
     塔名、经纬度、海拔、轮毂高与 tim/TI/TISD 文件路径都在 `runtime_config` 内
     （`mastName` / `latitude` / `longitude` / `elevation` / `hubHeight` /
     `mastImportFilePath` / `tiFilePath` / `tisFilePath`），顶层没有这些键。
+    配置 XML 用 `config_xml_from_rc(rc)` 取，不要在调用方各自拼 `configSource` 判断。
     若无 CFT信息.txt，则返回单元素列表（原单塔逻辑）。
     """
     work_dir = (work_dir or "").strip().rstrip("\\/")
