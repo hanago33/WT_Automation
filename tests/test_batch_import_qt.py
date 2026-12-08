@@ -407,6 +407,32 @@ class BatchHelpersTests(unittest.TestCase):
             self.assertEqual(res[0]["code"], ImportCode.INPUT)
             self.assertIn("经纬度", res[0]["message"])
 
+    def test_weather_batch_rejects_invalid_elevation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tim_file = Path(tmp) / "M1.tim"
+            tim_file.write_bytes(b"\x0bVERSION2.0\n")
+            with mock.patch("mup_weather_import.run", autospec=True) as m_wx:
+                res_bad = bqt.execute_weather_batch(
+                    [{"name": "M1", "lon": "121.4", "lat": "31.2", "elev": "abc",
+                      "height": "140", "tim_path": str(tim_file)}],
+                    db="MUPLocalDb_verify", vault_root=tmp, apply=False,
+                    allow_prod=False, on_existing="fail", out_root=tmp)
+            m_wx.assert_not_called()
+            self.assertFalse(res_bad[0]["ok"])
+            self.assertEqual(res_bad[0]["code"], ImportCode.INPUT)
+            self.assertIn("海拔", res_bad[0]["message"])
+
+            with mock.patch("mup_weather_import.run", autospec=True,
+                            return_value=_FakeRes(True, "wx ok")) as m_wx_ok:
+                res_empty = bqt.execute_weather_batch(
+                    [{"name": "M1", "lon": "121.4", "lat": "31.2", "elev": "",
+                      "height": "140", "tim_path": str(tim_file)}],
+                    db="MUPLocalDb_verify", vault_root=tmp, apply=False,
+                    allow_prod=False, on_existing="fail", out_root=tmp)
+            self.assertTrue(res_empty[0]["ok"])
+            m_wx_ok.assert_called_once()
+            self.assertEqual(m_wx_ok.call_args.args[0].elevation, 0.0)
+
 
 @unittest.skipUnless(_HAS_QT, "PySide6 不可用，跳过批量工作台 Qt 测试")
 class BatchWorkbenchQtTests(unittest.TestCase):

@@ -450,25 +450,21 @@ def execute_weather_batch(items: list[dict[str, Any]], *, db: str, vault_root: s
                 continue
             lon_text = str(item.get("lon") or "").strip()
             lat_text = str(item.get("lat") or "").strip()
+            elev_text = str(item.get("elev") or "").strip()
+            height_text = str(item.get("height") or "").strip()
+            bad_msg = "缺经纬度（请在表格里补填）"
             try:
                 if not lon_text or not lat_text:
-                    raise ValueError("empty")
+                    raise ValueError(bad_msg)
                 lon = float(lon_text)
                 lat = float(lat_text)
-            except ValueError:
-                res_dict = {"index": idx, "ok": False, "code": mw.ImportCode.INPUT,
-                            "message": "缺经纬度（请在表格里补填）"}
-                results.append(res_dict)
-                if progress_cb is not None:
-                    progress_cb(idx, res_dict)
-                continue
-            elev = float(str(item.get("elev") or "0").strip() or 0)
-            height_text = str(item.get("height") or "").strip()
-            try:
+                bad_msg = "海拔不是有效数值（请在表格里补填）"
+                elev = float(elev_text) if elev_text else 0.0
+                bad_msg = "测量高度不是有效数值（请在表格里补填）"
                 height: Optional[float] = float(height_text) if height_text else None
             except ValueError:
                 res_dict = {"index": idx, "ok": False, "code": mw.ImportCode.INPUT,
-                            "message": "测量高度不是有效数值（请在表格里补填）"}
+                            "message": bad_msg}
                 results.append(res_dict)
                 if progress_cb is not None:
                     progress_cb(idx, res_dict)
