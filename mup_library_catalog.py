@@ -255,12 +255,17 @@ def _float_or(value: Any) -> Optional[float]:
         return None
 
 
-def _sql_nvarchar(value: Optional[str]) -> str:
-    """构造安全的 Unicode SQL 字符串常量 `N'...'`（禁止 NUL 字节）。"""
-    if value is None:
-        return "NULL"
-    text = str(value).replace("\x00", "")
-    return "N'" + text.replace("'", "''") + "'"
+def _decode_text_token(tok: Any) -> Optional[str]:
+    """hex 通道读回的真值（style 2 无 0x 前缀）；'NULL' 关键字 → None。"""
+    text = str(tok if tok is not None else "").strip()
+    if not text:
+        return ""
+    if text.upper() == "NULL":
+        return None
+    try:
+        return bytes.fromhex(text).decode("utf-16-le")
+    except (ValueError, UnicodeDecodeError):
+        return text          # 非 hex 形状：保留原值，不猜
 
 
 def _owner_login_map(db: str) -> dict[str, str]:
@@ -1153,9 +1158,15 @@ def _write_audit_artifacts(
     return str(plan_dir), str(pj), str(asql), str(rsql)
 
 
+_TX_PREFIX = "SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION;\n"
+
+
 def _check_prod_guard(db: str, allow_prod: bool) -> Optional[str]:
     if mw.is_prod_db(db) and not allow_prod:
         return f"拒绝写入受保护主库 {db!r}：请先切换到副本库，或显式开启允许写入主库并完成名称确认。"
+    if not mw.is_prod_db(db) and not mw.apply_ok(db):
+        return (f"目标库 {db!r} 不在写入允许列表：只允许主库（需显式授权 + 名称确认）"
+                f"或 _verify/_test/_sandbox 结尾的副本库。")
     return None
 
 
@@ -1231,6 +1242,8 @@ def rename_or_update_metadata(
         col, dtype = fmap[key]
         if dtype == "text":
             s = "" if val is None else str(val).strip()
+            if "\x00" in s:
+                return MutationResult(False, "INPUT", "文本字段不能含 NUL 字符", k, iid, apply=apply)
             if col == name_col and not s:
                 return MutationResult(False, "INPUT", "名称/标题不能为空", k, iid, apply=apply)
             mapped[col] = ("text", s)
@@ -1244,10 +1257,16 @@ def rename_or_update_metadata(
         return MutationResult(False, "INPUT", "未提供任何要修改的字段", k, iid, apply=apply)
 
     cols_to_read = ["Id", "ISNULL(CAST(AccessLevel AS varchar(10)),'-1')"]
-    extra_cols = sorted(set(mapped.keys()) | ({ "Nature" } if k == "geodata" else set()))
+    extra_cols = sorted(set(mapped.keys()) | ({"Nature"} if k == "geodata" else set()))
+    text_cols: set[str] = set()
     for col in extra_cols:
-        if fmap.get(next((fk for fk, (fc, _) in fmap.items() if fc == col), ""), (col, "text"))[1] == "text" and col != "Nature":
-            cols_to_read.append(mel.sql_text_expr(col))
+        is_text = (col != "Nature" and fmap.get(
+            next((fk for fk, (fc, _) in fmap.items() if fc == col), ""), (col, "text"))[1] == "text")
+        if is_text:
+            text_cols.add(col)
+            cols_to_read.append(
+                f"CASE WHEN {col} IS NULL THEN 'NULL' "
+                f"ELSE CONVERT(varchar(max), CONVERT(varbinary(max), {col}), 2) END")
         else:
             cols_to_read.append(col)
 
@@ -1267,12 +1286,15 @@ def rename_or_update_metadata(
             k, iid, apply=apply,
         )
 
-    old_vals = {col: cur_row[2 + idx] for idx, col in enumerate(extra_cols)}
+    old_vals = {
+        col: (_decode_text_token(cur_row[2 + idx]) if col in text_cols else cur_row[2 + idx])
+        for idx, col in enumerate(extra_cols)
+    }
 
     # 改名唯一性检查
     if name_col in mapped:
         new_name = mapped[name_col][1]
-        dup_where = f"{name_col} = {_sql_nvarchar(new_name)} AND Id <> {mw._sql_literal(iid)}"
+        dup_where = f"{name_col} = {mw._sql_text(new_name)} AND Id <> {mw._sql_literal(iid)}"
         if k == "geodata":
             dup_where += f" AND Nature = {_int_or(old_vals.get('Nature'), 1)}"
         dup = mw._query_rows(db_name, f"SELECT TOP 1 Id FROM dbo.{table} WHERE {dup_where};") or []
@@ -1287,9 +1309,9 @@ def rename_or_update_metadata(
     rollback_parts: list[str] = []
     for col, (dtype, new_val) in mapped.items():
         if dtype == "text":
-            set_parts.append(f"{col} = {_sql_nvarchar(new_val)}")
-            old_raw = old_vals.get(col, "")
-            rollback_parts.append(f"{col} = {_sql_nvarchar(old_raw)}")
+            set_parts.append(f"{col} = {mw._sql_text(new_val)}")
+            old_val = old_vals.get(col)
+            rollback_parts.append(f"{col} = {mw._sql_text(old_val)}")
         else:
             set_parts.append(f"{col} = {'NULL' if new_val is None else repr(float(new_val))}")
             old_num = _float_or(old_vals.get(col))
@@ -1299,12 +1321,12 @@ def rename_or_update_metadata(
         set_parts.append("ModificationDate = GETUTCDATE()")
 
     apply_sql = (
-        "BEGIN TRANSACTION;\n"
+        f"{_TX_PREFIX}"
         f"UPDATE dbo.{table} SET {', '.join(set_parts)} WHERE Id = {mw._sql_literal(iid)};\n"
         "COMMIT;\n"
     )
     rollback_sql = (
-        "BEGIN TRANSACTION;\n"
+        f"{_TX_PREFIX}"
         f"UPDATE dbo.{table} SET {', '.join(rollback_parts)} WHERE Id = {mw._sql_literal(iid)};\n"
         "COMMIT;\n"
     )
@@ -1347,8 +1369,8 @@ def rename_or_update_metadata(
 def _build_weather_delete_sql(db: str, cid: str) -> str:
     lit = mw._sql_literal(cid)
     return (
-        "BEGIN TRANSACTION;\n"
-        f"DELETE f FROM dbo.Files f "
+        _TX_PREFIX
+        + f"DELETE f FROM dbo.Files f "
         f"INNER JOIN dbo.ClimatologyTimeSeries ts ON f.ClimatologyTimeSeries_Id = ts.Id "
         f"INNER JOIN dbo.ClimatologyHeights h ON (ts.ClimatologyHeight_TimeSeries_Id = h.Id OR ts.ClimatologyHeight_CorrectedTimeSeries_Id = h.Id) "
         f"WHERE h.Climatology_Id = {lit};\n"
@@ -1375,7 +1397,7 @@ def _build_weather_delete_sql(db: str, cid: str) -> str:
 
 def _build_geodata_delete_sql(db: str, gid: str, file_id: str) -> str:
     glit = mw._sql_literal(gid)
-    lines = ["BEGIN TRANSACTION;", f"DELETE FROM dbo.GeoData WHERE Id = {glit};"]
+    lines = [_TX_PREFIX.rstrip("\n"), f"DELETE FROM dbo.GeoData WHERE Id = {glit};"]
     if file_id:
         flit = mw._sql_literal(file_id)
         # 仅在没有任何 GeoData / 其他业务表引用该 Files 行时清理孤立 Files 记录
@@ -1392,7 +1414,7 @@ def _build_geodata_delete_sql(db: str, gid: str, file_id: str) -> str:
 def _build_turbine_delete_sql(tid: str, design_id: str, pcoll: str, tcoll: str, hcoll: str) -> str:
     lit = mw._sql_literal(tid)
     lines = [
-        "BEGIN TRANSACTION;",
+        _TX_PREFIX.rstrip("\n"),
         f"DELETE FROM dbo.WTTypeVersion WHERE WTType_Id = {lit};",
         f"DELETE FROM dbo.WTType WHERE Id = {lit};",
     ]
