@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>WT_Automation · MUP 逆向与工程文档阅读器</title>
+
+  <!-- Offline CSS Assets -->
+  <link rel="stylesheet" href="lib/katex/katex.min.css">
+  <link rel="stylesheet" href="lib/prism/prism.min.css">
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+
+  <!-- Top App Header -->
+  <header class="app-header">
+    <div class="brand-section">
+      <div class="brand-logo">
+        <!-- SVG Wind Turbine Icon -->
+        <svg viewBox="0 0 24 24" width="28" height="28" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 12c2.5 0 4.5-2 4.5-4.5S14.5 3 12 3v9z"></path>
+          <path d="M12 12c0 2.5-2 4.5-4.5 4.5S3 14.5 3 12h9z"></path>
+          <path d="M12 12c-1.8 1.8-1.8 4.7 0 6.4s4.7 1.8 6.4 0L12 12z"></path>
+          <circle cx="12" cy="12" r="2"></circle>
+          <line x1="12" y1="12" x2="12" y2="21"></line>
+        </svg>
+      </div>
+
+      <!-- Workspace Switcher & Folder Memory Dropdown -->
+      <div class="workspace-selector-container" id="workspaceSelectorContainer">
+        <button class="workspace-btn" id="workspaceBtn" title="点击切换文档库或打开其他本地文件夹">
+          <span class="ws-icon">📁</span>
+          <span class="ws-name" id="currentWorkspaceName">WT_Automation · MUP 逆向与工程文档</span>
+          <span class="ws-badge" id="currentWorkspaceBadge">加载中</span>
+          <span class="ws-arrow">▼</span>
+        </button>
+
+        <div class="workspace-dropdown" id="workspaceDropdown">
+          <div class="ws-dropdown-header">📚 可用知识库与文档空间</div>
+          <div id="workspaceList">
+            <!-- Dynamic workspaces rendered by app.js -->
+          </div>
+
+          <div class="ws-dropdown-divider"></div>
+          <div class="ws-dropdown-action" id="openCustomFolderBtn">
+            <span>📂 打开其他本地文件夹...</span>
+            <span style="font-size:11px; opacity:0.7;">支持任意本地 Markdown 目录</span>
+          </div>
+
+          <div id="recentSection">
+            <div class="ws-dropdown-header" id="recentHeader" style="margin-top:6px; display:none;">🕒 最近打开的历史记录</div>
+            <div id="recentList">
+              <!-- Dynamic recents rendered by app.js -->
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Hidden folder picker input for dynamic local folders -->
+    <input type="file" id="folderPickerInput" webkitdirectory directory multiple style="display:none">
+
+    <!-- Central Search Input Trigger -->
+    <div class="search-trigger" id="searchTrigger">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
+      <span>检索 MUP 逆向、取证、类型/程序集、手册与工程文档...</span>
+      <span class="search-shortcut">Ctrl K</span>
+    </div>
+
+    <!-- Header Actions -->
+    <div class="header-tools">
+      <button class="tool-btn" id="fontSizeBtn" title="调整正文字号 (14/15/17/19px)">A±</button>
+      <button class="tool-btn" id="focusModeBtn" title="专注全屏阅读模式">⛶</button>
+      <button class="tool-btn" id="printBtn" title="打印 / 导出为 PDF">🖨️</button>
+      <button class="tool-btn" id="themeToggleBtn" title="切换深色/浅色模式">🌙</button>
+    </div>
+  </header>
+
+  <!-- Main Application Layout -->
+  <div class="app-layout">
+    
+    <!-- Left Sidebar: Document Tree Navigation -->
+    <aside class="app-sidebar" id="appSidebar">
+      <div class="sidebar-search">
+        <input type="text" class="sidebar-input" id="sidebarFilter" placeholder="过滤文档目录清单...">
+      </div>
+      <nav class="sidebar-nav" id="sidebarNav">
+        <!-- Rendered by app.js -->
+      </nav>
+    </aside>
+
+    <!-- Center Main Content -->
+    <main class="app-main" id="mainContent">
+      <div class="article-container">
+        <!-- Breadcrumbs -->
+        <div class="breadcrumb-bar">
+          <span class="breadcrumb-item" id="breadcrumbWorkspace">知识库</span>
+          <span class="breadcrumb-separator">/</span>
+          <span class="breadcrumb-item" id="breadcrumbCategory">体系总览</span>
+          <span class="breadcrumb-separator">/</span>
+          <span class="breadcrumb-current" id="breadcrumbCurrent">加载中...</span>
+        </div>
+
+        <!-- Document Header Metadata Card -->
+        <div class="doc-header-card" id="docHeaderCard">
+          <!-- Rendered by app.js -->
+        </div>
+
+        <!-- Markdown Body -->
+        <article class="markdown-body" id="markdownBody">
+          <!-- Rendered by app.js -->
+        </article>
+
+        <!-- Previous / Next Document Navigation -->
+        <div class="page-navigation" id="pageNav">
+          <!-- Rendered by app.js -->
+        </div>
+      </div>
+    </main>
+
+    <!-- Right Sidebar: On this page (TOC) -->
+    <aside class="app-toc" id="appToc">
+      <div class="toc-title">本页大纲 (ON THIS PAGE)</div>
+      <ul class="toc-list" id="tocList">
+        <!-- Rendered by app.js -->
+      </ul>
+    </aside>
+
+  </div>
+
+  <!-- Search Modal Dialog -->
+  <div class="search-modal-backdrop" id="searchModalBackdrop">
+    <div class="search-modal">
+      <div class="search-modal-header">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
+        <input type="text" class="search-modal-input" id="searchInput" placeholder="搜索关键词、类型/方法、程序集、数据库列、证据等级...">
+      </div>
+      <div class="search-modal-results" id="searchResults">
+        <!-- Search Results rendered by app.js -->
+      </div>
+      <div class="search-modal-footer">
+        <span class="search-key-hint"><kbd>↑</kbd><kbd>↓</kbd> 切换选项</span>
+        <span class="search-key-hint"><kbd>Enter</kbd> 确认跳转</span>
+        <span class="search-key-hint"><kbd>Esc</kbd> 关闭搜索</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Offline JS Libraries -->
+  <script src="lib/marked.min.js"></script>
+  <script src="lib/katex/katex.min.js"></script>
+  <script src="lib/katex/auto-render.min.js"></script>
+  <script src="lib/mermaid.min.js"></script>
+  
+  <script src="lib/prism/prism.min.js"></script>
+  <script src="lib/prism/prism-python.min.js"></script>
+  <script src="lib/prism/prism-csharp.min.js"></script>
+  <script src="lib/prism/prism-bash.min.js"></script>
+  <script src="lib/prism/prism-json.min.js"></script>
+  <script src="lib/prism/prism-powershell.min.js"></script>
+
+  <!-- Documentation Data Bundle & Application Logic -->
+  <script src="docs-data.js"></script>
+  <script src="app.js"></script>
+
+</body>
+</html>

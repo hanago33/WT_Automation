@@ -171,3 +171,6 @@ _verify_cfd_synth_codex/
 
 # 验证副本库物理文件与运行产物（避免误提交大二进制）
 mup_formfill_verify/
+
+# 文档阅读器生成的数据包（由 启动文档阅读器.bat 重建，不入库）
+docs/viewer/docs-data.js
