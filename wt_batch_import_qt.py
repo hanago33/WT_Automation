@@ -548,7 +548,7 @@ def execute_weather_batch(items: list[dict[str, Any]], *, db: str, vault_root: s
 
 
 def execute_export_batch(items: list[dict[str, Any]], *, out_root: str | Path,
-                         vault_root: str, overwrite: bool = True,
+                         vault_root: str, overwrite: bool = False,
                          progress_cb: Optional[Callable[[int, dict], None]] = None,
                          cancel_flag: Optional[threading.Event] = None) -> list[dict[str, Any]]:
     """逐条执行离线批量导出（对每个选中的 CaseGUID 下所有可用综合导出交付物）。"""
@@ -556,11 +556,52 @@ def execute_export_batch(items: list[dict[str, Any]], *, out_root: str | Path,
 
     results: list[dict[str, Any]] = []
     out_base = Path(out_root)
+
+    # 前缀是产物文件名的共同前缀：先整批校验，避免前几行已写盘、后面才发现非法。
+    resolved_prefixes: list[str] = []
+    invalid_map: dict[int, dict[str, Any]] = {}
+    seen: dict[str, int] = {}
+    for idx, item in enumerate(items):
+        case_guid = str(item.get("case_guid") or "").strip()
+        raw_prefix = item.get("prefix")
+        if raw_prefix is None or raw_prefix == "":
+            prefix = str(case_guid or f"case_{idx + 1}").strip()
+        else:
+            prefix = str(raw_prefix)
+        resolved_prefixes.append(prefix)
+
+        err = moe.output_prefix_error(prefix)
+        key = prefix.casefold()
+        if err is None and key in seen:
+            err = "导出前缀与本批第 {} 行重复（产物会互相覆盖）".format(seen[key] + 1)
+        if err is not None:
+            invalid_map[idx] = {
+                "index": idx,
+                "ok": False,
+                "code": "prefix_invalid",
+                "message": "导出前缀不可用：" + err,
+            }
+            continue
+        seen[key] = idx
+
+    if invalid_map:
+        for idx in range(len(items)):
+            res_dict = invalid_map.get(idx) or {
+                "index": idx,
+                "ok": False,
+                "code": "batch_aborted",
+                "message": "同批存在非法或重复前缀，未执行导出",
+            }
+            results.append(res_dict)
+            if progress_cb is not None:
+                progress_cb(idx, res_dict)
+        return results
+
     for idx, item in enumerate(items):
         if cancel_flag is not None and cancel_flag.is_set():
             break
         case_guid = str(item.get("case_guid") or "").strip()
-        prefix = str(item.get("prefix") or case_guid or f"case_{idx + 1}").strip()
+        prefix = resolved_prefixes[idx]
         syn_list = list(item.get("syntheses") or [])
         only_basic = str(item.get("products_mode") or "all") == "basic"
         case_out = out_base / prefix
@@ -1145,6 +1186,11 @@ class BatchToolsWorkbenchQt(QDialog):
         btn_sel_none.clicked.connect(lambda: self._export_set_checked(False))
         bar.addWidget(btn_sel_none)
 
+        self._export_overwrite_cb = QCheckBox("同名产物直接覆盖（确认旧交付物可弃）", tab)
+        self._export_overwrite_cb.setToolTip(
+            "不勾选时，目标目录已有同名产物会报冲突并跳过，不覆盖任何旧文件。")
+        bar.addWidget(self._export_overwrite_cb)
+
         bar.addStretch(1)
         lay.addLayout(bar)
 
@@ -1290,6 +1336,7 @@ class BatchToolsWorkbenchQt(QDialog):
         apply_flag = bool(self._apply_cb.isChecked())
         allow_prod = bool(self._allow_prod_cb.isChecked())
         on_existing = str(self._policy_combo.currentData() or "fail")
+        export_overwrite = bool(self._export_overwrite_cb.isChecked())
 
         rows_map = {
             self.TAB_GIS: (self._gis_rows, self._gis_table, 6),
@@ -1324,7 +1371,12 @@ class BatchToolsWorkbenchQt(QDialog):
         self._btn_stop.setEnabled(True)
         self._progress.setMaximum(len(selected))
         self._progress.setValue(0)
-        self._summary_lbl.setText(f"正在处理 0 / {len(selected)} 项…")
+        if tab_idx == self.TAB_EXPORT:
+            self._summary_lbl.setText(
+                "导出中（{}）…".format("覆盖同名产物" if export_overwrite
+                                       else "遇到同名产物将报冲突"))
+        else:
+            self._summary_lbl.setText(f"正在处理 0 / {len(selected)} 项…")
 
         for orig_idx, _ in selected:
             _set_status_cell(table, orig_idx, status_col, "排队中…", "running")
@@ -1358,7 +1410,8 @@ class BatchToolsWorkbenchQt(QDialog):
                 else:
                     execute_export_batch(
                         payload_items, out_root=out_root, vault_root=vault,
-                        overwrite=True, progress_cb=_on_item,
+                        overwrite=export_overwrite,
+                        progress_cb=_on_item,
                         cancel_flag=self._cancel_event)
             except Exception as exc:  # noqa: BLE001
                 self._event_q.put(("fatal", str(exc)))
