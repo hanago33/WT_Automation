@@ -5284,6 +5284,7 @@ def _run_export_result_step(step: dict, rows: list[dict], *, db: str, apply: boo
                             fetch_runner: Optional[Callable] = None,
                             warnings_sink: Optional[list] = None,
                             synth_numbers: Optional[dict] = None,
+                            declared_sites: Optional[set] = None,
                             manifest_callback: Optional[Callable[[Optional[dict]], None]] = None) -> list[dict]:
     """export_result 步的专用执行分支：填好 step，返回 rollback_plan 追加段。
 
@@ -5300,10 +5301,18 @@ def _run_export_result_step(step: dict, rows: list[dict], *, db: str, apply: boo
     导出通道里时 run_chain 仍能拿到本次 journal 并按它撤文件。
     `rollback_plan_sink` / `file_journals`（可选）：边执行边登记，导出中途被中断时
     已完成的行不会从撤销面消失。
+
+    `declared_sites`（2026-12-08 内网）：本工作簿 site 页声明的站点名集合。dry-run
+    不写库，新建站的 Case 必然还查不到；当 export 行令牌命中这些声明站点时，把该行
+    记成 expected-dry-run（apply 时 site 步会先创建），而不是判成真实失败。apply
+    模式不降级：解析不到仍 fail-closed，避免把拼错的名字静默吞掉。
     """
     runner = export_runner or _default_export_runner
     resolver = case_resolver or _target_db_case_resolver(db, reader)
     rollback_entries: list[dict] = []
+    declared = {str(item).strip() for item in (declared_sites or set())
+                if str(item).strip()}
+    deferred_rows: list[int] = []
     # P3-9（2026-11-08 复审）：--vault-root 的帮助文案写着「不得指向生产 vault」，但
     # 此前只有 weather 的写通道有同款守卫（mup_weather_import 内），export 只读通道
     # 无任何代码兜——副本 vault 场景会把「读错源」静默落到生产 vault。
@@ -5351,6 +5360,15 @@ def _run_export_result_step(step: dict, rows: list[dict], *, db: str, apply: boo
             job["synthesis"] = bound
         resolved, note = resolver(job["case_token"], vault_root)
         if not resolved:
+            if not apply and job["case_token"] in declared:
+                # 新建站 dry-run：Case 在 apply 前尚不存在。工作簿 site 页会先创建
+                # 它，故这里不是真实失败；留到 apply 再走同一解析通道。
+                deferred_rows.append(row["_row"])
+                step.setdefault("notes", []).append(
+                    "{}：Case 尚不存在（{}）——本工作簿 site 页声明了该站点，"
+                    "apply 时 site 步会先创建；dry-run 不写库，导出留到 apply".format(
+                        where, note))
+                continue
             step["status"] = "failed"
             step["reason"] = ("{}：Case 身份解析失败 case_token={!r}（{}）——"
                               "可在 case 列直接给 CaseGUID".format(
@@ -5544,6 +5562,12 @@ def _run_export_result_step(step: dict, rows: list[dict], *, db: str, apply: boo
                 # 与既有 DB 探针路径同语义：unknown 不拦，但 step.reason 必须如实留痕
                 # （此前只写在 calls[].probe_unknown，报告顶层看不见——复审 P3-1）。
                 step["reason"] = "写后探针 unknown（不拦）：{}".format(entry["probe_unknown"])
+    if deferred_rows:
+        step["status"] = "expected-dry-run"
+        step["reason"] = (
+            "dry-run 不写库：{} 行 Case 尚不存在（工作簿 site 页将在 apply 时先创建"
+            "站点/案例）；导出留到 apply 执行。".format(len(deferred_rows)))
+        return rollback_entries
     step["status"] = "ok"
     return rollback_entries
 
@@ -9250,6 +9274,13 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
             if sheet == "export-result":
                 # 专用分支（不走 build_argv/_run_interface，理由见 CHAIN 注释与本文件头）。
                 # 终末步：call_index 推进只为 rollback_plan 的 order 可读，不再有后续调用。
+                # site 页声明的站点名给 dry-run 判「新建站 Case 尚不存在」用：只有
+                # 命中声明站点才降级为 expected-dry-run，拼错的名字仍 fail-closed。
+                declared_sites = {
+                    str(row.get("name") or "").strip()
+                    for row in (tables.get("site") or [])
+                    if str(row.get("name") or "").strip()
+                }
                 _run_export_result_step(
                     step, rows, db=db, apply=apply, default_site=default_site,
                     base_dirs=base_dirs, vault_root=vault_root, reader=reader,
@@ -9263,6 +9294,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                     rollback_plan_sink=rollback_plan, in_flight_box=in_flight_box,
                     wait_runner=wait_runner, fetch_runner=fetch_runner,
                     synth_numbers=compute_state.get("synth_numbers"),
+                    declared_sites=declared_sites,
                     warnings_sink=warnings,
                     manifest_callback=lambda inf: _save_manifest("running", in_flight_val=inf, current_step=step))
                 call_index += len(rows)

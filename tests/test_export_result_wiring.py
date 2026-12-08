@@ -475,6 +475,45 @@ class TestExportResultStep(unittest.TestCase):
         self.assertIn("case 列直接给 CaseGUID", step["reason"])
         self.assertEqual(calls, [], "解析不到 Case 就不该碰导出通道")
 
+    def test_unresolved_declared_site_is_expected_dry_run(self):
+        """dry-run 不写库：新建站的 Case 尚不存在，但 site 页会在 apply 时创建它。
+
+        令牌命中工作簿 site 页声明的站点名 ⇒ expected-dry-run（不是真实失败）；
+        导出通道一次都不被调，避免把链判死。
+        """
+        calls: list = []
+        path = self._book(case="样例站")
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=False,
+                              out_dir=Path(tempfile.mkdtemp()), query_rows=_fake_rows(1),
+                              runner=_interface_runner([]),
+                              export_runner=_deliverable_runner(calls),
+                              case_resolver=lambda token, vault:
+                                  ("", "no case matched '样例站'"),
+                              sql_runner=_ok_sql)
+        self.assertTrue(report["ok"], report["stopped"])
+        step = next(s for s in report["steps"] if s["sheet"] == "export-result")
+        self.assertEqual(step["status"], "expected-dry-run", step.get("reason"))
+        self.assertIn("site 页", step["reason"])
+        self.assertIn("apply", step["reason"])
+        self.assertEqual(calls, [], "dry-run 解析不到 Case 就不该碰导出通道")
+
+    def test_unresolved_declared_site_still_fails_on_apply(self):
+        """apply 不得降级：site 步没建成/名字拼错时，导出仍 fail-closed。"""
+        calls: list = []
+        path = self._book(case="样例站")
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
+                              out_dir=Path(tempfile.mkdtemp()), query_rows=_fake_rows(1),
+                              runner=_interface_runner([]),
+                              export_runner=_deliverable_runner(calls),
+                              case_resolver=lambda token, vault:
+                                  ("", "no case matched '样例站'"),
+                              sql_runner=_ok_sql)
+        self.assertFalse(report["ok"])
+        step = next(s for s in report["steps"] if s["sheet"] == "export-result")
+        self.assertEqual(step["status"], "failed")
+        self.assertIn("Case 身份解析失败", step["reason"])
+        self.assertEqual(calls, [], "apply 解析不到 Case 也必须停链")
+
     def test_static_error_short_circuits_before_resolver(self):
         """P3-2：步内静态错误早退分支——不留 ok、不触解析/导出通道（直接调用锁住）。"""
         step = {"sheet": "export-result", "section": "export_result", "rows": 1,
