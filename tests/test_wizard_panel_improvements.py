@@ -191,7 +191,8 @@ class TestWizardPanelImprovements(unittest.TestCase):
                        if isinstance(w, self.tk.Toplevel)]
             self.assertTrue(dialogs)
             dlg = dialogs[-1]
-            self.addCleanup(lambda: dlg.destroy() if dlg.winfo_exists() else None)
+            self.addCleanup(
+                lambda: getattr(dlg, "destroy")() if dlg.winfo_exists() else None)
 
             labels = []
             stack = [dlg]
