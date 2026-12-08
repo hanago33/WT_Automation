@@ -1,0 +1,1406 @@
+# encoding: utf-8
+"""WT Automation 商业级批量资料管理与单步发算工作台（PySide6）。
+
+提供两大核心入口：
+1. `BatchToolsWorkbenchQt`（4 页签商业工作台）：
+   - 地理信息批量入库（地形 DEM / 粗糙度 GeoTIFF）
+   - 风机机型批量入库（`.wtg`）
+   - 气象数据批量入库（支持独立 `.tim` 多选/扫描，也支持一键读取项目目录测风塔）
+   - 离线批量导出（支持从 Vault/库扫描可用综合清单并多选导出）
+2. `SendComputeDialogQt`（单步发算工作台）：
+   - 补齐「分步执行」中 `send-cfd` / `send-synthesis` 的数据层发算能力，
+     复用 `mup_send_host.cfd_preflight` / `wra_preflight` / `run_send_batch`。
+
+安全与风格约束：
+- 严格沿用 `wt_theme_qt` Slate 浅色现代设计语言，不引入除 PySide6 外的新依赖；
+- 所有写入均遵守「默认副本库、主库须勾选允许并逐字输入库名确认」红线；
+- 批量执行均在后台线程跑，通过队列 + QTimer 刷新表格状态与进度条，不阻塞 UI。
+"""
+from __future__ import annotations
+
+import os
+import queue
+import threading
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+import wt_theme_qt as _qt_theme
+
+try:
+    from PySide6.QtCore import Qt, QTimer
+    from PySide6.QtGui import QColor, QFont, QKeySequence, QShortcut
+    from PySide6.QtWidgets import (
+        QAbstractItemView,
+        QCheckBox,
+        QComboBox,
+        QDialog,
+        QFileDialog,
+        QFrame,
+        QHBoxLayout,
+        QHeaderView,
+        QLabel,
+        QLineEdit,
+        QMessageBox,
+        QPlainTextEdit,
+        QProgressBar,
+        QPushButton,
+        QTabWidget,
+        QTableWidget,
+        QTableWidgetItem,
+        QVBoxLayout,
+        QWidget,
+    )
+    _HAS_PYSIDE6 = True
+except Exception:  # pragma: no cover - 无 PySide6 环境
+    _HAS_PYSIDE6 = False
+    QDialog = object  # type: ignore[assignment,misc]
+
+
+def is_qt_available() -> bool:
+    return _HAS_PYSIDE6 and _qt_theme.is_qt_available()
+
+
+# ── 纯 Python 文件探测与批量执行逻辑（不依赖 Qt，便于单测） ─────────────────
+def scan_directory_files(folder: str | Path, extensions: tuple[str, ...]) -> list[Path]:
+    """递归扫描目录下指定扩展名的文件并按路径排序去重。"""
+    root = Path(folder)
+    if not root.is_dir():
+        return []
+    exts = {e.lower() if e.startswith(".") else f".{e.lower()}" for e in extensions}
+    found: list[Path] = []
+    seen: set[str] = set()
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for name in sorted(filenames):
+            p = Path(dirpath) / name
+            if p.suffix.lower() in exts:
+                key = str(p.resolve()).lower()
+                if key not in seen:
+                    seen.add(key)
+                    found.append(p)
+    found.sort(key=lambda item: str(item).lower())
+    return found
+
+
+def probe_gis_item(file_path: str | Path, nature: str = "terrain") -> dict[str, Any]:
+    """解析单个地形/粗糙度 GeoTIFF，生成工作台表格行数据。"""
+    p = Path(file_path)
+    row = {
+        "checked": True,
+        "path": str(p),
+        "filename": p.name,
+        "nature": "roughness" if nature == "roughness" else "terrain",
+        "title": p.stem,
+        "epsg": 0,
+        "size_text": "",
+        "status": "待检查",
+        "ok": False,
+    }
+    try:
+        import mup_terrain_import as mti
+        parsed = mti.parse_geotiff(p)
+        if not parsed.ok:
+            row["status"] = f"解析失败：{parsed.message}"
+            return row
+        meta = parsed.data["meta_obj"]
+        epsg, epsg_note = mti.infer_tif_epsg(meta)
+        row["epsg"] = int(epsg or 0)
+        row["size_text"] = f"{meta.width}×{meta.height}"
+        if row["epsg"] > 0:
+            row["status"] = "就绪"
+            row["ok"] = True
+        else:
+            row["status"] = f"缺 EPSG（请手动填写）：{epsg_note}"
+            row["ok"] = True  # 允许用户补填 EPSG 后入库
+    except Exception as exc:  # noqa: BLE001
+        row["status"] = f"异常：{exc}"
+    return row
+
+
+def probe_wtg_item(file_path: str | Path) -> dict[str, Any]:
+    """解析单个 .wtg 风机文件，生成工作台表格行数据。"""
+    p = Path(file_path)
+    row = {
+        "checked": True,
+        "path": str(p),
+        "filename": p.name,
+        "name": p.stem,
+        "model": p.stem,
+        "version_name": "V1.0",
+        "detail_text": "",
+        "status": "待检查",
+        "ok": False,
+    }
+    try:
+        import mup_turbine_import as mtbi
+        parsed = mtbi.parse_wtg(p)
+        if not parsed.ok:
+            row["status"] = f"解析失败：{parsed.message}"
+            return row
+        meta = parsed.data["wtg_meta"]
+        prefix = mtbi.description_prefix(meta.get("description") or "") or p.stem
+        row["name"] = prefix
+        row["model"] = prefix
+        # 优先从文件名提取版本号（若有）
+        try:
+            import wt_project_workdir_parser as wp
+            _, ver = wp.parse_wtg_filename_info(p.name) if hasattr(wp, "parse_wtg_filename_info") else ("", "")
+            if ver:
+                row["version_name"] = ver
+        except Exception:  # noqa: BLE001
+            pass
+        hub = meta.get("hub_height")
+        pts = len(meta.get("power_rows") or [])
+        hub_text = f"轮毂 {hub:g}m" if hub else "轮毂未知"
+        row["detail_text"] = f"{hub_text} · 功率曲线 {pts} 点"
+        row["status"] = "就绪"
+        row["ok"] = True
+    except Exception as exc:  # noqa: BLE001
+        row["status"] = f"异常：{exc}"
+    return row
+
+
+def probe_weather_tim_item(file_path: str | Path) -> dict[str, Any]:
+    """解析单个独立 .tim 测风塔文件（不依赖项目目录）。"""
+    p = Path(file_path)
+    row = {
+        "checked": True,
+        "name": p.stem,
+        "lon": "",
+        "lat": "",
+        "elev": "0",
+        "height": "100",
+        "tim_path": str(p),
+        "ti_path": "",
+        "tisd_path": "",
+        "source_text": p.name,
+        "status": "待检查",
+        "ok": False,
+    }
+    try:
+        import wt_project_workdir_parser as wp
+        hdr = wp._parse_tim_header(str(p))
+        h = wp._tim_measurement_height(str(p))
+        row["lon"] = str(hdr.get("longitude") or "").strip()
+        row["lat"] = str(hdr.get("latitude") or "").strip()
+        row["elev"] = str(hdr.get("elevation") or "0").strip()
+        if h is not None:
+            row["height"] = f"{float(h):g}"
+        missing = []
+        if not row["lon"] or not row["lat"]:
+            missing.append("经纬度")
+        if h is None:
+            missing.append("测量高度")
+        if missing:
+            row["status"] = f"缺{'/'.join(missing)}（请补填）"
+        else:
+            row["status"] = "就绪"
+        row["ok"] = True
+    except Exception as exc:  # noqa: BLE001
+        row["status"] = f"解析异常：{exc}"
+    return row
+
+
+def probe_weather_from_workdir(work_dir: str | Path,
+                               project_params: Optional[dict] = None) -> list[dict[str, Any]]:
+    """从标准项目目录解析所有测风塔条目。"""
+    import wt_project_workdir_parser as wp
+    entries = wp.parse_all_masts(str(work_dir), project_params=project_params or {}) or []
+    rows: list[dict[str, Any]] = []
+    for ent in entries:
+        mast = str(ent.get("mastName") or "").strip() or "mast"
+        tim = str(ent.get("tim") or "").strip()
+        ti = str(ent.get("ti") or "").strip()
+        tisd = str(ent.get("tisd") or "").strip()
+        src_parts = [os.path.basename(x) for x in (tim, ti, tisd) if x]
+        rows.append({
+            "checked": True,
+            "name": mast,
+            "lon": str(ent.get("longitude") or "").strip(),
+            "lat": str(ent.get("latitude") or "").strip(),
+            "elev": str(ent.get("elevation") or "0").strip(),
+            "height": str(ent.get("hubHeight") or "125").strip(),
+            "tim_path": tim,
+            "ti_path": ti,
+            "tisd_path": tisd,
+            "source_text": " + ".join(src_parts) or "无文件",
+            "status": "就绪" if (tim or ti or tisd) else "缺源文件",
+            "ok": bool(tim or ti or tisd),
+        })
+    return rows
+
+
+def execute_gis_batch(items: list[dict[str, Any]], *, db: str, vault_root: str,
+                      apply: bool, allow_prod: bool, on_existing: str,
+                      out_root: str | Path,
+                      progress_cb: Optional[Callable[[int, dict], None]] = None,
+                      cancel_flag: Optional[threading.Event] = None) -> list[dict[str, Any]]:
+    """逐条执行地形/粗糙度批量入库，返回每条结果字典。"""
+    import mup_roughness_import as mri
+    import mup_terrain_import as mti
+
+    results: list[dict[str, Any]] = []
+    out_base = Path(out_root)
+    for idx, item in enumerate(items):
+        if cancel_flag is not None and cancel_flag.is_set():
+            break
+        title = str(item.get("title") or "").strip() or Path(item["path"]).stem
+        nature = str(item.get("nature") or "terrain")
+        epsg = int(item.get("epsg") or 0)
+        item_out = out_base / f"{idx + 1:02d}_{nature}_{title}"
+        try:
+            if epsg <= 0:
+                res_dict = {"index": idx, "ok": False, "message": "EPSG 必须为正整数"}
+            elif nature == "roughness":
+                spec = mri.RegisterSpec(
+                    file_path=Path(item["path"]), title=title, target_epsg=epsg)
+                res = mri.run_register(
+                    spec, db, apply=apply, allow_prod=allow_prod,
+                    out_dir=item_out, vault_root=vault_root or None,
+                    on_existing=on_existing)
+                res_dict = {"index": idx, "ok": bool(res.ok), "message": res.message, "code": res.code}
+            else:
+                spec = mti.TerrainSpec(terrain_name=title)
+                res = mti.run(
+                    spec, Path(item["path"]), db, apply=apply, allow_prod=allow_prod,
+                    out_dir=item_out, vault_root=vault_root or None,
+                    target_epsg=epsg, on_existing=on_existing)
+                res_dict = {"index": idx, "ok": bool(res.ok), "message": res.message, "code": res.code}
+        except Exception as exc:  # noqa: BLE001
+            res_dict = {"index": idx, "ok": False, "message": str(exc)}
+        results.append(res_dict)
+        if progress_cb is not None:
+            progress_cb(idx, res_dict)
+    return results
+
+
+def execute_turbine_batch(items: list[dict[str, Any]], *, db: str, apply: bool,
+                          allow_prod: bool, on_existing: str, out_root: str | Path,
+                          progress_cb: Optional[Callable[[int, dict], None]] = None,
+                          cancel_flag: Optional[threading.Event] = None) -> list[dict[str, Any]]:
+    """逐条执行风机机型（.wtg）批量入库。"""
+    import mup_turbine_import as mtbi
+
+    results: list[dict[str, Any]] = []
+    out_base = Path(out_root)
+    for idx, item in enumerate(items):
+        if cancel_flag is not None and cancel_flag.is_set():
+            break
+        name = str(item.get("name") or "").strip()
+        model = str(item.get("model") or "").strip()
+        ver = str(item.get("version_name") or "").strip() or "V1.0"
+        item_out = out_base / f"{idx + 1:02d}_wtg_{name or 'turbine'}"
+        try:
+            if not name:
+                res_dict = {"index": idx, "ok": False, "message": "风机类型名称不能为空"}
+            else:
+                spec = mtbi.TurbineSpec(
+                    name=name, version_name=ver, turbine_model=model)
+                res = mtbi.run(
+                    spec, Path(item["path"]), db, apply=apply,
+                    allow_prod=allow_prod, out_dir=item_out,
+                    on_existing=on_existing)
+                res_dict = {"index": idx, "ok": bool(res.ok), "message": res.message, "code": res.code}
+        except Exception as exc:  # noqa: BLE001
+            res_dict = {"index": idx, "ok": False, "message": str(exc)}
+        results.append(res_dict)
+        if progress_cb is not None:
+            progress_cb(idx, res_dict)
+    return results
+
+
+def execute_weather_batch(items: list[dict[str, Any]], *, db: str, vault_root: str,
+                          apply: bool, allow_prod: bool, on_existing: str,
+                          out_root: str | Path,
+                          progress_cb: Optional[Callable[[int, dict], None]] = None,
+                          cancel_flag: Optional[threading.Event] = None) -> list[dict[str, Any]]:
+    """逐条执行气象数据批量入库。"""
+    import mup_weather_import as mw
+
+    results: list[dict[str, Any]] = []
+    out_base = Path(out_root)
+    for idx, item in enumerate(items):
+        if cancel_flag is not None and cancel_flag.is_set():
+            break
+        name = str(item.get("name") or "").strip()
+        item_out = out_base / f"{idx + 1:02d}_weather_{name or 'mast'}"
+        try:
+            lon = float(str(item.get("lon") or "").strip())
+            lat = float(str(item.get("lat") or "").strip())
+            elev = float(str(item.get("elev") or "0").strip() or 0)
+            height = float(str(item.get("height") or "100").strip() or 100)
+            spec = mw.MastSpec(
+                name=name, latitude=lat, longitude=lon,
+                elevation=elev, height=height)
+            files = mw.SourceFiles(
+                tim=Path(item["tim_path"]) if item.get("tim_path") else None,
+                ti=Path(item["ti_path"]) if item.get("ti_path") else None,
+                tisd=Path(item["tisd_path"]) if item.get("tisd_path") else None,
+            )
+            res = mw.run(
+                spec, files, db, apply=apply, allow_prod=allow_prod,
+                out_dir=item_out, vault_root=vault_root or None,
+                on_existing=on_existing)
+            res_dict = {"index": idx, "ok": bool(res.ok), "message": res.message, "code": res.code}
+        except Exception as exc:  # noqa: BLE001
+            res_dict = {"index": idx, "ok": False, "message": str(exc)}
+        results.append(res_dict)
+        if progress_cb is not None:
+            progress_cb(idx, res_dict)
+    return results
+
+
+def execute_export_batch(items: list[dict[str, Any]], *, out_root: str | Path,
+                         vault_root: str, overwrite: bool = True,
+                         progress_cb: Optional[Callable[[int, dict], None]] = None,
+                         cancel_flag: Optional[threading.Event] = None) -> list[dict[str, Any]]:
+    """逐条执行离线批量导出（对每个选中的 CaseGUID 下所有可用综合导出交付物）。"""
+    import mup_offline_export as moe
+
+    results: list[dict[str, Any]] = []
+    out_base = Path(out_root)
+    for idx, item in enumerate(items):
+        if cancel_flag is not None and cancel_flag.is_set():
+            break
+        case_guid = str(item.get("case_guid") or "").strip()
+        prefix = str(item.get("prefix") or case_guid or f"case_{idx + 1}").strip()
+        syn_list = list(item.get("syntheses") or [])
+        only_basic = str(item.get("products_mode") or "all") == "basic"
+        case_out = out_base / prefix
+        try:
+            exported = 0
+            for syn in syn_list:
+                moe.export_case(
+                    case_out,
+                    case=case_guid,
+                    synthesis=int(syn),
+                    name=prefix,
+                    include_excel=True,
+                    include_iec=True,
+                    include_frequency=not only_basic,
+                    include_turbulence=not only_basic,
+                    include_production=not only_basic,
+                    overwrite=overwrite,
+                    vault=vault_root or None,
+                )
+                exported += 1
+            res_dict = {
+                "index": idx,
+                "ok": exported > 0,
+                "message": f"已导出 {exported} 份综合 → {case_out}" if exported else "无可用综合",
+            }
+        except Exception as exc:  # noqa: BLE001
+            res_dict = {"index": idx, "ok": False, "message": str(exc)}
+        results.append(res_dict)
+        if progress_cb is not None:
+            progress_cb(idx, res_dict)
+    return results
+
+
+# ── Qt 通用辅助 ───────────────────────────────────────────────────────────────
+def _set_status_cell(table: QTableWidget, row: int, col: int, text: str, tone: str = "muted") -> None:
+    item = table.item(row, col)
+    if item is None:
+        item = QTableWidgetItem()
+        item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+        table.setItem(row, col, item)
+    item.setText(text)
+    colors = {
+        "ok": "#047857",
+        "warn": "#b45309",
+        "error": "#dc2626",
+        "running": "#1d4ed8",
+        "muted": "#64748b",
+    }
+    item.setForeground(QColor(colors.get(tone, "#334155")))
+
+
+def _make_check_item(checked: bool = True) -> QTableWidgetItem:
+    item = QTableWidgetItem()
+    item.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+    item.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
+    return item
+
+
+def _configure_table(table: QTableWidget, headers: list[str], stretch_col: int) -> None:
+    table.setColumnCount(len(headers))
+    table.setHorizontalHeaderLabels(headers)
+    table.setAlternatingRowColors(True)
+    table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+    table.verticalHeader().setVisible(False)
+    table.verticalHeader().setDefaultSectionSize(30)
+    hdr = table.horizontalHeader()
+    hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+    hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+    table.setColumnWidth(0, 42)
+    hdr.setSectionResizeMode(stretch_col, QHeaderView.ResizeMode.Stretch)
+
+
+# ── 商业级 4 页签批量工具工作台 ──────────────────────────────────────────────
+class BatchToolsWorkbenchQt(QDialog):
+    """商业级批量资料管理与离线导出工作台（PySide6，4 页签统一上下文）。"""
+
+    TAB_GIS = 0
+    TAB_TURBINE = 1
+    TAB_WEATHER = 2
+    TAB_EXPORT = 3
+
+    def __init__(self, parent, *,
+                 initial_tab: int = 0,
+                 initial_gis_nature: str = "terrain",
+                 default_db: str = "",
+                 db_candidates: Optional[list[str]] = None,
+                 default_vault: str = "",
+                 work_dir: str = "",
+                 project_params: Optional[dict] = None,
+                 db_checker: Optional[Callable[[str, bool], dict]] = None,
+                 prod_checker: Optional[Callable[[str], bool]] = None,
+                 prod_confirmer: Optional[Callable[[str], bool]] = None,
+                 vault_suggester: Optional[Callable[[str], str]] = None,
+                 theme: Optional[dict] = None) -> None:
+        _qt_theme.ensure_qapplication()
+        super().__init__(_qt_theme.qt_parent_or_none(parent))
+        self.theme = dict(theme or {})
+        self.work_dir = str(work_dir or "").strip()
+        self.project_params = dict(project_params or {})
+        self._db_checker = db_checker
+        self._prod_checker = prod_checker
+        self._prod_confirmer = prod_confirmer
+        self._vault_suggester = vault_suggester
+        self._initial_gis_nature = initial_gis_nature
+
+        self._running = False
+        self._cancel_event = threading.Event()
+        self._event_q: queue.Queue = queue.Queue()
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._drain_events)
+
+        self._gis_rows: list[dict[str, Any]] = []
+        self._wtg_rows: list[dict[str, Any]] = []
+        self._weather_rows: list[dict[str, Any]] = []
+        self._export_rows: list[dict[str, Any]] = []
+
+        self.setWindowTitle("📦 MUP 批量资料入库与离线导出工作台")
+        self.resize(1120, 740)
+        self.setMinimumSize(900, 580)
+        self.setStyleSheet(_qt_theme.build_light_dialog_stylesheet(self.theme))
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+
+        # 顶部标题与共享目标上下文卡
+        root.addWidget(self._build_context_card(default_db, db_candidates or [], default_vault))
+
+        # 4 页签主体
+        self._tabs = QTabWidget(self)
+        self._tabs.addTab(self._build_gis_tab(), "🗺️ 地理信息批量入库")
+        self._tabs.addTab(self._build_turbine_tab(), "🌬️ 风机机型批量入库")
+        self._tabs.addTab(self._build_weather_tab(), "🌤️ 气象数据批量入库")
+        self._tabs.addTab(self._build_export_tab(), "📤 离线批量导出")
+        self._tabs.setCurrentIndex(max(0, min(3, int(initial_tab))))
+        root.addWidget(self._tabs, 1)
+
+        # 底部执行状态条
+        root.addLayout(self._build_footer())
+
+        QShortcut(QKeySequence(Qt.Key.Key_Escape), self, activated=self._on_close_clicked)
+
+    # ── 上下文卡片 ──
+    def _build_context_card(self, default_db: str, candidates: list[str], default_vault: str) -> QFrame:
+        card = QFrame(self)
+        card.setProperty("role", "card")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(14, 10, 14, 10)
+        lay.setSpacing(8)
+
+        row1 = QHBoxLayout()
+        row1.setSpacing(8)
+        lbl_db = QLabel("目标库：", card)
+        lbl_db.setProperty("role", "fieldLabel")
+        row1.addWidget(lbl_db)
+
+        self._db_combo = QComboBox(card)
+        self._db_combo.setEditable(True)
+        self._db_combo.setMinimumWidth(260)
+        seen = []
+        for item in [default_db, *candidates]:
+            t = str(item or "").strip()
+            if t and t not in seen:
+                seen.append(t)
+        self._db_combo.addItems(seen)
+        if default_db:
+            self._db_combo.setCurrentText(default_db)
+        self._db_combo.currentTextChanged.connect(self._on_db_changed)
+        row1.addWidget(self._db_combo)
+
+        btn_chk = QPushButton("检查库", card)
+        btn_chk.clicked.connect(self._check_db)
+        row1.addWidget(btn_chk)
+
+        self._db_status_lbl = QLabel("未检查", card)
+        self._db_status_lbl.setProperty("role", "muted")
+        row1.addWidget(self._db_status_lbl)
+        row1.addStretch(1)
+
+        self._allow_prod_cb = QCheckBox("允许写入主库", card)
+        self._allow_prod_cb.setStyleSheet("color: #dc2626; font-weight: 700;")
+        row1.addWidget(self._allow_prod_cb)
+
+        self._apply_cb = QCheckBox("真正写库 (Apply)", card)
+        self._apply_cb.setChecked(True)
+        self._apply_cb.setToolTip("取消勾选则为试运行：仅校验并生成 plan.json/sql，不写数据库和 Vault。")
+        row1.addWidget(self._apply_cb)
+
+        lbl_pol = QLabel("同名处置：", card)
+        lbl_pol.setProperty("role", "fieldLabel")
+        row1.addWidget(lbl_pol)
+        self._policy_combo = QComboBox(card)
+        self._policy_combo.addItem("报错停止 (fail)", "fail")
+        self._policy_combo.addItem("跳过已有 (skip)", "skip")
+        self._policy_combo.addItem("覆盖刷新 (replace)", "replace")
+        row1.addWidget(self._policy_combo)
+        lay.addLayout(row1)
+
+        row2 = QHBoxLayout()
+        row2.setSpacing(8)
+        lbl_v = QLabel("目标 Vault：", card)
+        lbl_v.setProperty("role", "fieldLabel")
+        row2.addWidget(lbl_v)
+        self._vault_edit = QLineEdit(default_vault, card)
+        self._vault_edit.setPlaceholderText("地形/气象/导出共用 Vault（本地路径或 ftp://…）")
+        row2.addWidget(self._vault_edit, 1)
+        btn_v = QPushButton("浏览…", card)
+        btn_v.clicked.connect(self._pick_vault)
+        row2.addWidget(btn_v)
+
+        lbl_out = QLabel("产物目录：", card)
+        lbl_out.setProperty("role", "fieldLabel")
+        row2.addWidget(lbl_out)
+        default_out = os.path.join(self.work_dir, "04-WT输出", "batch_tools") if self.work_dir else os.path.abspath("batch_tools_out")
+        self._out_edit = QLineEdit(default_out, card)
+        row2.addWidget(self._out_edit, 1)
+        btn_o = QPushButton("浏览…", card)
+        btn_o.clicked.connect(self._pick_out_dir)
+        row2.addWidget(btn_o)
+        lay.addLayout(row2)
+        return card
+
+    def _on_db_changed(self, text: str) -> None:
+        self._db_status_lbl.setText("未检查")
+        if self._vault_suggester is not None:
+            try:
+                suggested = self._vault_suggester(text.strip())
+                if suggested and not self._vault_edit.text().strip():
+                    self._vault_edit.setText(suggested)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _check_db(self) -> None:
+        db = self._db_combo.currentText().strip()
+        if not db:
+            self._db_status_lbl.setText("请先填写库名")
+            return
+        if self._db_checker is None:
+            self._db_status_lbl.setText("当前环境未注入库检查器")
+            return
+        health = self._db_checker(db, bool(self._allow_prod_cb.isChecked()))
+        msg = str(health.get("message") or health.get("state") or "未知")
+        self._db_status_lbl.setText(msg)
+
+    def _pick_vault(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(self, "选择目标 Vault 目录", self._vault_edit.text().strip())
+        if chosen:
+            self._vault_edit.setText(chosen)
+
+    def _pick_out_dir(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(self, "选择产物/输出目录", self._out_edit.text().strip())
+        if chosen:
+            self._out_edit.setText(chosen)
+
+    # ── Tab 1: 地理信息批量入库 ──
+    def _build_gis_tab(self) -> QWidget:
+        tab = QWidget()
+        lay = QVBoxLayout(tab)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(8)
+
+        bar = QHBoxLayout()
+        btn_add = QPushButton("+ 添加 .tif 文件…", tab)
+        btn_add.setProperty("role", "primary")
+        btn_add.clicked.connect(self._gis_add_files)
+        bar.addWidget(btn_add)
+
+        btn_dir = QPushButton("📂 扫描文件夹…", tab)
+        btn_dir.clicked.connect(self._gis_scan_dir)
+        bar.addWidget(btn_dir)
+
+        btn_t = QPushButton("全部设为地形", tab)
+        btn_t.clicked.connect(lambda: self._gis_set_all_nature("terrain"))
+        bar.addWidget(btn_t)
+
+        btn_r = QPushButton("全部设为粗糙度", tab)
+        btn_r.clicked.connect(lambda: self._gis_set_all_nature("roughness"))
+        bar.addWidget(btn_r)
+
+        btn_clr = QPushButton("清空列表", tab)
+        btn_clr.clicked.connect(self._gis_clear)
+        bar.addWidget(btn_clr)
+        bar.addStretch(1)
+        lay.addLayout(bar)
+
+        self._gis_table = QTableWidget(tab)
+        _configure_table(self._gis_table, ["选", "类型", "文件名", "入库标题 (可编辑)", "EPSG (可编辑)", "尺寸", "状态"], 6)
+        self._gis_table.setColumnWidth(1, 90)
+        self._gis_table.setColumnWidth(2, 180)
+        self._gis_table.setColumnWidth(3, 210)
+        self._gis_table.setColumnWidth(4, 95)
+        self._gis_table.setColumnWidth(5, 110)
+        lay.addWidget(self._gis_table, 1)
+        return tab
+
+    def add_gis_files(self, paths: list[str | Path], nature: Optional[str] = None) -> None:
+        nat = nature or self._initial_gis_nature
+        existing = {r["path"].lower() for r in self._gis_rows}
+        for p in paths:
+            sp = str(p)
+            if sp.lower() in existing:
+                continue
+            existing.add(sp.lower())
+            self._gis_rows.append(probe_gis_item(sp, nature=nat))
+        self._refresh_gis_table()
+
+    def _refresh_gis_table(self) -> None:
+        t = self._gis_table
+        t.setRowCount(len(self._gis_rows))
+        for r, row in enumerate(self._gis_rows):
+            t.setItem(r, 0, _make_check_item(row["checked"]))
+            cb = QComboBox(t)
+            cb.addItem("地形", "terrain")
+            cb.addItem("粗糙度", "roughness")
+            cb.setCurrentIndex(1 if row["nature"] == "roughness" else 0)
+            cb.currentIndexChanged.connect(lambda idx, rr=r, combo=cb: self._gis_on_nature(rr, combo))
+            t.setCellWidget(r, 1, cb)
+            fn = QTableWidgetItem(row["filename"])
+            fn.setFlags(fn.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            t.setItem(r, 2, fn)
+            t.setItem(r, 3, QTableWidgetItem(row["title"]))
+            t.setItem(r, 4, QTableWidgetItem(str(row["epsg"] or "")))
+            sz = QTableWidgetItem(row["size_text"])
+            sz.setFlags(sz.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            t.setItem(r, 5, sz)
+            tone = "ok" if row["status"] == "就绪" else ("warn" if row["ok"] else "error")
+            _set_status_cell(t, r, 6, row["status"], tone)
+
+    def _gis_on_nature(self, row_idx: int, combo: QComboBox) -> None:
+        if 0 <= row_idx < len(self._gis_rows):
+            self._gis_rows[row_idx]["nature"] = combo.currentData()
+
+    def _gis_set_all_nature(self, nature: str) -> None:
+        for row in self._gis_rows:
+            row["nature"] = nature
+        self._refresh_gis_table()
+
+    def _gis_add_files(self) -> None:
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "选择地形/粗糙度 GeoTIFF（可多选）", self.work_dir, "GeoTIFF (*.tif *.tiff)")
+        if files:
+            self.add_gis_files(files)
+
+    def _gis_scan_dir(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "扫描目录中的 GeoTIFF", self.work_dir)
+        if folder:
+            self.add_gis_files(scan_directory_files(folder, (".tif", ".tiff")))
+
+    def _gis_clear(self) -> None:
+        self._gis_rows.clear()
+        self._refresh_gis_table()
+
+    # ── Tab 2: 风机机型批量入库 ──
+    def _build_turbine_tab(self) -> QWidget:
+        tab = QWidget()
+        lay = QVBoxLayout(tab)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(8)
+
+        bar = QHBoxLayout()
+        btn_add = QPushButton("+ 添加 .wtg 文件…", tab)
+        btn_add.setProperty("role", "primary")
+        btn_add.clicked.connect(self._wtg_add_files)
+        bar.addWidget(btn_add)
+
+        btn_dir = QPushButton("📂 扫描文件夹…", tab)
+        btn_dir.clicked.connect(self._wtg_scan_dir)
+        bar.addWidget(btn_dir)
+
+        btn_clr = QPushButton("清空列表", tab)
+        btn_clr.clicked.connect(self._wtg_clear)
+        bar.addWidget(btn_clr)
+        bar.addStretch(1)
+        lay.addLayout(bar)
+
+        self._wtg_table = QTableWidget(tab)
+        _configure_table(self._wtg_table, ["选", "文件名", "风机类型名称 (可编辑)", "型号 (可编辑)", "曲线版本 (可编辑)", "详情", "状态"], 6)
+        self._wtg_table.setColumnWidth(1, 180)
+        self._wtg_table.setColumnWidth(2, 190)
+        self._wtg_table.setColumnWidth(3, 150)
+        self._wtg_table.setColumnWidth(4, 120)
+        self._wtg_table.setColumnWidth(5, 160)
+        lay.addWidget(self._wtg_table, 1)
+        return tab
+
+    def add_wtg_files(self, paths: list[str | Path]) -> None:
+        existing = {r["path"].lower() for r in self._wtg_rows}
+        for p in paths:
+            sp = str(p)
+            if sp.lower() in existing:
+                continue
+            existing.add(sp.lower())
+            self._wtg_rows.append(probe_wtg_item(sp))
+        self._refresh_wtg_table()
+
+    def _refresh_wtg_table(self) -> None:
+        t = self._wtg_table
+        t.setRowCount(len(self._wtg_rows))
+        for r, row in enumerate(self._wtg_rows):
+            t.setItem(r, 0, _make_check_item(row["checked"]))
+            fn = QTableWidgetItem(row["filename"])
+            fn.setFlags(fn.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            t.setItem(r, 1, fn)
+            t.setItem(r, 2, QTableWidgetItem(row["name"]))
+            t.setItem(r, 3, QTableWidgetItem(row["model"]))
+            t.setItem(r, 4, QTableWidgetItem(row["version_name"]))
+            dt = QTableWidgetItem(row["detail_text"])
+            dt.setFlags(dt.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            t.setItem(r, 5, dt)
+            _set_status_cell(t, r, 6, row["status"], "ok" if row["ok"] else "error")
+
+    def _wtg_add_files(self) -> None:
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "选择风机 .wtg 文件（可多选）", self.work_dir, "Windographer 风机 (*.wtg)")
+        if files:
+            self.add_wtg_files(files)
+
+    def _wtg_scan_dir(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "扫描目录中的 .wtg", self.work_dir)
+        if folder:
+            self.add_wtg_files(scan_directory_files(folder, (".wtg",)))
+
+    def _wtg_clear(self) -> None:
+        self._wtg_rows.clear()
+        self._refresh_wtg_table()
+
+    # ── Tab 3: 气象数据批量入库 ──
+    def _build_weather_tab(self) -> QWidget:
+        tab = QWidget()
+        lay = QVBoxLayout(tab)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(8)
+
+        bar = QHBoxLayout()
+        btn_add = QPushButton("+ 添加 .tim 文件…", tab)
+        btn_add.setProperty("role", "primary")
+        btn_add.clicked.connect(self._weather_add_files)
+        bar.addWidget(btn_add)
+
+        btn_dir = QPushButton("📂 扫描文件夹 .tim…", tab)
+        btn_dir.clicked.connect(self._weather_scan_dir)
+        bar.addWidget(btn_dir)
+
+        btn_proj = QPushButton("📥 从项目目录读取测风塔", tab)
+        btn_proj.clicked.connect(self._weather_from_project)
+        bar.addWidget(btn_proj)
+
+        btn_clr = QPushButton("清空列表", tab)
+        btn_clr.clicked.connect(self._weather_clear)
+        bar.addWidget(btn_clr)
+        bar.addStretch(1)
+        lay.addLayout(bar)
+
+        self._weather_table = QTableWidget(tab)
+        _configure_table(self._weather_table, ["选", "气象名称 (可编辑)", "经度", "纬度", "海拔(m)", "高度(m)", "源文件", "状态"], 7)
+        self._weather_table.setColumnWidth(1, 160)
+        self._weather_table.setColumnWidth(2, 95)
+        self._weather_table.setColumnWidth(3, 95)
+        self._weather_table.setColumnWidth(4, 75)
+        self._weather_table.setColumnWidth(5, 75)
+        self._weather_table.setColumnWidth(6, 200)
+        lay.addWidget(self._weather_table, 1)
+        return tab
+
+    def add_weather_files(self, paths: list[str | Path]) -> None:
+        existing = {r["tim_path"].lower() for r in self._weather_rows if r.get("tim_path")}
+        for p in paths:
+            sp = str(p)
+            if sp.lower() in existing:
+                continue
+            existing.add(sp.lower())
+            self._weather_rows.append(probe_weather_tim_item(sp))
+        self._refresh_weather_table()
+
+    def _weather_from_project(self) -> None:
+        wdir = self.work_dir or QFileDialog.getExistingDirectory(self, "选择项目工作目录")
+        if not wdir:
+            return
+        rows = probe_weather_from_workdir(wdir, self.project_params)
+        if not rows:
+            QMessageBox.information(self, "气象批量导入", "未在该目录下解析到测风塔记录。")
+            return
+        self._weather_rows.extend(rows)
+        self._refresh_weather_table()
+
+    def _refresh_weather_table(self) -> None:
+        t = self._weather_table
+        t.setRowCount(len(self._weather_rows))
+        for r, row in enumerate(self._weather_rows):
+            t.setItem(r, 0, _make_check_item(row["checked"]))
+            t.setItem(r, 1, QTableWidgetItem(row["name"]))
+            t.setItem(r, 2, QTableWidgetItem(row["lon"]))
+            t.setItem(r, 3, QTableWidgetItem(row["lat"]))
+            t.setItem(r, 4, QTableWidgetItem(row["elev"]))
+            t.setItem(r, 5, QTableWidgetItem(row["height"]))
+            src = QTableWidgetItem(row["source_text"])
+            src.setFlags(src.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            t.setItem(r, 6, src)
+            tone = "ok" if row["status"] == "就绪" else ("warn" if row["ok"] else "error")
+            _set_status_cell(t, r, 7, row["status"], tone)
+
+    def _weather_add_files(self) -> None:
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "选择测风塔 .tim 文件（可多选）", self.work_dir, "Windographer TIM (*.tim *.txt)")
+        if files:
+            self.add_weather_files(files)
+
+    def _weather_scan_dir(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "扫描目录中的 .tim", self.work_dir)
+        if folder:
+            self.add_weather_files(scan_directory_files(folder, (".tim",)))
+
+    def _weather_clear(self) -> None:
+        self._weather_rows.clear()
+        self._refresh_weather_table()
+
+    # ── Tab 4: 离线批量导出 ──
+    def _build_export_tab(self) -> QWidget:
+        tab = QWidget()
+        lay = QVBoxLayout(tab)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(8)
+
+        bar = QHBoxLayout()
+        btn_scan = QPushButton("🔄 扫描 Vault 可导出综合清单", tab)
+        btn_scan.setProperty("role", "primary")
+        btn_scan.clicked.connect(self._export_scan_vault)
+        bar.addWidget(btn_scan)
+
+        btn_sel_all = QPushButton("全选", tab)
+        btn_sel_all.clicked.connect(lambda: self._export_set_checked(True))
+        bar.addWidget(btn_sel_all)
+
+        btn_sel_none = QPushButton("取消全选", tab)
+        btn_sel_none.clicked.connect(lambda: self._export_set_checked(False))
+        bar.addWidget(btn_sel_none)
+
+        bar.addStretch(1)
+        lay.addLayout(bar)
+
+        self._export_table = QTableWidget(tab)
+        _configure_table(self._export_table, ["选", "CaseGUID", "可用综合序号", "导出前缀名 (可编辑)", "产物范围", "状态"], 5)
+        self._export_table.setColumnWidth(1, 270)
+        self._export_table.setColumnWidth(2, 130)
+        self._export_table.setColumnWidth(3, 190)
+        self._export_table.setColumnWidth(4, 150)
+        lay.addWidget(self._export_table, 1)
+        return tab
+
+    def _export_scan_vault(self) -> None:
+        vault = self._vault_edit.text().strip()
+        try:
+            import mup_offline_export as moe
+            import mup_vault_export as mve
+            v_root = vault or str(mve.resolve_vault_root())
+            cases = moe.list_vault_cases(v_root)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(self, "扫描失败", f"读取 Vault 综合清单失败：\n{exc}")
+            return
+        self._export_rows = []
+        for idx, c in enumerate(cases):
+            syns = sorted(c.get("syntheses") or [])
+            guid = str(c.get("case") or "")
+            self._export_rows.append({
+                "checked": False,
+                "case_guid": guid,
+                "syntheses": syns,
+                "prefix": f"export_{idx + 1:02d}_{guid[:8]}",
+                "products_mode": "all",
+                "status": "待导出",
+            })
+        self._refresh_export_table()
+
+    def _refresh_export_table(self) -> None:
+        t = self._export_table
+        t.setRowCount(len(self._export_rows))
+        for r, row in enumerate(self._export_rows):
+            t.setItem(r, 0, _make_check_item(row["checked"]))
+            cg = QTableWidgetItem(row["case_guid"])
+            cg.setFlags(cg.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            t.setItem(r, 1, cg)
+            syns = QTableWidgetItem(", ".join(str(s) for s in row["syntheses"]))
+            syns.setFlags(syns.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            t.setItem(r, 2, syns)
+            t.setItem(r, 3, QTableWidgetItem(row["prefix"]))
+            cb = QComboBox(t)
+            cb.addItem("全套五件套", "all")
+            cb.addItem("仅总表+IEC", "basic")
+            cb.currentIndexChanged.connect(lambda _i, rr=r, box=cb: self._export_on_mode(rr, box))
+            t.setCellWidget(r, 4, cb)
+            _set_status_cell(t, r, 5, row["status"], "muted")
+
+    def _export_on_mode(self, row_idx: int, box: QComboBox) -> None:
+        if 0 <= row_idx < len(self._export_rows):
+            self._export_rows[row_idx]["products_mode"] = box.currentData()
+
+    def _export_set_checked(self, val: bool) -> None:
+        for r, row in enumerate(self._export_rows):
+            row["checked"] = val
+            item = self._export_table.item(r, 0)
+            if item is not None:
+                item.setCheckState(Qt.CheckState.Checked if val else Qt.CheckState.Unchecked)
+
+    # ── 底部执行区与后台调度 ──
+    def _build_footer(self) -> QHBoxLayout:
+        lay = QHBoxLayout()
+        lay.setSpacing(10)
+
+        self._progress = QProgressBar(self)
+        self._progress.setMinimumWidth(220)
+        self._progress.setValue(0)
+        lay.addWidget(self._progress)
+
+        self._summary_lbl = QLabel("就绪：添加文件或扫描清单后点击执行。", self)
+        self._summary_lbl.setProperty("role", "muted")
+        lay.addWidget(self._summary_lbl, 1)
+
+        self._btn_stop = QPushButton("⏹ 停止", self)
+        self._btn_stop.setEnabled(False)
+        self._btn_stop.clicked.connect(self._on_stop)
+        lay.addWidget(self._btn_stop)
+
+        self._btn_run = QPushButton("▶ 执行当前页签批量任务", self)
+        self._btn_run.setProperty("role", "primary")
+        self._btn_run.clicked.connect(self._on_run)
+        lay.addWidget(self._btn_run)
+
+        btn_close = QPushButton("关闭", self)
+        btn_close.clicked.connect(self._on_close_clicked)
+        lay.addWidget(btn_close)
+        return lay
+
+    def _sync_edits_from_table(self, tab_idx: int) -> None:
+        if tab_idx == self.TAB_GIS:
+            for r, row in enumerate(self._gis_rows):
+                c0 = self._gis_table.item(r, 0)
+                row["checked"] = c0.checkState() == Qt.CheckState.Checked if c0 else True
+                c3 = self._gis_table.item(r, 3)
+                row["title"] = c3.text().strip() if c3 else row["title"]
+                c4 = self._gis_table.item(r, 4)
+                try:
+                    row["epsg"] = int(float(c4.text().strip())) if (c4 and c4.text().strip()) else 0
+                except ValueError:
+                    row["epsg"] = 0
+        elif tab_idx == self.TAB_TURBINE:
+            for r, row in enumerate(self._wtg_rows):
+                c0 = self._wtg_table.item(r, 0)
+                row["checked"] = c0.checkState() == Qt.CheckState.Checked if c0 else True
+                c2 = self._wtg_table.item(r, 2)
+                row["name"] = c2.text().strip() if c2 else row["name"]
+                c3 = self._wtg_table.item(r, 3)
+                row["model"] = c3.text().strip() if c3 else row["model"]
+                c4 = self._wtg_table.item(r, 4)
+                row["version_name"] = c4.text().strip() if c4 else row["version_name"]
+        elif tab_idx == self.TAB_WEATHER:
+            for r, row in enumerate(self._weather_rows):
+                c0 = self._weather_table.item(r, 0)
+                row["checked"] = c0.checkState() == Qt.CheckState.Checked if c0 else True
+                for col_i, key in ((1, "name"), (2, "lon"), (3, "lat"), (4, "elev"), (5, "height")):
+                    cell = self._weather_table.item(r, col_i)
+                    if cell is not None:
+                        row[key] = cell.text().strip()
+        elif tab_idx == self.TAB_EXPORT:
+            for r, row in enumerate(self._export_rows):
+                c0 = self._export_table.item(r, 0)
+                row["checked"] = c0.checkState() == Qt.CheckState.Checked if c0 else False
+                c3 = self._export_table.item(r, 3)
+                if c3 is not None:
+                    row["prefix"] = c3.text().strip()
+
+    def _on_run(self) -> None:
+        if self._running:
+            return
+        tab_idx = self._tabs.currentIndex()
+        self._sync_edits_from_table(tab_idx)
+
+        db = self._db_combo.currentText().strip()
+        vault = self._vault_edit.text().strip()
+        out_root = self._out_edit.text().strip() or os.path.abspath("batch_tools_out")
+        apply_flag = bool(self._apply_cb.isChecked())
+        allow_prod = bool(self._allow_prod_cb.isChecked())
+        on_existing = str(self._policy_combo.currentData() or "fail")
+
+        rows_map = {
+            self.TAB_GIS: (self._gis_rows, self._gis_table, 6),
+            self.TAB_TURBINE: (self._wtg_rows, self._wtg_table, 6),
+            self.TAB_WEATHER: (self._weather_rows, self._weather_table, 7),
+            self.TAB_EXPORT: (self._export_rows, self._export_table, 5),
+        }
+        all_rows, table, status_col = rows_map[tab_idx]
+        selected = [(i, row) for i, row in enumerate(all_rows) if row.get("checked")]
+        if not selected:
+            QMessageBox.information(self, "提示", "请先勾选至少一条要执行的记录。")
+            return
+
+        if tab_idx != self.TAB_EXPORT:
+            if not db:
+                QMessageBox.warning(self, "缺少目标库", "请先在顶部填写目标库名。")
+                return
+            is_prod = bool(self._prod_checker(db)) if self._prod_checker else False
+            if apply_flag and is_prod:
+                if not allow_prod:
+                    QMessageBox.critical(
+                        self, "拒绝写入主库",
+                        f"目标库 {db} 为生产主库，默认只读。\n请勾选「允许写入主库」后再执行，或改用副本库。")
+                    return
+                if self._prod_confirmer is not None and not self._prod_confirmer(db):
+                    self._summary_lbl.setText("已取消写入主库。")
+                    return
+
+        self._running = True
+        self._cancel_event.clear()
+        self._btn_run.setEnabled(False)
+        self._btn_stop.setEnabled(True)
+        self._progress.setMaximum(len(selected))
+        self._progress.setValue(0)
+        self._summary_lbl.setText(f"正在处理 0 / {len(selected)} 项…")
+
+        for orig_idx, _ in selected:
+            _set_status_cell(table, orig_idx, status_col, "排队中…", "running")
+
+        def _worker():
+            payload_items = [row for _, row in selected]
+
+            def _on_item(pos: int, res_dict: dict):
+                orig_idx = selected[pos][0]
+                self._event_q.put(("item", tab_idx, status_col, orig_idx, pos + 1, len(selected), res_dict))
+
+            try:
+                if tab_idx == self.TAB_GIS:
+                    execute_gis_batch(
+                        payload_items, db=db, vault_root=vault, apply=apply_flag,
+                        allow_prod=allow_prod, on_existing=on_existing,
+                        out_root=out_root, progress_cb=_on_item,
+                        cancel_flag=self._cancel_event)
+                elif tab_idx == self.TAB_TURBINE:
+                    execute_turbine_batch(
+                        payload_items, db=db, apply=apply_flag,
+                        allow_prod=allow_prod, on_existing=on_existing,
+                        out_root=out_root, progress_cb=_on_item,
+                        cancel_flag=self._cancel_event)
+                elif tab_idx == self.TAB_WEATHER:
+                    execute_weather_batch(
+                        payload_items, db=db, vault_root=vault, apply=apply_flag,
+                        allow_prod=allow_prod, on_existing=on_existing,
+                        out_root=out_root, progress_cb=_on_item,
+                        cancel_flag=self._cancel_event)
+                else:
+                    execute_export_batch(
+                        payload_items, out_root=out_root, vault_root=vault,
+                        overwrite=True, progress_cb=_on_item,
+                        cancel_flag=self._cancel_event)
+            except Exception as exc:  # noqa: BLE001
+                self._event_q.put(("fatal", str(exc)))
+            finally:
+                self._event_q.put(("done", tab_idx, len(selected)))
+
+        self._timer.start(80)
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _drain_events(self) -> None:
+        tables = {
+            self.TAB_GIS: self._gis_table,
+            self.TAB_TURBINE: self._wtg_table,
+            self.TAB_WEATHER: self._weather_table,
+            self.TAB_EXPORT: self._export_table,
+        }
+        while True:
+            try:
+                ev = self._event_q.get_nowait()
+            except queue.Empty:
+                break
+            kind = ev[0]
+            if kind == "item":
+                _, tab_idx, status_col, orig_idx, done_n, total_n, res_dict = ev
+                tbl = tables[tab_idx]
+                ok = bool(res_dict.get("ok"))
+                msg = str(res_dict.get("message") or ("完成" if ok else "失败"))
+                _set_status_cell(tbl, orig_idx, status_col, msg, "ok" if ok else "error")
+                self._progress.setValue(done_n)
+                self._summary_lbl.setText(f"已完成 {done_n} / {total_n} 项")
+            elif kind == "fatal":
+                self._summary_lbl.setText(f"批量任务异常：{ev[1]}")
+            elif kind == "done":
+                self._timer.stop()
+                self._running = False
+                self._btn_run.setEnabled(True)
+                self._btn_stop.setEnabled(False)
+                if self._cancel_event.is_set():
+                    self._summary_lbl.setText("批量任务已按请求停止。")
+
+    def _on_stop(self) -> None:
+        self._cancel_event.set()
+        self._btn_stop.setEnabled(False)
+        self._summary_lbl.setText("正在停止（当前条目完成后停止）…")
+
+    def _on_close_clicked(self) -> None:
+        if self._running:
+            QMessageBox.information(self, "正在运行", "批量任务正在运行，请先点「停止」或等待完成。")
+            return
+        self.accept()
+
+
+# ── 单步 CFD / 综合发送弹窗（PySide6） ────────────────────────────────────────
+class SendComputeDialogQt(QDialog):
+    """分步执行单步发算对话框（支持 CFD 与 综合计算，复用 mup_send_host）。"""
+
+    def __init__(self, parent, *, kind: str = "cfd",
+                 default_db: str = "",
+                 db_candidates: Optional[list[str]] = None,
+                 default_site: str = "",
+                 login_name: str = "",
+                 prod_checker: Optional[Callable[[str], bool]] = None,
+                 prod_confirmer: Optional[Callable[[str], bool]] = None,
+                 theme: Optional[dict] = None) -> None:
+        _qt_theme.ensure_qapplication()
+        super().__init__(_qt_theme.qt_parent_or_none(parent))
+        self.kind = "wra" if kind == "wra" else "cfd"
+        self._login_name = login_name or os.environ.get("USERNAME", "") or "admin"
+        self._prod_checker = prod_checker
+        self._prod_confirmer = prod_confirmer
+        self._running = False
+        self._cancel_event = threading.Event()
+        self._event_q: queue.Queue = queue.Queue()
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._drain_events)
+        self._subjects: list[str] = []
+
+        label_title = "🚀 单步发送 CFD 计算" if self.kind == "cfd" else "🚀 单步发送综合计算"
+        self.setWindowTitle(label_title)
+        self.resize(860, 600)
+        self.setMinimumSize(720, 480)
+        self.setStyleSheet(_qt_theme.build_light_dialog_stylesheet(theme))
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+
+        top = QFrame(self)
+        top.setProperty("role", "card")
+        top_lay = QVBoxLayout(top)
+        top_lay.setContentsMargins(14, 10, 14, 10)
+        top_lay.setSpacing(8)
+
+        r1 = QHBoxLayout()
+        r1.addWidget(QLabel("目标库：", top))
+        self._db_combo = QComboBox(top)
+        self._db_combo.setEditable(True)
+        self._db_combo.setMinimumWidth(220)
+        seen = []
+        for item in [default_db, *(db_candidates or [])]:
+            t = str(item or "").strip()
+            if t and t not in seen:
+                seen.append(t)
+        self._db_combo.addItems(seen)
+        if default_db:
+            self._db_combo.setCurrentText(default_db)
+        r1.addWidget(self._db_combo)
+
+        r1.addWidget(QLabel("站点/案例：", top))
+        self._case_edit = QLineEdit(default_site, top)
+        self._case_edit.setPlaceholderText("站点名或案例名（留空时仅探测）")
+        r1.addWidget(self._case_edit, 1)
+
+        btn_probe = QPushButton("🔍 预检待算对象", top)
+        btn_probe.setProperty("role", "primary")
+        btn_probe.clicked.connect(self._on_probe)
+        r1.addWidget(btn_probe)
+        top_lay.addLayout(r1)
+
+        r2 = QHBoxLayout()
+        self._apply_cb = QCheckBox("真正提交集群计算 (Apply；取消则为仅预检演练)", top)
+        self._apply_cb.setChecked(False)
+        r2.addWidget(self._apply_cb)
+        r2.addStretch(1)
+        self._hint_lbl = QLabel("提示：已有计算结果的对象会被自动跳过；WRA 会先验证 CFD 已完成。", top)
+        self._hint_lbl.setProperty("role", "muted")
+        r2.addWidget(self._hint_lbl)
+        top_lay.addLayout(r2)
+        root.addWidget(top)
+
+        self._table = QTableWidget(self)
+        _configure_table(self._table, ["选", "对象 ID / 名称", "预检状态", "说明"], 3)
+        self._table.setColumnWidth(1, 220)
+        self._table.setColumnWidth(2, 130)
+        root.addWidget(self._table, 1)
+
+        self._log_box = QPlainTextEdit(self)
+        self._log_box.setReadOnly(True)
+        self._log_box.setFixedHeight(120)
+        self._log_box.setFont(QFont("Consolas", 9))
+        root.addWidget(self._log_box)
+
+        foot = QHBoxLayout()
+        self._status_lbl = QLabel("请点击「预检待算对象」查询库内状态。", self)
+        self._status_lbl.setProperty("role", "muted")
+        foot.addWidget(self._status_lbl, 1)
+
+        self._btn_send = QPushButton("▶ 执行发送", self)
+        self._btn_send.setProperty("role", "primary")
+        self._btn_send.clicked.connect(self._on_send)
+        foot.addWidget(self._btn_send)
+
+        btn_close = QPushButton("关闭", self)
+        btn_close.clicked.connect(self._on_close)
+        foot.addWidget(btn_close)
+        root.addLayout(foot)
+
+    def _query_case_subjects(self, db: str, case_name: str) -> list[dict[str, str]]:
+        import mup_send_host as msh
+        if self.kind == "cfd":
+            sql = (
+                "SELECT c.Id, c.Name FROM dbo.CFDComputations c "
+                "INNER JOIN dbo.Cases cs ON c.Case_Id = cs.Id "
+                "INNER JOIN dbo.Sites s ON cs.Site_Id = s.Id "
+                "WHERE (s.Name = {0} OR cs.Name = {0}) ORDER BY c.Name"
+            ).format(msh.mw._sql_literal(case_name))
+        else:
+            sql = (
+                "SELECT w.Id, w.Name FROM dbo.WRAAnalyses w "
+                "INNER JOIN dbo.Cases cs ON w.Case_Id = cs.Id "
+                "INNER JOIN dbo.Sites s ON cs.Site_Id = s.Id "
+                "WHERE (s.Name = {0} OR cs.Name = {0}) ORDER BY w.Name"
+            ).format(msh.mw._sql_literal(case_name))
+        rows = msh.mw._query_rows(db, sql) or []
+        return [{"id": str(r[0]), "name": str(r[1])} for r in rows if len(r) >= 2]
+
+    def _on_probe(self) -> None:
+        db = self._db_combo.currentText().strip()
+        case_name = self._case_edit.text().strip()
+        if not db or not case_name:
+            QMessageBox.information(self, "提示", "请先填写目标库与站点/案例名。")
+            return
+        try:
+            import mup_send_host as msh
+            objs = self._query_case_subjects(db, case_name)
+            self._table.setRowCount(len(objs))
+            self._subjects = []
+            for r, obj in enumerate(objs):
+                sid = obj["id"]
+                name = obj["name"]
+                if self.kind == "cfd":
+                    ok, msg, detail = msh.cfd_preflight(db, case_name, sid, mode=msh.MODE_DRY_RUN)
+                else:
+                    ok, msg, detail = msh.wra_preflight(db, case_name, sid, mode=msh.MODE_DRY_RUN)
+                can_send = bool(ok) and not bool(detail.get("skip"))
+                self._table.setItem(r, 0, _make_check_item(can_send))
+                it_name = QTableWidgetItem(f"{name} ({sid[:8]})")
+                it_name.setFlags(it_name.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                self._table.setItem(r, 1, it_name)
+                if detail.get("skip"):
+                    _set_status_cell(self._table, r, 2, "已有结果(跳过)", "muted")
+                elif ok:
+                    _set_status_cell(self._table, r, 2, "可发送", "ok")
+                else:
+                    _set_status_cell(self._table, r, 2, "阻塞", "error")
+                it_msg = QTableWidgetItem(str(msg or ""))
+                it_msg.setFlags(it_msg.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                self._table.setItem(r, 3, it_msg)
+                self._subjects.append(sid)
+            self._status_lbl.setText(f"共找到 {len(objs)} 个对象。")
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(self, "预检失败", str(exc))
+
+    def _on_send(self) -> None:
+        if self._running:
+            return
+        db = self._db_combo.currentText().strip()
+        case_name = self._case_edit.text().strip()
+        chosen = []
+        for r in range(self._table.rowCount()):
+            c0 = self._table.item(r, 0)
+            if c0 is not None and c0.checkState() == Qt.CheckState.Checked and r < len(self._subjects):
+                chosen.append(self._subjects[r])
+        if not chosen:
+            QMessageBox.information(self, "提示", "请先预检并勾选至少一个可发送对象。")
+            return
+        apply_flag = bool(self._apply_cb.isChecked())
+        if apply_flag and self._prod_checker and self._prod_checker(db):
+            if self._prod_confirmer and not self._prod_confirmer(db):
+                return
+
+        self._running = True
+        self._btn_send.setEnabled(False)
+        self._status_lbl.setText("正在执行发送宿主…")
+
+        def _worker():
+            try:
+                import mup_send_host as msh
+                mode = msh.MODE_APPLY if apply_flag else msh.MODE_DRY_RUN
+                res = msh.run_send_batch(
+                    self.kind, db=db, case=case_name, subjects=chosen,
+                    login=self._login_name, mode=mode,
+                    on_event=lambda ev: self._event_q.put(("ev", ev)),
+                    cancel_check=self._cancel_event.is_set,
+                )
+                self._event_q.put(("done", res))
+            except Exception as exc:  # noqa: BLE001
+                self._event_q.put(("err", str(exc)))
+
+        self._timer.start(100)
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _drain_events(self) -> None:
+        while True:
+            try:
+                ev = self._event_q.get_nowait()
+            except queue.Empty:
+                break
+            if ev[0] == "ev":
+                self._log_box.appendPlainText(str(ev[1]))
+            elif ev[0] == "err":
+                self._timer.stop()
+                self._running = False
+                self._btn_send.setEnabled(True)
+                self._status_lbl.setText(f"发送失败：{ev[1]}")
+            elif ev[0] == "done":
+                self._timer.stop()
+                self._running = False
+                self._btn_send.setEnabled(True)
+                res = ev[1]
+                ok = bool(res.get("ok")) if isinstance(res, dict) else False
+                msg = str(res.get("reason") or res.get("message") or ("完成" if ok else "失败")) if isinstance(res, dict) else str(res)
+                self._status_lbl.setText(f"发送结束：{msg}")
+
+    def _on_close(self) -> None:
+        if self._running:
+            self._cancel_event.set()
+        self.accept()
+
+
+def open_batch_tools_workbench_qt(parent, **kwargs) -> BatchToolsWorkbenchQt:
+    dlg = BatchToolsWorkbenchQt(parent, **kwargs)
+    dlg.exec()
+    return dlg
+
+
+def open_send_compute_qt(parent, **kwargs) -> SendComputeDialogQt:
+    dlg = SendComputeDialogQt(parent, **kwargs)
+    dlg.exec()
+    return dlg

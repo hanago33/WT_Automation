@@ -5110,6 +5110,59 @@ class LauncherApp:
         toolbar_sep = tk.Frame(toolbar, height=1, bg=theme["border"])
         toolbar_sep.pack(fill=tk.X, pady=4)
 
+        # ── 共享目标库 & Vault 上下文条 + 批量工具台入口 ──
+        toolbar_ctx = tk.Frame(toolbar, bg=theme["toolbar"])
+        toolbar_ctx.pack(fill=tk.X, pady=(2, 4))
+        tk.Label(
+            toolbar_ctx, text="目标库:", font=("Microsoft YaHei UI", 9, "bold"),
+            bg=theme["toolbar"], fg=theme["text"],
+        ).pack(side=tk.LEFT, padx=(0, 4))
+        if not hasattr(self, "simple_db_var") or self.simple_db_var is None:
+            self.simple_db_var = tk.StringVar(
+                value=str(getattr(self, "_datalayer_last_db", "") or ""))
+        self.simple_db_combo = ttk.Combobox(
+            toolbar_ctx, textvariable=self.simple_db_var, width=28,
+            font=("Microsoft YaHei UI", 9),
+        )
+        self.simple_db_combo.pack(side=tk.LEFT, padx=(0, 6))
+        try:
+            self.simple_db_var.trace_add(
+                "write", lambda *_a: getattr(self, "_simple_on_db_ctx_changed", lambda: None)())
+        except Exception:  # noqa: BLE001
+            pass
+
+        tk.Label(
+            toolbar_ctx, text="Vault:", font=("Microsoft YaHei UI", 9, "bold"),
+            bg=theme["toolbar"], fg=theme["text"],
+        ).pack(side=tk.LEFT, padx=(4, 4))
+        if not hasattr(self, "simple_vault_var") or self.simple_vault_var is None:
+            self.simple_vault_var = tk.StringVar(value="")
+        self.simple_vault_entry = tk.Entry(
+            toolbar_ctx, textvariable=self.simple_vault_var, width=30,
+            font=("Microsoft YaHei UI", 9), bg=theme["card"], fg=theme["text"],
+            relief=tk.FLAT, highlightthickness=1, highlightbackground=theme["border"],
+        )
+        self.simple_vault_entry.pack(side=tk.LEFT, padx=(0, 4), ipady=2)
+        tk.Button(
+            toolbar_ctx, text="浏览…",
+            command=lambda: getattr(self, "_simple_pick_vault_ctx", lambda: None)(),
+            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
+            padx=8, pady=2, cursor="hand2", font=("Microsoft YaHei UI", 9),
+            activebackground=theme["secondary_active"],
+        ).pack(side=tk.LEFT, padx=(0, 8))
+
+        self.btn_simple_batch_workbench = tk.Button(
+            toolbar_ctx, text="📦 批量导入/导出工作台…",
+            command=lambda: getattr(self, "open_batch_tools_workbench", lambda: None)(),
+            bg=theme["primary"], fg="#ffffff", relief=tk.FLAT,
+            padx=12, pady=3, cursor="hand2", font=("Microsoft YaHei UI", 9, "bold"),
+            activebackground=theme.get("primary_hover", "#1d4ed8"),
+        )
+        self.btn_simple_batch_workbench.pack(side=tk.RIGHT)
+
+        toolbar_sep_ctx = tk.Frame(toolbar, height=1, bg=theme["border"])
+        toolbar_sep_ctx.pack(fill=tk.X, pady=(2, 4))
+
         # ── 第二行：环节运行主控台 ──
         toolbar_bottom = tk.Frame(toolbar, bg=theme["toolbar"])
         toolbar_bottom.pack(fill=tk.X, pady=(2, 0))
@@ -5572,6 +5625,30 @@ class LauncherApp:
 
             # ── 低频数据层入口：默认折叠，「更多 ▾」在本卡片内展开/收起（不持久化） ──
             extra = self._build_datalayer_extra_controls(key, dl_card, dl_actions)
+
+            # ── 批量工具与单步发算快捷栏（独立于主/折叠按钮计数，不破坏既有测试） ──
+            _batch_specs = {
+                "terrain": ("📦 批量导入地形/粗糙度…",
+                            lambda: getattr(self, "open_batch_tools_workbench", lambda **_kw: None)(tab=0)),
+                "turbine": ("📦 批量导入风机机型…",
+                            lambda: getattr(self, "open_batch_tools_workbench", lambda **_kw: None)(tab=1)),
+                "weather": ("📦 批量导入气象数据…",
+                            lambda: getattr(self, "open_batch_tools_workbench", lambda **_kw: None)(tab=2)),
+                "export_result": ("📦 批量离线导出…",
+                                  lambda: getattr(self, "open_batch_tools_workbench", lambda **_kw: None)(tab=3)),
+                "cfd": ("🚀 单步发送 CFD 计算…",
+                        lambda: getattr(self, "open_simple_send_compute", lambda **_kw: None)(kind="cfd")),
+                "comprehensive": ("🚀 单步发送综合计算…",
+                                  lambda: getattr(self, "open_simple_send_compute", lambda **_kw: None)(kind="wra")),
+            }
+            if key in _batch_specs:
+                b_text, b_cmd = _batch_specs[key]
+                batch_row = tk.Frame(dl_card, bg=dl_card["bg"])
+                batch_row.pack(fill=tk.X, anchor="w", pady=(6, 0))
+                b_btn = wt_theme.create_flat_button(
+                    batch_row, text=b_text, command=b_cmd,
+                    tone="secondary", font=("Microsoft YaHei UI", 9), padx=10, pady=3)
+                b_btn.pack(side=tk.LEFT)
 
             # ── 卡内结果区：成功不再弹窗打断，结果留在卡片里可回看/复制 ──
             # 初始不 pack；首次有结果时才显示（并自动展开本卡片的单步修复区）。
@@ -9049,10 +9126,17 @@ class LauncherApp:
 
     def _wizard_apply_db_rows(self, rows):
         """候选行 → 下拉值 + 状态提示；空列表不清空用户已手输的库名。"""
+        names = [row["name"] for row in (rows or [])]
         try:
-            self.wizard_db_combo.config(values=[row["name"] for row in (rows or [])])
+            self.wizard_db_combo.config(values=names)
         except Exception:
             pass
+        simple_combo = getattr(self, "simple_db_combo", None)
+        if simple_combo is not None:
+            try:
+                simple_combo.config(values=names)
+            except Exception:
+                pass
         hint_var = getattr(self, "wizard_db_hint_var", None)
         if hint_var is not None:
             try:
@@ -15861,6 +15945,115 @@ class LauncherApp:
                 "warning")
         return True, "库面完成门通过：{}（db={}）".format(frame.get("reason"), db)
 
+    def _simple_on_db_ctx_changed(self):
+        """分步执行顶部目标库上下文变化时，记下默认库并尝试预填配对 Vault。"""
+        ctx_var = getattr(self, "simple_db_var", None)
+        db = str(ctx_var.get() or "").strip() if ctx_var is not None else ""
+        if not db:
+            return
+        self._datalayer_last_db = db
+        v_var = getattr(self, "simple_vault_var", None)
+        if v_var is not None and not str(v_var.get() or "").strip():
+            try:
+                hint = self._datalayer_vault_for_db(db)
+                if hint:
+                    v_var.set(hint)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _simple_pick_vault_ctx(self):
+        v_var = getattr(self, "simple_vault_var", None)
+        if v_var is None:
+            return
+        cur = str(v_var.get() or "").strip()
+        initial_dir = cur if cur and os.path.isdir(cur) else "H:/ProgramData/Meteodyn"
+        chosen = filedialog.askdirectory(
+            title="选择分步执行共用 Vault 目录", initialdir=initial_dir,
+            parent=getattr(self, "root", None))
+        if chosen:
+            v_var.set(chosen)
+
+    def _simple_db_candidates(self):
+        names = []
+        for attr in ("simple_db_combo", "wizard_db_combo"):
+            combo = getattr(self, attr, None)
+            if combo is not None:
+                try:
+                    vals = list(combo.cget("values") or ())
+                    for v in vals:
+                        if v and v not in names:
+                            names.append(v)
+                except Exception:  # noqa: BLE001
+                    pass
+        if not names:
+            try:
+                names = [r["name"] for r in (self._target_db_rows() or []) if r.get("name")]
+            except Exception:  # noqa: BLE001
+                names = []
+        return names
+
+    def open_batch_tools_workbench(self, tab=0, gis_nature="terrain"):
+        """打开 PySide6 商业级批量入库与离线导出工作台。"""
+        try:
+            import wt_batch_import_qt as _bqt
+            if not _bqt.is_qt_available():
+                raise RuntimeError("PySide6 不可用")
+        except Exception as exc:  # noqa: BLE001
+            self._datalayer_dlg(
+                "showinfo", "批量工具台",
+                "批量入库/导出工作台需要 PySide6 支持（{}）；单步操作仍可继续使用。".format(exc))
+            return
+        default_db = self._datalayer_default_db("terrain")
+        v_var = getattr(self, "simple_vault_var", None)
+        default_vault = (str(v_var.get() or "").strip() if v_var is not None else "") \
+            or self._datalayer_vault_for_db(default_db)
+        _bqt.open_batch_tools_workbench_qt(
+            getattr(self, "root", None),
+            initial_tab=tab,
+            initial_gis_nature=gis_nature,
+            default_db=default_db,
+            db_candidates=self._simple_db_candidates(),
+            default_vault=default_vault,
+            work_dir=str(getattr(self, "project_work_dir", "") or "").strip(),
+            project_params=dict(getattr(self, "project_params", {}) or {}),
+            db_checker=lambda db, allow: self._wizard_db_health(db, allow_prod=allow),
+            prod_checker=lambda db: self._wizard_db_is_prod(db),
+            prod_confirmer=lambda db: self._datalayer_prod_prepare("批量操作", db),
+            vault_suggester=lambda db: self._datalayer_vault_for_db(db),
+            theme=getattr(self, "theme", None),
+        )
+
+    def open_simple_send_compute(self, kind="cfd"):
+        """打开 PySide6 单步发送 CFD / 综合计算弹窗（补齐 send-cfd / send-synthesis）。"""
+        try:
+            import wt_batch_import_qt as _bqt
+            if not _bqt.is_qt_available():
+                raise RuntimeError("PySide6 不可用")
+        except Exception as exc:  # noqa: BLE001
+            self._datalayer_dlg(
+                "showinfo", "单步发送计算",
+                "单步发送计算工作台需要 PySide6 支持（{}）。".format(exc))
+            return
+        default_db = self._datalayer_default_db("cfd" if kind == "cfd" else "comprehensive")
+        work_dir = str(getattr(self, "project_work_dir", "") or "").strip()
+        default_site = self._wizard_default_site_name(work_dir) if work_dir else ""
+        try:
+            profile = self._wizard_active_profile() or {}
+            login_name = str(profile.get("mup_login") or profile.get("login") or "").strip()
+        except Exception:  # noqa: BLE001
+            login_name = ""
+        _bqt.open_send_compute_qt(
+            getattr(self, "root", None),
+            kind=kind,
+            default_db=default_db,
+            db_candidates=self._simple_db_candidates(),
+            default_site=default_site,
+            login_name=login_name,
+            prod_checker=lambda db: self._wizard_db_is_prod(db),
+            prod_confirmer=lambda db: self._datalayer_prod_prepare("单步发送计算", db),
+            theme=getattr(self, "theme", None),
+        )
+
     def _simple_weather_data_layer(self):
         """数据层录入气象对象（模式 B）：MUP C# 服务算矩阵 → 目标库（默认副本库，授权后可写主库）。
 
@@ -16383,9 +16576,13 @@ class LauncherApp:
         return "副本库" if cls._datalayer_db_is_copy(db) else "主库"
 
     def _datalayer_default_db(self, kind):
-        """数据层默认目标库：优先沿用**上次实际使用的库**（含全链构建的主库），
+        """数据层默认目标库：优先沿用分步上下文栏或**上次实际使用的库**，
         否则给该环节的用途副本库名。全链在主库失败后进分步修复，默认就落在同一个库，
         不再逼操作员从下拉里重新找。"""
+        ctx_var = getattr(self, "simple_db_var", None)
+        ctx_db = str(ctx_var.get() or "").strip() if ctx_var is not None else ""
+        if ctx_db:
+            return ctx_db
         last = str(getattr(self, "_datalayer_last_db", "") or "").strip()
         if last:
             return last
@@ -16396,6 +16593,12 @@ class LauncherApp:
         text = str(db or "").strip()
         if text:
             self._datalayer_last_db = text
+            ctx_var = getattr(self, "simple_db_var", None)
+            if ctx_var is not None and not str(ctx_var.get() or "").strip():
+                try:
+                    ctx_var.set(text)
+                except Exception:  # noqa: BLE001
+                    pass
 
     def _datalayer_prod_prepare(self, label, db):
         """单步写主库的前置门：库可用性（只读探测）+ 逐次逐字输入库名确认。
@@ -16443,7 +16646,9 @@ class LauncherApp:
           写者仍会 fail-closed 拒绝指向生产 vault 的本地目录。
         """
         is_prod = not self._datalayer_db_is_copy(db)
-        hint = self._datalayer_vault_for_db(db)
+        ctx_vault_var = getattr(self, "simple_vault_var", None)
+        ctx_vault = str(ctx_vault_var.get() or "").strip() if ctx_vault_var is not None else ""
+        hint = ctx_vault or self._datalayer_vault_for_db(db)
         title = ("主库 {} 的配对 vault 根（文件必须落进主库认得的 vault）".format(db)
                  if is_prod else "选择配对副本 vault 根（不得指向生产 vault）")
         if wwd.is_ftp_vault(hint):
