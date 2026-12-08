@@ -45,8 +45,9 @@ SetupLogging=yes
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Files]
-; 项目源码：目标 {app}\app，保持仓库根结构（WT_Launcher 靠 __file__ 定位同目录资源）
-Source: "{#PayloadRoot}\app\*"; DestDir: "{app}\app"; Flags: ignoreversion recursesubdirs createallsubdirs
+; 项目源码：直接铺到 {app} 根，与内网仓库结构一致，
+; 这样后续 deploy_release / apply_release 指向 {app} 即可原地更新。
+Source: "{#PayloadRoot}\app\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; 便携 Python：目标 {app}\python（sys.prefix 随 exe 位置自适应）
 Source: "{#PayloadRoot}\python311\*"; DestDir: "{app}\python"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; sqlcmd 安装包：先释放到 tmp，安装后删除
@@ -68,7 +69,9 @@ Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Control\Session Manager\Environmen
 
 [UninstallDelete]
 ; 运行时产物（日志/状态）随卸载清理；用户业务数据不在安装目录，不受影响
-Type: filesandordirs; Name: "{app}\app\logs"
+Type: filesandordirs; Name: "{app}\logs"
+Type: files; Name: "{app}\launcher_state.json"
+Type: files; Name: "{app}\flow_editor_startup.signal"
 
 [Code]
 var
@@ -155,10 +158,9 @@ begin
   Bat := '@echo off' + #13#10 +
          'setlocal' + #13#10 +
          'cd /d "%~dp0"' + #13#10 +
-         'set "APP=%~dp0app"' + #13#10 +
          'set "PYW=%~dp0python\pythonw.exe"' + #13#10 +
          'set "PY=%~dp0python\python.exe"' + #13#10 +
-         'set "SCRIPT=%APP%\WT_Launcher.py"' + #13#10 +
+         'set "SCRIPT=%~dp0WT_Launcher.py"' + #13#10 +
          'if not exist "%PYW%" set "PYW=%PY%"' + #13#10 +
          'if not exist "%PYW%" goto nopython' + #13#10 +
          'net session >nul 2>&1' + #13#10 +

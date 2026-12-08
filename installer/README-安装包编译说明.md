@@ -115,11 +115,13 @@ python installer\准备payload.py --with-recordings
 
 ```
 D:\WT_Automation\
-├── app\                        项目源码（WT_Launcher.py 在这里）
-│   ├── control_maps\
-│   ├── image_templates\
-│   ├── tools\ORC\              Tesseract
-│   └── logs\                   运行时日志（卸载时清理）
+├── WT_Launcher.py              项目源码直接在根，与内网仓库结构一致
+├── wt_*.py / mup_*.py / *.bat
+├── control_maps\
+├── image_templates\
+├── flow_packages\
+├── tools\ORC\                  Tesseract
+├── logs\                       运行时日志（卸载时清理）
 ├── python\                     便携 Python 3.11 + PySide6
 ├── WT Console.bat              启动（自动 UAC 提权）
 ├── post_install_selftest.bat   环境自检
@@ -127,6 +129,26 @@ D:\WT_Automation\
 ```
 
 **故意不装到 Program Files**：项目把 `logs/`、`launcher_state.json` 写在源码根，装到只读目录会直接报错。`D:\WT_Automation` 可写，规避这个问题。
+
+### 后续更新：直接用 deploy_release
+
+源码铺在 `{app}` 根、而不是 `{app}\app` 子目录，就是为了让内网现有的更新流程**原样可用**：
+
+```powershell
+python deploy_release.py D:\WT_Automation
+# 或解压发布包后
+python apply_release.py D:\WT_Automation
+```
+
+两个工具都只按相对路径覆盖文件，**不依赖 git**（已核实 `apply_release.py` 全文与 `deploy_release.py` 的 `plan_apply`）。所以测试机没有 `.git` 也能更新。
+
+三点注意：
+
+- 发布包里没有 `python\` 路径，**不会覆盖便携环境**
+- `deploy_release` 会先把被覆盖文件备份到 `_deploy_backup\<时间戳>\`，出问题可回滚
+- 装到测试机的目录**不是 git 仓库**，不要在里面执行 git 命令
+
+更新后建议重跑一次 `post_install_selftest.bat`，确认依赖与路径没被破坏。
 
 ---
 

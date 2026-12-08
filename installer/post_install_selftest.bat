@@ -8,7 +8,7 @@ setlocal enabledelayedexpansion
 cd /d "%~dp0"
 
 set "ROOT=%~dp0"
-set "APP=%ROOT%app"
+set "APP=%ROOT%"
 set "PY=%ROOT%python\python.exe"
 set "FAIL=0"
 set "WARN=0"
