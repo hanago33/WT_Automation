@@ -101,12 +101,70 @@ class BatchHelpersTests(unittest.TestCase):
             self.assertTrue(wx_res[0]["ok"])
             m_wx.assert_called_once()
 
-            with mock.patch("mup_offline_export.export_case") as m_exp:
+            with mock.patch("mup_offline_export.export_case", autospec=True) as m_exp:
                 exp_res = bqt.execute_export_batch(
                     [{"case_guid": "guid-1", "syntheses": [1, 2], "prefix": "P1", "products_mode": "all"}],
                     out_root=tmp, vault_root=tmp)
             self.assertTrue(exp_res[0]["ok"])
             self.assertEqual(m_exp.call_count, 2)
+            self.assertIs(m_exp.call_args.kwargs["overwrite"], False)
+
+    def test_export_batch_passes_overwrite_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch("mup_offline_export.export_case", autospec=True) as m_exp:
+                res = bqt.execute_export_batch(
+                    [{"case_guid": "guid-1", "syntheses": [1], "prefix": "P1", "products_mode": "all"}],
+                    out_root=tmp, vault_root=tmp, overwrite=True)
+            self.assertTrue(res[0]["ok"])
+            m_exp.assert_called_once()
+            self.assertIs(m_exp.call_args.kwargs["overwrite"], True)
+
+    def test_export_batch_rejects_invalid_prefix_before_export(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            items = [
+                {"case_guid": "g1", "syntheses": [1], "prefix": "a/b"},
+                {"case_guid": "g2", "syntheses": [1], "prefix": "a:b"},
+                {"case_guid": "g3", "syntheses": [1], "prefix": "  带空白  "},
+            ]
+            with mock.patch("mup_offline_export.export_case", autospec=True) as m_exp:
+                res = bqt.execute_export_batch(items, out_root=tmp, vault_root=tmp)
+            m_exp.assert_not_called()
+            self.assertEqual(len(res), 3)
+            for row in res:
+                self.assertFalse(row["ok"])
+                self.assertEqual(row["code"], "prefix_invalid")
+                self.assertIn("导出前缀不可用", row["message"])
+
+    def test_export_batch_rejects_duplicate_prefix_case_insensitive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            items = [
+                {"case_guid": "g1", "syntheses": [1], "prefix": "P1"},
+                {"case_guid": "g2", "syntheses": [1], "prefix": "p1"},
+            ]
+            with mock.patch("mup_offline_export.export_case", autospec=True) as m_exp:
+                res = bqt.execute_export_batch(items, out_root=tmp, vault_root=tmp)
+            m_exp.assert_not_called()
+            self.assertEqual(len(res), 2)
+            self.assertFalse(res[0]["ok"])
+            self.assertEqual(res[1]["code"], "prefix_invalid")
+            self.assertIn("重复", res[1]["message"])
+
+    def test_export_batch_conflict_becomes_row_failure(self):
+        import mup_offline_export as moe
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch(
+                "mup_offline_export.export_case",
+                autospec=True,
+                side_effect=moe.OfflineExportError("已有同名产物：a.txt、b.txt、c.txt"),
+            ):
+                res = bqt.execute_export_batch(
+                    [{"case_guid": "g1", "syntheses": [1], "prefix": "P1"}],
+                    out_root=tmp, vault_root=tmp,
+                )
+            self.assertEqual(len(res), 1)
+            self.assertFalse(res[0]["ok"])
+            self.assertIn("a.txt", res[0]["message"])
 
     def test_weather_batch_skip_uses_probe_without_calling_writer(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -347,6 +405,14 @@ class BatchWorkbenchQtTests(unittest.TestCase):
         with mock.patch("wt_project_tree_qt.open_project_tree_qt") as m_qt_proj:
             app.open_project_tree_inspector()
             m_qt_proj.assert_called_once()
+
+    def test_export_tab_has_overwrite_checkbox_default_off(self):
+        dlg = bqt.BatchToolsWorkbenchQt(None)
+        try:
+            self.assertTrue(hasattr(dlg, "_export_overwrite_cb"))
+            self.assertIs(dlg._export_overwrite_cb.isChecked(), False)
+        finally:
+            dlg.close()
 
 
 class SimpleContextBarIntegrationTests(unittest.TestCase):
