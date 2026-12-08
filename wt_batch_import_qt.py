@@ -178,6 +178,7 @@ def probe_weather_tim_item(file_path: str | Path) -> dict[str, Any]:
         "tim_path": str(p),
         "ti_path": "",
         "tisd_path": "",
+        "config_path": "",
         "tim_kind": "text",
         "source_text": p.name,
         "status": "待检查",
@@ -191,6 +192,7 @@ def probe_weather_tim_item(file_path: str | Path) -> dict[str, Any]:
         hdr = wp.parse_tim_header(str(p))
         cfg, _cands = wp.find_mast_config_xml(str(p.parent), row["name"])
         h_val, h_note = weather_measure_height(p, cfg)
+        row["config_path"] = cfg
         row["lon"] = str(hdr.get("longitude") or "").strip()
         row["lat"] = str(hdr.get("latitude") or "").strip()
         row["elev"] = str(hdr.get("elevation") or "0").strip()
@@ -268,7 +270,7 @@ def probe_weather_from_workdir(work_dir: str | Path,
         tim = str(rc.get("mastImportFilePath") or "").strip()
         ti = str(rc.get("tiFilePath") or "").strip()
         tisd = str(rc.get("tisFilePath") or "").strip()
-        cfg = "" if rc.get("configSource") == "none" else str(rc.get("configFilePath") or "").strip()
+        cfg = wp.config_xml_from_rc(rc)
 
         has_src = bool(tim or ti or tisd)
         if tim:
@@ -307,6 +309,7 @@ def probe_weather_from_workdir(work_dir: str | Path,
             "tim_path": tim,
             "ti_path": ti,
             "tisd_path": tisd,
+            "config_path": cfg,
             "source_text": source_text,
             "status": status,
             "ok": ok,
@@ -472,9 +475,20 @@ def execute_weather_batch(items: list[dict[str, Any]], *, db: str, vault_root: s
             path = Path(item["tim_path"]) if item.get("tim_path") else None
             ti = Path(item["ti_path"]) if item.get("ti_path") else None
             tisd = Path(item["tisd_path"]) if item.get("tisd_path") else None
+            cfg = str(item.get("config_path") or "").strip()
+            if not cfg and path is not None:
+                # 兼容：没有经过预览行构造的调用方（手工构造的行、旧测试）。
+                # 这不是第二条口径——只是把「行里没有裁决结果」退回到同级目录这一最小范围。
+                cfg, _cands = wp.find_mast_config_xml(str(path.parent), name)
+            if cfg and not os.path.isfile(cfg):
+                res_dict = {"index": idx, "ok": False, "code": mw.ImportCode.INPUT,
+                            "message": "按塔配置 XML 已不存在：" + cfg}
+                results.append(res_dict)
+                if progress_cb is not None:
+                    progress_cb(idx, res_dict)
+                continue
             note = ""
             if path is not None and not timc.is_internal_tim(path):
-                cfg, _cands = wp.find_mast_config_xml(str(path.parent), name)
                 try:
                     conv = timc.convert(str(path), None, config_xml=cfg or None, dry_run=True)
                 except timc.ConvertError as exc:
@@ -503,6 +517,12 @@ def execute_weather_batch(items: list[dict[str, Any]], *, db: str, vault_root: s
                              out_dir=item_out, vault_root=vault_root or None,
                              mast_txt=str(path), config_xml=cfg or None)
             else:
+                if height is None and path is not None and cfg:
+                    h_val, h_note = weather_measure_height(path, cfg)
+                    if h_val is not None:
+                        height = h_val
+                        if h_note:
+                            note = f"；{h_note}"
                 if height is None:
                     res_dict = {"index": idx, "ok": False, "code": mw.ImportCode.INPUT,
                                 "message": "缺测量高度：内部 .tim 没有文本表头，请在表格里补填高度"
@@ -515,7 +535,8 @@ def execute_weather_batch(items: list[dict[str, Any]], *, db: str, vault_root: s
                                    elevation=elev, height=height)
                 files = mw.SourceFiles(tim=path, ti=ti, tisd=tisd)
                 res = mw.run(spec, files, db, apply=apply, allow_prod=allow_prod,
-                             out_dir=item_out, vault_root=vault_root or None)
+                             out_dir=item_out, vault_root=vault_root or None,
+                             config_xml=cfg or None)
             res_dict = {"index": idx, "ok": bool(res.ok),
                         "message": (res.message or "") + note, "code": res.code}
         except Exception as exc:  # noqa: BLE001
