@@ -14,6 +14,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import wt_batch_import_qt as bqt  # noqa: E402
+from mup_weather_files import weather_file_kind  # noqa: E402
+from mup_weather_import import ImportCode  # noqa: E402
 from WT_Launcher import LauncherApp  # noqa: E402
 
 _HAS_QT = bqt.is_qt_available()
@@ -122,21 +124,24 @@ class BatchHelpersTests(unittest.TestCase):
                     allow_prod=False, on_existing="skip", out_root=tmp)
             self.assertEqual(len(res), 1)
             self.assertTrue(res[0]["ok"])
-            self.assertEqual(res[0]["code"], "skipped")
+            self.assertEqual(res[0]["code"], ImportCode.SKIPPED)
             self.assertIn("c1", res[0]["message"])
             m_wx.assert_not_called()
 
     def test_weather_batch_skip_fail_closed_on_unusable_target(self):
         cases = [
-            {"checked": True, "exists": True, "duplicate": False, "skip_ok": False,
-             "id": "c1", "owner_login": "u1", "owner_id": "o1", "reason": "缺高度层"},
-            {"checked": False, "exists": False, "duplicate": False, "skip_ok": False,
-             "id": "", "owner_login": "", "owner_id": "", "reason": "连库失败"},
-            {"checked": True, "exists": True, "duplicate": True, "skip_ok": False,
-             "id": "", "owner_login": "", "owner_id": "", "reason": "至少 2 行"},
+            ({"checked": True, "exists": True, "duplicate": False, "skip_ok": False,
+              "id": "c1", "owner_login": "u1", "owner_id": "o1", "reason": "缺高度层"},
+             ImportCode.CONFLICT),
+            ({"checked": False, "exists": False, "duplicate": False, "skip_ok": False,
+              "id": "", "owner_login": "", "owner_id": "", "reason": "连库失败"},
+             ImportCode.DB_GUARD),
+            ({"checked": True, "exists": True, "duplicate": True, "skip_ok": False,
+              "id": "", "owner_login": "", "owner_id": "", "reason": "至少 2 行"},
+             ImportCode.CONFLICT),
         ]
         with tempfile.TemporaryDirectory() as tmp:
-            for probe_ret in cases:
+            for probe_ret, expected_code in cases:
                 with mock.patch("mup_weather_import.probe_existing_target", return_value=probe_ret), \
                      mock.patch("mup_weather_import.run", autospec=True) as m_wx:
                     res = bqt.execute_weather_batch(
@@ -145,6 +150,7 @@ class BatchHelpersTests(unittest.TestCase):
                         db="MUPLocalDb_verify", vault_root=tmp, apply=False,
                         allow_prod=False, on_existing="skip", out_root=tmp)
                 self.assertFalse(res[0]["ok"])
+                self.assertEqual(res[0]["code"], expected_code)
                 self.assertTrue(res[0]["message"])
                 m_wx.assert_not_called()
 
@@ -221,14 +227,19 @@ class BatchHelpersTests(unittest.TestCase):
             self.assertEqual(int_row["tim_kind"], "internal")
 
     def test_weather_scan_dir_ignores_ti_tisd_cft(self):
+        accepted = ["1831 Tim.txt", "M1-tim.txt", "M1_tim.txt"]
+        rejected = ["M1-TI.txt", "M1-TISD.txt", "CFT信息.txt", "C1831-tim-2019.txt"]
+        for name in accepted:
+            self.assertEqual(weather_file_kind(name), "mast-txt")
+        for name in rejected:
+            self.assertNotIn(weather_file_kind(name), ("tim", "mast-txt"))
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp)
-            (p / "M1-tim.txt").write_text("x", encoding="utf-8")
-            (p / "M1-TI.txt").write_text("x", encoding="utf-8")
-            (p / "CFT信息.txt").write_text("x", encoding="utf-8")
+            for name in accepted + rejected:
+                (p / name).write_text("x", encoding="utf-8")
             found = [f for f in bqt.scan_directory_files(tmp, (".tim", ".txt"))
                      if bqt.is_weather_tim_candidate(f)]
-            self.assertEqual([f.name for f in found], ["M1-tim.txt"])
+            self.assertEqual([f.name for f in found], accepted)
 
 
 @unittest.skipUnless(_HAS_QT, "PySide6 不可用，跳过批量工作台 Qt 测试")
@@ -257,6 +268,26 @@ class BatchWorkbenchQtTests(unittest.TestCase):
             with mock.patch.object(bqt.QMessageBox, "critical") as m_crit:
                 dlg._on_run()
                 m_crit.assert_called_once()
+        finally:
+            dlg.close()
+
+    def test_add_weather_files_reports_skipped(self):
+        dlg = bqt.BatchToolsWorkbenchQt(
+            None,
+            initial_tab=bqt.BatchToolsWorkbenchQt.TAB_WEATHER,
+            default_db="MUPLocalDb_verify",
+        )
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                tim_file = Path(tmp) / "M1.tim"
+                tim_file.write_bytes(b"\x0bVERSION2.0\n")
+                ti_file = Path(tmp) / "M1-TI.txt"
+                ti_file.write_text("ti", encoding="utf-8")
+                with mock.patch.object(bqt.QMessageBox, "information") as m_info:
+                    dlg.add_weather_files([tim_file, ti_file])
+            self.assertEqual(dlg._weather_table.rowCount(), 1)
+            m_info.assert_called_once()
+            self.assertIn("M1-TI.txt", m_info.call_args.args[2])
         finally:
             dlg.close()
 

@@ -24,6 +24,7 @@ import threading
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from mup_weather_files import weather_file_kind
 import wt_theme_qt as _qt_theme
 
 try:
@@ -82,9 +83,8 @@ def scan_directory_files(folder: str | Path, extensions: tuple[str, ...]) -> lis
 
 
 def is_weather_tim_candidate(path: str | Path) -> bool:
-    """气象时序候选：.tim 一律收；.txt 只收 Windographer 的 -tim 导出（不误收 TI/TISD/CFT）。"""
-    low = Path(path).name.lower()
-    return low.endswith(".tim") or "-tim" in low
+    """气象时序候选：判据归 mup_weather_files（与文件夹扫描器/向导解析同一口径）。"""
+    return weather_file_kind(Path(path).name) in ("tim", "mast-txt")
 
 
 def probe_gis_item(file_path: str | Path, nature: str = "terrain") -> dict[str, Any]:
@@ -331,15 +331,15 @@ def _weather_skip_decision(db: str, name: str, on_existing: str):
     import mup_weather_import as mw
     probe = mw.probe_existing_target(db, name)
     if not probe.get("checked"):
-        return {"ok": False, "code": "db_guard",
+        return {"ok": False, "code": mw.ImportCode.DB_GUARD,
                 "message": "同名预检失败：" + (probe.get("reason") or "unknown")}, ""
     if not probe.get("exists"):
         return None, ""
     if probe.get("duplicate"):
-        return {"ok": False, "code": "conflict",
+        return {"ok": False, "code": mw.ImportCode.CONFLICT,
                 "message": "同名气象对象不唯一，无法沿用：" + (probe.get("reason") or "")}, ""
     if not probe.get("skip_ok"):
-        return {"ok": False, "code": "conflict",
+        return {"ok": False, "code": mw.ImportCode.CONFLICT,
                 "message": "既有气象对象不能直接沿用：" + (probe.get("reason") or "")}, ""
     note = "沿用既有气象对象（Id={}，归属 {}）；OwnerId 未变更".format(
         probe.get("id"), probe.get("owner_login") or probe.get("owner_id") or "?")
@@ -348,7 +348,7 @@ def _weather_skip_decision(db: str, name: str, on_existing: str):
     owner_login = str(probe.get("owner_login") or "")
     if owner_login and owner_login != _current_login():
         note += "；当前登录账号与归属不同，GUI 里可能看不到该对象（可在 MUP 改归属，或改用全链构建的「跳过并接管」）"
-    return {"ok": True, "code": "skipped", "message": note}, note
+    return {"ok": True, "code": mw.ImportCode.SKIPPED, "message": note}, note
 
 
 def execute_weather_batch(items: list[dict[str, Any]], *, db: str, vault_root: str,
@@ -388,7 +388,7 @@ def execute_weather_batch(items: list[dict[str, Any]], *, db: str, vault_root: s
                 try:
                     conv = timc.convert(str(path), None, config_xml=cfg or None, dry_run=True)
                 except timc.ConvertError as exc:
-                    res_dict = {"index": idx, "ok": False, "code": "input",
+                    res_dict = {"index": idx, "ok": False, "code": mw.ImportCode.INPUT,
                                 "message": "文本转换预检失败: " + exc.message}
                     results.append(res_dict)
                     if progress_cb is not None:
@@ -396,7 +396,7 @@ def execute_weather_batch(items: list[dict[str, Any]], *, db: str, vault_root: s
                     continue
                 heights = sorted(float(h) for h in (conv.get("heights") or []))
                 if not heights:
-                    res_dict = {"index": idx, "ok": False, "code": "input",
+                    res_dict = {"index": idx, "ok": False, "code": mw.ImportCode.INPUT,
                                 "message": "文本里没有识别到任何测量高度组"}
                     results.append(res_dict)
                     if progress_cb is not None:
@@ -912,8 +912,10 @@ class BatchToolsWorkbenchQt(QDialog):
 
     def add_weather_files(self, paths: list[str | Path]) -> None:
         existing = {r["tim_path"].lower() for r in self._weather_rows if r.get("tim_path")}
+        skipped: list[str] = []
         for p in paths:
             if not is_weather_tim_candidate(p):
+                skipped.append(Path(p).name)
                 continue
             sp = str(p)
             if sp.lower() in existing:
@@ -921,6 +923,12 @@ class BatchToolsWorkbenchQt(QDialog):
             existing.add(sp.lower())
             self._weather_rows.append(probe_weather_tim_item(sp))
         self._refresh_weather_table()
+        if skipped:
+            shown = "、".join(skipped[:8]) + ("…" if len(skipped) > 8 else "")
+            QMessageBox.information(
+                self, "已忽略非气象时序文件",
+                "以下 {} 个文件不是测风塔时序（.tim 或 *-tim.txt），已跳过：\n{}".format(
+                    len(skipped), shown))
 
     def _weather_from_project(self) -> None:
         wdir = self.work_dir or QFileDialog.getExistingDirectory(self, "选择项目工作目录")
