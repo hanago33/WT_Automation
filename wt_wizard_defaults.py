@@ -679,19 +679,28 @@ def preview_param_defaults(summary=None, params=None, epsg=None,
         "默认 100 m（MUP MappingSpec）；角点跨度不能被步长整除时写者会拒绝")
 
     # 绘图高度：美迪问答第12期 Q4——绘图高度是绘图相对地表的高度，取决于希望
-    # 得到哪个高度的风资源图谱（通常轮毂高度）。没有跨项目默认值（旧 125 m 是
-    # test 站金样），解析不到轮毂高就必须手工填，写者缺省会拒绝。
-    parsed_hub = next((_text(item.get("hub_height"))
-                       for item in (summary.get("turbine_curves") or [])
-                       if _text(item.get("hub_height"))), "")
+    # 得到哪个高度的风资源图谱（通常轮毂高度）。默认优先取机位点（JWD）轮毂高
+    # 的多数值（混排时按机位数量取多数），其次 .wtg SuggestedHeights，再退 CFT。
+    # 没有跨项目默认值（旧 125 m 是 test 站金样）；⑤ 里仍可人工覆盖。
+    parsed_hub = _text(summary.get("drawing_hub_height"))
+    hub_source = _text(summary.get("drawing_hub_height_source"))
+    if not parsed_hub:
+        parsed_hub = next((_text(item.get("hub_height"))
+                           for item in (summary.get("turbine_curves") or [])
+                           if _text(item.get("hub_height"))), "")
+        hub_source = ".wtg"
     if not parsed_hub:
         parsed_hub = _text(summary.get("turbine_hub_height"))
+        hub_source = "CFT信息.txt"
+    hub_label = {"JWD": "JWD 机位多数轮毂高",
+                 ".wtg": ".wtg SuggestedHeights",
+                 "CFT信息.txt": "CFT信息.txt"}.get(hub_source, "轮毂高")
     value = saved("mappingHeight")
     rows["mappingHeight"] = entry(
         value or parsed_hub,
         saved_hint("解析的轮毂高度 {} m".format(parsed_hub) if parsed_hub else "必填")
         if value else
-        ("解析：轮毂高度 {} m".format(parsed_hub) if parsed_hub else
+        ("解析：{} {} m".format(hub_label, parsed_hub) if parsed_hub else
          "必填：绘图高度=想要的资源图谱高度（美迪问答第12期，通常轮毂高）；"
          "CFT信息.txt/.wtg 未给出时必须手工填"))
 

@@ -21,9 +21,11 @@ def _write(path, text, encoding="utf-8", newline=""):
 
 
 def _tim_text(lat, lon, swapped=False, start="2024/03/01 00:00",
-              end="2024/03/02 23:50"):
-    speed_header = "Speed 180 m Synthesized Revised [m/s]"
-    dir_header = "Direction 180 m Synthesized Revised [°]"
+              end="2024/03/02 23:50", speed_height="180 m",
+              dir_height=None):
+    speed_header = "Speed {} Synthesized Revised [m/s]".format(speed_height)
+    dir_header = "Direction {} Synthesized Revised [°]".format(
+        dir_height or speed_height)
     if swapped:
         header = "Date/Time\t{}\t{}\t".format(dir_header, speed_header)
         rows = [
@@ -280,11 +282,149 @@ class BuildPackageTests(unittest.TestCase):
         self.assertTrue(first["ok"], first)
         second = self._build()
         self.assertFalse(second["ok"])
-        self.assertTrue(any("已存在" in error for error in second["errors"]))
+        self.assertTrue(any("覆盖" in error for error in second["errors"]))
         third = B.build_package(self.raw, self.out, overwrite=True)
         self.assertTrue(third["ok"], third)
         self.assertTrue(third["backup"])
         self.assertTrue(os.path.isdir(third["backup"]))
+
+    def test_tim_header_heights_corrected_to_cft_hub(self):
+        # 现场导出：风速 140 m、风向 138 m，但 CFT 轮毂高 180 m。
+        _write(os.path.join(self.raw, "CS1801", "CS1801-180m-tim.txt"),
+               _tim_text("39.174788", "118.751564",
+                         speed_height="140 m", dir_height="138 m"),
+               encoding="gb18030")
+        report = self._build()
+        self.assertTrue(report["ok"], report)
+        self.assertTrue(any("不一致" in warning for warning in report["warnings"]))
+        tim = os.path.join(
+            self.out, "03-WT输入", "测风数据", "CS1801",
+            "CS1801-20240301-20240303-180m-tim.txt")
+        with open(tim, encoding="gb18030") as handle:
+            lines = handle.read().splitlines()
+        self.assertIn("Speed 180 m", lines[12])
+        self.assertIn("Direction 180 m", lines[12])
+        self.assertNotIn("140", lines[12])
+        self.assertNotIn("138", lines[12])
+        with open(os.path.join(
+                self.out, "03-WT输入", "测风数据", "CS1801",
+                "CS1801配置信息.xml"), encoding="utf-8") as handle:
+            xml = handle.read()
+        self.assertIn("Speed 180 m", xml)
+        self.assertIn("Direction 180 m", xml)
+
+    def test_jwd_mixed_hub_uses_majority(self):
+        # 3 个机位 180 m、1 个 160 m → 绘图/曲线轮毂高取 180。
+        _write(os.path.join(self.raw, "JWD.txt"),
+               "180CS_F1 40388442.539 4339637.935 180\r\n"
+               "180CS_F2 40389232.010 4339726.640 180\r\n"
+               "180CS_F3 40390153.567 4339814.735 180\r\n"
+               "180CS_F4 40391031.494 4339907.110 160\r\n")
+        report = self._build()
+        self.assertTrue(report["ok"], report)
+        self.assertTrue(any("混排" in warning for warning in report["warnings"]))
+        curve = os.path.join(
+            self.out, "03-WT输入", "功率曲线", "WT10000D230CS_AT-Cp0.429.wtg")
+        with open(curve, encoding="utf-8") as handle:
+            xml = handle.read()
+        self.assertIn("<Height>180.0</Height>", xml)
+        summary = P.summarize_project_work_dir(self.out)
+        self.assertEqual(summary["drawing_hub_height"], "180")
+        self.assertEqual(summary["drawing_hub_height_source"], "JWD")
+        import wt_wizard_defaults as W
+        rows = W.preview_param_defaults(summary)
+        self.assertEqual(rows["mappingHeight"]["value"], "180")
+        self.assertIn("JWD", rows["mappingHeight"]["hint"])
+        # ⑤ 人工覆盖仍然优先。
+        rows = W.preview_param_defaults(summary, {"mappingHeight": "160"})
+        self.assertEqual(rows["mappingHeight"]["value"], "160")
+
+
+class TargetResolutionTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="wt_pkg_resolve_")
+        self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
+        self.project = os.path.join(self.tmp, "项目工作包")
+        self.raw = os.path.join(self.project, "00-原始输入")
+        _make_raw_input(self.raw)
+        os.makedirs(os.path.join(self.project, "03-WT输入", "地形图"))
+
+    def test_project_with_00_raw_input_merges_into_same_root(self):
+        resolved = B.resolve_project_target(self.project)
+        self.assertEqual(os.path.normcase(resolved["raw_input"]),
+                         os.path.normcase(os.path.abspath(self.raw)))
+        self.assertEqual(os.path.normcase(resolved["project_root"]),
+                         os.path.normcase(os.path.abspath(self.project)))
+        self.assertEqual(resolved["mode"], "merge")
+
+    def test_selecting_00_raw_input_itself_uses_parent(self):
+        resolved = B.resolve_project_target(self.raw)
+        self.assertEqual(os.path.normcase(resolved["project_root"]),
+                         os.path.normcase(os.path.abspath(self.project)))
+        self.assertEqual(resolved["mode"], "merge")
+
+    def test_plain_raw_folder_falls_back_to_sibling_package(self):
+        plain = os.path.join(self.tmp, "随便给的原始输入")
+        _make_raw_input(plain)
+        resolved = B.resolve_project_target(plain)
+        self.assertEqual(resolved["mode"], "create")
+        self.assertEqual(os.path.basename(resolved["project_root"]),
+                         "自动化工作包")
+
+
+class MergeIntoProjectTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="wt_pkg_merge_")
+        self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
+        self.project = os.path.join(self.tmp, "项目工作包")
+        self.raw = os.path.join(self.project, "00-原始输入")
+        _make_raw_input(self.raw)
+        self.terrain = _write(
+            os.path.join(self.project, "03-WT输入", "地形图", "keep.tif"),
+            "terrain")
+        self.output_file = _write(
+            os.path.join(self.project, "04-WT输出", "keep.txt"), "result")
+
+    def test_merge_preserves_user_files_and_backs_up_old_generated(self):
+        first = B.build_package(self.raw, self.project, overwrite=True)
+        self.assertTrue(first["ok"], first)
+        self.assertTrue(os.path.isfile(self.terrain))
+        self.assertTrue(os.path.isfile(self.output_file))
+        generated = os.path.join(
+            self.project, "03-WT输入", "测风数据", "CS1801",
+            "CS1801-20240301-20240303-180m-tim.txt")
+        self.assertTrue(os.path.isfile(generated))
+        second = B.build_package(self.raw, self.project, overwrite=True)
+        self.assertTrue(second["ok"], second)
+        self.assertTrue(second["backup"])
+        self.assertTrue(os.path.isdir(os.path.join(
+            second["backup"], "03-WT输入", "测风数据", "CS1801")))
+        self.assertTrue(os.path.isfile(self.terrain))
+        self.assertTrue(os.path.isfile(self.output_file))
+
+    def test_merge_without_overwrite_refuses_existing_generated(self):
+        first = B.build_package(self.raw, self.project, overwrite=True)
+        self.assertTrue(first["ok"], first)
+        second = B.build_package(self.raw, self.project)
+        self.assertFalse(second["ok"])
+        self.assertTrue(any("覆盖" in error for error in second["errors"]))
+
+
+class WtgNamingTests(unittest.TestCase):
+    def test_density_suffix_does_not_change_model(self):
+        standard_model, standard_version = P._parse_wtg_filename(
+            r"C:\x\WT10000D230CS_AT-Cp0.429.wtg")
+        actual_model, actual_version = P._parse_wtg_filename(
+            r"C:\x\WT10000D230CS_AT-Cp0.429_1.215.wtg")
+        self.assertEqual(standard_model, "WT10000D230CS")
+        self.assertEqual(actual_model, "WT10000D230CS")
+        self.assertEqual(standard_version, "AT-Cp0.429")
+        self.assertEqual(actual_version, "AT-Cp0.429_1.215")
+
+    def test_standard_file_sorts_before_actual_density_file(self):
+        names = ["WT10000D230CS_AT-Cp0.429_1.215.wtg",
+                 "WT10000D230CS_AT-Cp0.429.wtg"]
+        self.assertEqual(sorted(names)[0], "WT10000D230CS_AT-Cp0.429.wtg")
 
 
 if __name__ == "__main__":

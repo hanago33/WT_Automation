@@ -10,25 +10,29 @@
     · 坐标文件：文件名含 ``CFT`` / ``JWD`` / ``测风塔`` / ``机位点``；
       每行 ``名称 X Y [高度]``，X 的前导数字是 CGCS2000 3 度带号。
     · tim：文件名含 ``tim`` 或内容含 ``Date/Time`` + ``Latitude``；
-      规范成三列 ``日期时间 / 风速 / 风向``，列序不对按表头/数值特征交换。
+      规范成三列 ``日期时间 / 风速 / 风向``，列序不对按表头/数值特征交换；
+      风速/风向列名高度不一致时，按 CFT 轮毂高统一修正。
     · TI / TISD：文件名按 ``mup_weather_files.weather_file_kind`` 识别，内容原样。
     · 功率曲线：``.xlsx``；解析机型、额定功率、叶轮直径、风速、功率、推力、
       Cp 与空气密度，默认丢弃 2.5 m/s 行、切入 3.0、切出=最大风速。
     · 地形/粗糙度：有就复制，没有就留空目录（不凭空生成）。
 
 输出：
-    03-WT输入/
-        测风塔及机位点坐标/  CFT信息.txt, CFT_CGCS2000 <带号>.txt, JWD_...
-        测风数据/<塔>/       <塔>-<起>-<止>-<高度>m-{tim,TI,TISD}.txt
-                             <塔>配置信息.xml
-        功率曲线/            <机型>CS_AT-Cp<最大Cp>.wtg
-                             实际密度另出 <机型>CS_AT-Cp<最大Cp>_<密度>.wtg
-        地形图/ 粗糙度/       可为空
-    04-WT输出/
+    项目根/                     （用户口径：00-原始输入 与 03/04 同级）
+        00-原始输入/            原始材料（只读）
+        03-WT输入/
+            测风塔及机位点坐标/  CFT信息.txt, CFT_CGCS2000 <带号>.txt, JWD_...
+            测风数据/<塔>/       <塔>-<起>-<止>-<高度>m-{tim,TI,TISD}.txt
+                                 <塔>配置信息.xml
+            功率曲线/            <机型>CS_AT-Cp<最大Cp>.wtg
+                                 实际密度另出 <机型>CS_AT-Cp<最大Cp>_<密度>.wtg
+            地形图/ 粗糙度/       用户预置资料保留
+        04-WT输出/
 
 安全：
-    · 默认不覆盖已有输出；``overwrite=True`` 时先整目录备份再原子替换；
-    · 先在临时目录生成，全部成功才替换，失败不留半成品；
+    · 目标非空时按「合并」处理：只替换三个生成目录（旧目录备份到
+      ``_生成备份_<时间戳>``），地形图/粗糙度只覆盖同名文件，04-WT输出不动；
+    · 先在临时目录生成，全部成功才落盘，失败不留半成品；
     · 生成后用 ``mup_turbine_import.parse_wtg`` 回读 wtg，并回读 CFT信息/配置 XML。
 
 本模块是纯服务层（无 Tk、无数据库），CLI 与 Launcher 共用。
@@ -38,6 +42,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shutil
@@ -59,6 +64,7 @@ import wt_txt2wtg_tool
 
 INPUT_ROOT_NAME = "03-WT输入"
 OUTPUT_ROOT_NAME = "04-WT输出"
+RAW_INPUT_DIR_NAME = "00-原始输入"
 COORD_DIR_NAME = "测风塔及机位点坐标"
 MASTDATA_DIR_NAME = "测风数据"
 CURVE_DIR_NAME = "功率曲线"
@@ -83,6 +89,9 @@ _TIM_LON_RE = re.compile(
 _TIM_ELEV_RE = re.compile(
     r"^\s*Elevation\s*=\s*([+-]?\d+(?:\.\d+)?)", re.IGNORECASE)
 _TIM_HEIGHT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(?:m|米)(?![A-Za-z])", re.IGNORECASE)
+# tim 列名里的高度记号（`140 m` / `140.00m`）；`m/s` 不算高度。
+_TIM_HEADER_HEIGHT_RE = re.compile(
+    r"(\d+(?:\.\d+)?)(\s*)m(?![A-Za-z/])", re.IGNORECASE)
 _TIM_SPEED_RE = re.compile(
     r"(m/s|anem|speed|风速|(?<![A-Za-z])ws(?![A-Za-z]))", re.IGNORECASE)
 _TIM_DIR_RE = re.compile(
@@ -192,6 +201,28 @@ def _safe_name(text):
     cleaned = "".join(ch for ch in str(text or "")
                       if ch.isalnum() or ch in ("-", "_", "（", "）", "(", ")"))
     return cleaned or "未命名"
+
+
+def _majority_value(values):
+    """返回出现次数最多的数值（并列时取最先出现的）；无数值返回 None。"""
+    counts = {}
+    order = []
+    for value in values or []:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            continue
+        if number <= 0:
+            continue
+        key = round(number, 3)
+        if key not in counts:
+            counts[key] = 0
+            order.append(key)
+        counts[key] += 1
+    if not order:
+        return None
+    # 次数优先；次数相同取先出现的（-index 越大越优先）。
+    return max(order, key=lambda key: (counts[key], -order.index(key)))
 
 
 def _looks_like_header(parts):
@@ -366,6 +397,48 @@ def looks_like_raw_input(root):
                 or inventory.tim_files or inventory.power_curves)
 
 
+def find_raw_input_dir(root):
+    """选中目录里的原始输入：优先同级 ``00-原始输入``，其次目录本身。
+
+    用户口径（2026-12-09）：``00-原始输入`` 与 ``03-WT输入`` / ``04-WT输出``
+    放在同一级项目目录下；生成结果写回同一级的 ``03-WT输入``，保留用户预置的
+    地形图/粗糙度等目录。
+    """
+    root = str(root or "").strip().strip('"')
+    if not root or not os.path.isdir(root):
+        return ""
+    candidate = os.path.join(root, RAW_INPUT_DIR_NAME)
+    if os.path.isdir(candidate) and looks_like_raw_input(candidate):
+        return candidate
+    if looks_like_raw_input(root):
+        return root
+    return ""
+
+
+def resolve_project_target(path):
+    """选中目录 → ``{raw_input, project_root, mode}``；不是原始输入返回 ``{}``。
+
+    · 选中项目目录（含 ``00-原始输入``）→ 生成到该目录的 ``03-WT输入``；
+    · 选中 ``00-原始输入`` 本身 → 生成到它的父目录；
+    · 选中普通原始输入目录 → 父目录已有 03/04 就写回父目录，否则仍生成
+      同级 ``自动化工作包``（兼容旧用法）。
+    """
+    path = str(path or "").strip().strip('"')
+    raw_dir = find_raw_input_dir(path)
+    if not raw_dir:
+        return {}
+    raw_abs = os.path.abspath(raw_dir)
+    parent = os.path.dirname(raw_abs)
+    if os.path.basename(raw_abs) == RAW_INPUT_DIR_NAME:
+        return {"raw_input": raw_abs, "project_root": parent, "mode": "merge"}
+    if (os.path.isdir(os.path.join(parent, INPUT_ROOT_NAME))
+            or os.path.isdir(os.path.join(parent, OUTPUT_ROOT_NAME))):
+        return {"raw_input": raw_abs, "project_root": parent, "mode": "merge"}
+    return {"raw_input": raw_abs,
+            "project_root": os.path.join(parent, "自动化工作包"),
+            "mode": "create"}
+
+
 # ---------------------------------------------------------------------------
 # 坐标文件
 # ---------------------------------------------------------------------------
@@ -413,6 +486,49 @@ def zone_from_easting(x):
 
 def projection_label(zone):
     return "CGCS2000 {}".format(int(zone))
+
+
+def _approx_lonlat_from_utm(x, y, zone):
+    """CGCS2000 3 度带高斯投影 → 经纬度（仅用于一致性告警，不做坐标换算）。
+
+    用 Snyder 反算公式（CGCS2000 椭球，3 度带比例因子 1.0）。精度米级，
+    足够判断「tim 表头经纬度是不是本塔」；不引入 pyproj 依赖，也不把结果
+    写进任何输出文件。
+    """
+    easting = float(x) - int(zone) * 1_000_000.0
+    northing = float(y)
+    a = 6378137.0
+    f = 1.0 / 298.257222101
+    e2 = 2.0 * f - f * f
+    ep2 = e2 / (1.0 - e2)
+    k0 = 1.0
+    e1 = (1.0 - math.sqrt(1.0 - e2)) / (1.0 + math.sqrt(1.0 - e2))
+    m = northing / k0
+    mu = m / (a * (1.0 - e2 / 4.0 - 3.0 * e2 ** 2 / 64.0
+                   - 5.0 * e2 ** 3 / 256.0))
+    phi1 = (mu
+            + (3.0 * e1 / 2.0 - 27.0 * e1 ** 3 / 32.0) * math.sin(2.0 * mu)
+            + (21.0 * e1 ** 2 / 16.0 - 55.0 * e1 ** 4 / 32.0) * math.sin(4.0 * mu)
+            + (151.0 * e1 ** 3 / 96.0) * math.sin(6.0 * mu)
+            + (1097.0 * e1 ** 4 / 512.0) * math.sin(8.0 * mu))
+    sin_phi = math.sin(phi1)
+    cos_phi = math.cos(phi1)
+    tan_phi = math.tan(phi1)
+    n1 = a / math.sqrt(1.0 - e2 * sin_phi ** 2)
+    t1 = tan_phi ** 2
+    c1 = ep2 * cos_phi ** 2
+    r1 = a * (1.0 - e2) / (1.0 - e2 * sin_phi ** 2) ** 1.5
+    d = (easting - 500000.0) / (n1 * k0)
+    lat = phi1 - (n1 * tan_phi / r1) * (
+        d ** 2 / 2.0
+        - (5.0 + 3.0 * t1 + 10.0 * c1 - 4.0 * c1 ** 2 - 9.0 * ep2) * d ** 4 / 24.0
+        + (61.0 + 90.0 * t1 + 298.0 * c1 + 45.0 * t1 ** 2
+           - 252.0 * ep2 - 3.0 * c1 ** 2) * d ** 6 / 720.0)
+    lon = (int(zone) * 3.0 * math.pi / 180.0) + (
+        d - (1.0 + 2.0 * t1 + c1) * d ** 3 / 6.0
+        + (5.0 - 2.0 * c1 + 28.0 * t1 - 3.0 * c1 ** 2 + 8.0 * ep2
+           + 24.0 * t1 ** 2) * d ** 5 / 120.0) / cos_phi
+    return math.degrees(lon), math.degrees(lat)
 
 
 # ---------------------------------------------------------------------------
@@ -558,8 +674,45 @@ def parse_tim_file(path):
         first_dt=rows[0][0], last_dt=rows[-1][0])
 
 
-def normalize_tim_text(tim_data):
-    """按标准 13 行表头 + 三列数据（时间/风速/风向）输出 tim 文本。"""
+def _rewrite_header_height(header, hub_height):
+    """把 tim 列名里的高度记号改成 CFT 给的轮毂高度（保留原小数位风格）。
+
+    现场导出常见「风速 140 m、风向 138 m」甚至与 CFT 轮毂高 180 m 不一致；
+    用户口径：以 CFT 的轮毂高度为准修正，避免配置 XML 的列高与塔高打架。
+    """
+    text = str(header or "")
+    hub = _majority_value([hub_height])
+    if hub is None:
+        return text
+
+    def _replace(match):
+        original = match.group(1)
+        decimals = len(original.split(".")[1]) if "." in original else 0
+        if decimals:
+            new_text = ("{:.%df}" % decimals).format(hub)
+        else:
+            new_text = "{:g}".format(hub)
+        return new_text + (match.group(2) or "") + "m"
+
+    return _TIM_HEADER_HEIGHT_RE.sub(_replace, text, count=1)
+
+
+def _header_height(header):
+    match = _TIM_HEIGHT_RE.search(str(header or ""))
+    if not match:
+        return None
+    try:
+        return float(match.group(1))
+    except ValueError:
+        return None
+
+
+def normalize_tim_text(tim_data, hub_height=None):
+    """按标准 13 行表头 + 三列数据（时间/风速/风向）输出 tim 文本。
+
+    ``hub_height`` 非空时，把风速/风向列名里的高度记号统一改成该轮毂高
+    （用户口径：tim 表头风速/风向高度不一致时以 CFT 轮毂高为准）。
+    """
     meta = tim_data.metadata
     lat = meta.get("latitude")
     lon = meta.get("longitude")
@@ -573,6 +726,9 @@ def normalize_tim_text(tim_data):
     elev_line = "Elevation = {} m".format(_fmt_num(elev if elev is not None else 0.0))
     speed_header = tim_data.header_cells[tim_data.speed_index].strip() or "Speed [m/s]"
     direction_header = tim_data.header_cells[tim_data.direction_index].strip() or "Direction [°]"
+    if hub_height is not None:
+        speed_header = _rewrite_header_height(speed_header, hub_height)
+        direction_header = _rewrite_header_height(direction_header, hub_height)
     excluded = meta.get("excluded")
     if excluded is None:
         excluded = "Excluded flags: "
@@ -599,11 +755,15 @@ def normalize_tim_text(tim_data):
     return "\r\n".join(lines) + "\r\n"
 
 
-def tim_output_names(tim_data, mast_name):
-    """按用户口径生成 ``<塔>-<起>-<止>-<高度>m`` 前缀。"""
+def tim_output_names(tim_data, mast_name, hub_height=None):
+    """按用户口径生成 ``<塔>-<起>-<止>-<高度>m`` 前缀。
+
+    起止日期取 tim 数据首末时间戳（止 = 末条 + 1 天，与现场既有命名一致）；
+    高度优先取 CFT 轮毂高，缺失才退回 tim 表头测量高度。
+    """
     start = tim_data.first_dt.strftime("%Y%m%d")
     end = (tim_data.last_dt + timedelta(days=1)).strftime("%Y%m%d")
-    height = tim_data.height
+    height = hub_height if hub_height is not None else tim_data.height
     height_text = "{:g}m".format(float(height)) if height is not None else ""
     parts = [mast_name, start, end]
     if height_text:
@@ -914,6 +1074,86 @@ def _verify_wtg(path, expected_points):
     return ""
 
 
+# 生成器完全负责的目录：合并时整目录替换（旧内容进备份），不残留上一轮文件。
+_GENERATED_INPUT_DIRS = (COORD_DIR_NAME, MASTDATA_DIR_NAME, CURVE_DIR_NAME)
+# 用户可能预置资料的目录：只覆盖同名文件，其余保留（地形图/粗糙度）。
+_PRESERVED_INPUT_DIRS = (TERRAIN_DIR_NAME, ROUGHNESS_DIR_NAME)
+
+
+def _unique_path(base):
+    candidate = base
+    index = 1
+    while os.path.exists(candidate):
+        candidate = "{}_{}".format(base, index)
+        index += 1
+    return candidate
+
+
+def _move_path(src, dst):
+    os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)
+    shutil.move(src, dst)
+
+
+def _merge_generated_tree(temp_root, project_root, overwrite, stamp):
+    """把临时包合并进现有项目根，保留地形图/粗糙度及用户其他文件。
+
+    · 三个生成目录（坐标/测风数据/功率曲线）整目录替换，旧目录先移到
+      ``<项目根>/_生成备份_<时间戳>/03-WT输入/``，避免上一轮 tim/wtg 残留；
+    · 地形图/粗糙度只覆盖同名文件，其余用户文件不动；
+    · ``04-WT输出`` 不动，只确保存在。
+    返回备份目录（无覆盖时为空串）。
+    """
+    target_input = os.path.join(project_root, INPUT_ROOT_NAME)
+    target_output = os.path.join(project_root, OUTPUT_ROOT_NAME)
+    os.makedirs(target_input, exist_ok=True)
+    os.makedirs(target_output, exist_ok=True)
+
+    dir_conflicts = [name for name in _GENERATED_INPUT_DIRS
+                     if os.path.exists(os.path.join(target_input, name))]
+    file_conflicts = []
+    for name in _PRESERVED_INPUT_DIRS:
+        src_dir = os.path.join(temp_root, INPUT_ROOT_NAME, name)
+        dst_dir = os.path.join(target_input, name)
+        if not os.path.isdir(src_dir) or not os.path.isdir(dst_dir):
+            continue
+        for filename in os.listdir(src_dir):
+            if os.path.exists(os.path.join(dst_dir, filename)):
+                file_conflicts.append("{}/{}".format(name, filename))
+    if (dir_conflicts or file_conflicts) and not overwrite:
+        raise ValueError(
+            "目标 03-WT输入 下已有生成文件（未允许覆盖）：{}".format(
+                "、".join(dir_conflicts + file_conflicts)))
+
+    backup = ""
+    if dir_conflicts or file_conflicts:
+        backup = _unique_path(os.path.join(
+            project_root, "_生成备份_{}".format(stamp)))
+    for name in dir_conflicts:
+        _move_path(os.path.join(target_input, name),
+                   os.path.join(backup, INPUT_ROOT_NAME, name))
+
+    for name in _GENERATED_INPUT_DIRS:
+        src = os.path.join(temp_root, INPUT_ROOT_NAME, name)
+        if os.path.isdir(src):
+            _move_path(src, os.path.join(target_input, name))
+
+    for name in _PRESERVED_INPUT_DIRS:
+        src_dir = os.path.join(temp_root, INPUT_ROOT_NAME, name)
+        dst_dir = os.path.join(target_input, name)
+        os.makedirs(dst_dir, exist_ok=True)
+        for filename in sorted(os.listdir(src_dir)):
+            src = os.path.join(src_dir, filename)
+            dst = os.path.join(dst_dir, filename)
+            if os.path.exists(dst):
+                if not backup:
+                    backup = _unique_path(os.path.join(
+                        project_root, "_生成备份_{}".format(stamp)))
+                _move_path(dst, os.path.join(
+                    backup, INPUT_ROOT_NAME, name, filename))
+            _move_path(src, dst)
+    return backup
+
+
 def build_package(input_root, output_root, overwrite=False,
                   density_mode="both", variant=DEFAULT_VARIANT,
                   curve_tag=DEFAULT_CURVE_TAG,
@@ -984,12 +1224,39 @@ def build_package(input_root, output_root, overwrite=False,
             report["errors"].append("测风塔 {} 的 tim 解析失败：{}".format(row.name, exc))
             continue
         hub = row.height if row.height is not None else tim_data.height
+        speed_header = tim_data.header_cells[tim_data.speed_index].strip()
+        direction_header = tim_data.header_cells[tim_data.direction_index].strip()
+        speed_height = _header_height(speed_header)
+        direction_height = _header_height(direction_header)
+        if hub is not None and (speed_height is not None
+                                or direction_height is not None):
+            mismatched = [
+                value for value in (speed_height, direction_height)
+                if value is not None and abs(value - float(hub)) > 1e-6
+            ]
+            if mismatched:
+                report["warnings"].append(
+                    "测风塔 {}：tim 表头高度（风速 {} / 风向 {}）与 CFT 轮毂高 "
+                    "{} m 不一致，已按 CFT 修正列名".format(
+                        row.name,
+                        "{:g}".format(speed_height) if speed_height is not None else "?",
+                        "{:g}".format(direction_height) if direction_height is not None else "?",
+                        "{:g}".format(float(hub))))
+        lon = tim_data.metadata.get("longitude")
+        lat = tim_data.metadata.get("latitude")
+        if lon is not None and lat is not None:
+            approx_lon, approx_lat = _approx_lonlat_from_utm(row.x, row.y, zone)
+            if abs(float(lon) - approx_lon) > 0.01 or abs(float(lat) - approx_lat) > 0.01:
+                report["warnings"].append(
+                    "测风塔 {}：tim 表头经纬度 ({:.6f}, {:.6f}) 与 CFT UTM 推算 "
+                    "({:.6f}, {:.6f}) 不一致，请核对 tim 是否对应本塔".format(
+                        row.name, float(lon), float(lat), approx_lon, approx_lat))
         masts.append({
             "name": row.name,
             "tim_path": tim_path,
             "tim": tim_data,
-            "lon": tim_data.metadata.get("longitude"),
-            "lat": tim_data.metadata.get("latitude"),
+            "lon": lon,
+            "lat": lat,
             "elev": tim_data.metadata.get("elevation"),
             "hub": hub,
             "utm_x": row.x,
@@ -999,20 +1266,32 @@ def build_package(input_root, output_root, overwrite=False,
     if not masts:
         report["errors"].append("没有可生成的测风塔")
         return report
-    # 用户口径：wtg 的 SuggestedHeights 从 JWD 机位点行取轮毂高；JWD 缺失时
+    # 用户口径：wtg 的 SuggestedHeights 从 JWD 机位点行取轮毂高；混排时取
+    # 机位数量最多的高度（如 180 有 3 个、160 有 1 个 → 取 180）。JWD 缺失时
     # 退回 CFT 高度 / tim 测量高度。
-    turbine_hub = None
-    for row in jwd_rows:
-        if row.height is not None:
-            turbine_hub = row.height
-            break
+    jwd_heights = [row.height for row in jwd_rows if row.height is not None]
+    turbine_hub = _majority_value(jwd_heights)
     if turbine_hub is None:
         turbine_hub = masts[0]["hub"] or masts[0]["height"] or 0.0
+    if len(set(round(float(h), 3) for h in jwd_heights)) > 1:
+        counts = {}
+        for value in jwd_heights:
+            key = round(float(value), 3)
+            counts[key] = counts.get(key, 0) + 1
+        detail = "、".join("{}m×{}".format("{:g}".format(key), count)
+                          for key, count in sorted(counts.items(),
+                                                   key=lambda item: -item[1]))
+        report["warnings"].append(
+            "JWD 机位轮毂高度混排（{}），绘图/曲线轮毂高按机位数量取多数 "
+            "{} m".format(detail, "{:g}".format(turbine_hub)))
     report["masts"] = [{
         "name": mast["name"], "tim": mast["tim_path"],
         "height": mast["height"], "hub": mast["hub"],
         "lon": mast["lon"], "lat": mast["lat"], "elev": mast["elev"],
         "utm_x": mast["utm_x"], "utm_y": mast["utm_y"],
+        # 时序起止（取 tim 数据首末时间戳；文件名止期 = 末条 + 1 天）。
+        "tim_start": mast["tim"].first_dt.strftime("%Y-%m-%d %H:%M"),
+        "tim_end": mast["tim"].last_dt.strftime("%Y-%m-%d %H:%M"),
     } for mast in masts]
 
     power_curves = []
@@ -1069,12 +1348,12 @@ def build_package(input_root, output_root, overwrite=False,
         for mast in masts:
             mast_dir = os.path.join(mast_dir_root, _safe_name(mast["name"]))
             os.makedirs(mast_dir, exist_ok=True)
-            prefix = tim_output_names(mast["tim"], mast["name"])
+            hub = mast["hub"] if mast["hub"] is not None else mast["height"]
+            prefix = tim_output_names(mast["tim"], mast["name"], hub_height=hub)
             tim_target = os.path.join(mast_dir, prefix + "-tim.txt")
-            _write_text(tim_target, normalize_tim_text(mast["tim"]),
+            _write_text(tim_target, normalize_tim_text(mast["tim"], hub_height=hub),
                         encoding="gb18030", newline="")
             report["files"].append(tim_target)
-            hub = mast["hub"] if mast["hub"] is not None else mast["height"]
             hub_text = "{:g}".format(float(hub)) if hub is not None else ""
             config_path = wt_mast_config_xml.save_mast_config_xml(
                 tim_target, mast["name"], hub_text, output_dir=mast_dir,
@@ -1152,32 +1431,36 @@ def build_package(input_root, output_root, overwrite=False,
         if report["errors"]:
             return report
 
-        # 先把临时目录内的相对路径记下来；os.replace 之后 temp_root 就不存在了。
+        # 先把临时目录内的相对路径记下来；落盘后 temp_root 就不存在了。
         relative_files = [os.path.relpath(path, temp_root) for path in report["files"]]
         for item in report["power_curves"]:
             wtg = str(item.get("wtg") or "")
             if wtg.startswith(temp_root + os.sep):
                 item["_wtg_rel"] = os.path.relpath(wtg, temp_root)
-        if os.path.exists(output_abs):
-            if not overwrite:
-                report["errors"].append("输出目录已存在（未允许覆盖）：{}".format(output_abs))
-                return report
-            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            backup = "{}.bak.{}".format(output_abs, stamp)
-            os.replace(output_abs, backup)
-            report["backup"] = backup
-        try:
-            os.replace(temp_root, output_abs)
-        except OSError:
-            # 替换失败时把原输出还原，避免用户既丢了旧包又没拿到新包。
-            if report.get("backup") and not os.path.exists(output_abs):
+
+        target_exists = os.path.exists(output_abs)
+        target_nonempty = target_exists and bool(os.listdir(output_abs))
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        if target_nonempty:
+            # 现有项目根（含 00-原始输入 的同级 03-WT输入）→ 合并写入，
+            # 保留用户预置的地形图/粗糙度/04-WT输出。
+            report["backup"] = _merge_generated_tree(
+                temp_root, output_abs, overwrite, stamp)
+            temp_root = ""
+        else:
+            if target_exists:
+                # 空目录直接替换；非空才需要备份（上面已走合并）。
                 try:
-                    os.replace(report["backup"], output_abs)
-                    report["backup"] = ""
+                    os.rmdir(output_abs)
                 except OSError:
-                    pass
-            raise
-        temp_root = ""
+                    report["errors"].append(
+                        "输出目录非空但无法合并：{}".format(output_abs))
+                    return report
+            try:
+                os.replace(temp_root, output_abs)
+            except OSError:
+                raise
+            temp_root = ""
         report["ok"] = True
         report["files"] = [os.path.join(output_abs, rel) for rel in relative_files]
         for item in report["power_curves"]:
@@ -1202,9 +1485,10 @@ def _print_report(report):
     if report.get("zone"):
         print("带号：CGCS2000 {} 带".format(report["zone"]))
     for mast in report.get("masts") or []:
-        print("测风塔：{}  高度 {} m  轮毂 {} m  lon {} lat {}".format(
+        print("测风塔：{}  高度 {} m  轮毂 {} m  lon {} lat {}  时序 {} ~ {}".format(
             mast.get("name"), mast.get("height"), mast.get("hub"),
-            mast.get("lon"), mast.get("lat")))
+            mast.get("lon"), mast.get("lat"),
+            mast.get("tim_start", ""), mast.get("tim_end", "")))
     for curve in report.get("power_curves") or []:
         print("功率曲线：{} → {}".format(curve.get("model"), curve.get("wtg")))
     for warning in report.get("warnings") or []:
@@ -1220,9 +1504,11 @@ def _print_report(report):
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description="原始输入 → 标准工作包（03-WT输入/04-WT输出）")
-    parser.add_argument("--input", required=True, help="原始输入目录")
-    parser.add_argument("--output", required=True, help="标准工作包输出目录")
-    parser.add_argument("--overwrite", action="store_true", help="覆盖已存在的输出（先备份）")
+    parser.add_argument("--input", required=True, help="原始输入目录（如 00-原始输入）")
+    parser.add_argument("--output", required=True,
+                        help="项目根目录（含 03-WT输入/04-WT输出）或新工作包目录")
+    parser.add_argument("--overwrite", action="store_true",
+                        help="已存在生成目录/同名资料时先备份再更新（合并模式保留地形图等）")
     parser.add_argument("--density", choices=("both", "standard", "actual"),
                         default="both", help="功率曲线密度：both/standard/actual")
     parser.add_argument("--variant", default=DEFAULT_VARIANT,

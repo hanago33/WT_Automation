@@ -13070,30 +13070,34 @@ class LauncherApp:
     def _simple_select_work_dir(self):
         """选择市场项目工作文件夹（含 03-WT输入 / 04-WT输出）。
 
-        若用户选中的是「原始输入」（没有 03-WT输入，但有 CFT/JWD/tim/功率曲线），
-        先自动生成标准工作包，再把生成结果作为项目文件夹。
+        选中「原始输入」或含 ``00-原始输入`` 的项目目录时，先自动生成标准文件
+        （写回同级 ``03-WT输入``，保留地形图/粗糙度），再把项目目录设为当前。
         """
         path = self._simple_pick_directory()
         if not path:
             return
         try:
             import wt_input_package_builder as _ipb
-            is_raw = _ipb.looks_like_raw_input(path)
+            resolved = _ipb.resolve_project_target(path)
         except Exception:  # noqa: BLE001 —— 生成器不可用时保持原选择行为
-            is_raw = False
-        if is_raw:
-            self._simple_generate_from_raw_input(path)
+            resolved = {}
+        if resolved:
+            self._simple_generate_from_raw_input(
+                resolved["raw_input"], resolved["project_root"],
+                resolved.get("mode", "create"))
             return
         # 选择/解析/参数读取/全部派生状态刷新都收敛到 _apply_project_selection；
         # 任何入口（工具栏、向导、启动恢复）都不再各写一套。
         self._apply_project_selection(path)
         self._simple_set_status("已选择项目文件夹：{}".format(path), "idle")
 
-    def _simple_generate_from_raw_input(self, raw_dir):
+    def _simple_generate_from_raw_input(self, raw_dir, target=None, mode="create"):
         """原始输入 → 标准工作包；生成成功后自动切换项目文件夹。
 
-        目标默认取原始输入的**同级** ``自动化工作包``（与用户日常目录一致）；
-        已存在时询问覆盖/另建时间戳目录。生成在后台线程执行，UI 只轮询结果。
+        · ``mode="merge"``：目标就是现有项目根，生成/更新到其 ``03-WT输入``；
+          原有生成目录先备份，地形图/粗糙度/04-WT输出保留。
+        · ``mode="create"``：目标为同级 ``自动化工作包``（旧用法）。
+        生成在后台线程执行，UI 只轮询结果。
         """
         import queue
         import threading
@@ -13104,25 +13108,51 @@ class LauncherApp:
             messagebox.showwarning("原始输入", "原始输入目录不存在：\n{}".format(raw_dir),
                                    parent=self.root)
             return
-        parent = os.path.dirname(os.path.abspath(raw_dir)) or "."
-        target = os.path.join(parent, "自动化工作包")
         overwrite = False
-        if os.path.exists(target):
-            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            fallback = os.path.join(parent, "自动化工作包_生成_{}".format(stamp))
+        if target:
+            target = os.path.abspath(str(target).strip().rstrip("\\/"))
+        if mode == "merge" and target:
             choice = messagebox.askyesnocancel(
-                "标准工作包已存在",
-                "目标目录已存在：\n{}\n\n"
-                "是：覆盖（原目录先备份为 .bak.<时间戳>）\n"
-                "否：生成到新目录：\n{}\n"
-                "取消：不生成".format(target, fallback),
-                parent=self.root)
+                "生成到现有项目",
+                "检测到原始输入：\n{}\n\n"
+                "是：生成/更新标准文件到\n{}\n"
+                "　　（原有「测风塔及机位点坐标 / 测风数据 / 功率曲线」先备份到 "
+                "{}，地形图、粗糙度、04-WT输出及其他文件保留）\n\n"
+                "否：不生成，直接使用现有项目文件夹\n"
+                "取消：不选择".format(
+                    raw_dir, os.path.join(target, "03-WT输入"),
+                    os.path.join(target, "_生成备份_<时间戳>")),
+                parent=self.root,
+            )
             if choice is None:
                 return
-            if choice:
-                overwrite = True
-            else:
-                target = fallback
+            if not choice:
+                self._apply_project_selection(target)
+                self._simple_set_status(
+                    "已选择项目文件夹：{}（未重新生成）".format(target), "idle")
+                return
+            overwrite = True
+        else:
+            parent = os.path.dirname(os.path.abspath(raw_dir)) or "."
+            if not target:
+                target = os.path.join(parent, "自动化工作包")
+            if os.path.exists(target) and os.listdir(target):
+                stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                fallback = os.path.join(
+                    os.path.dirname(target), "自动化工作包_生成_{}".format(stamp))
+                choice = messagebox.askyesnocancel(
+                    "标准工作包已存在",
+                    "目标目录已存在：\n{}\n\n"
+                    "是：更新（原有生成目录先备份，其他文件保留）\n"
+                    "否：生成到新目录：\n{}\n"
+                    "取消：不生成".format(target, fallback),
+                    parent=self.root)
+                if choice is None:
+                    return
+                if choice:
+                    overwrite = True
+                else:
+                    target = fallback
         try:
             import wt_input_package_builder as _ipb
         except Exception as exc:  # noqa: BLE001
@@ -13362,13 +13392,17 @@ class LauncherApp:
                 else:
                     try:
                         import wt_input_package_builder as _ipb
-                        is_raw = _ipb.looks_like_raw_input(target_dir)
+                        resolved = _ipb.resolve_project_target(target_dir)
                     except Exception:  # noqa: BLE001
-                        is_raw = False
-                    if is_raw:
+                        resolved = {}
+                    if resolved:
+                        is_00 = os.path.basename(
+                            resolved.get("raw_input", "")) == "00-原始输入"
                         badge_icon.config(fg="#059669")
                         badge_text.config(
-                            text="{}✓ 原始输入（选择后自动生成标准工作包）".format(prefix),
+                            text=("{}✓ 含 00-原始输入（选择后自动生成到 03-WT输入）"
+                                  if is_00 else
+                                  "{}✓ 原始输入（选择后自动生成标准工作包）").format(prefix),
                             fg="#059669")
                     else:
                         badge_icon.config(fg=theme["muted"])
@@ -13472,9 +13506,10 @@ class LauncherApp:
                     if is_raw:
                         if not messagebox.askyesno(
                             "原始输入",
-                            "检测到原始输入目录：\n{}\n\n"
-                            "选择后将自动生成标准工作包（03-WT输入 / 04-WT输出），"
-                            "并把它设为当前项目文件夹。继续吗？".format(path),
+                            "检测到原始输入：\n{}\n\n"
+                            "选择后将自动生成标准文件到同级的 03-WT输入 / 04-WT输出"
+                            "（含 00-原始输入 时写回本目录，保留地形图/粗糙度），"
+                            "并设为当前项目文件夹。继续吗？".format(path),
                             parent=dialog,
                         ):
                             return
