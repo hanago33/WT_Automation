@@ -173,6 +173,34 @@ class EnvironmentViewQtDialogTests(unittest.TestCase):
         finally:
             getattr(dlg, "destroy")()
 
+    def test_cursor_readout_updates_and_handles_unknown_center(self):
+        model = _rich_model()
+        dlg = wev_qt.EnvironmentMapDialogQt(None, model)
+        try:
+            dlg.show()
+            dlg._app.processEvents()
+            self.assertEqual(dlg._cursor_label.objectName(), "cursorHint")
+            self.assertEqual(dlg._cursor_label.text(), "经纬度：—")
+
+            sx, sy = dlg._to_screen(500.0, 500.0)
+            dlg._update_cursor_readout(sx, sy)
+            text = dlg._cursor_label.text()
+            self.assertIn("约", text)
+            self.assertIn("经度", text)
+            self.assertIn("纬度", text)
+
+            dlg._clear_cursor_readout()
+            self.assertEqual(dlg._cursor_label.text(), "经纬度：—")
+
+            dlg._update_cursor_readout(sx, sy)
+            dlg.update_model(wev.build_environment_view({}, {}, points=[], epsg=0))
+            self.assertEqual(dlg._cursor_label.text(), "经纬度：—")
+
+            dlg._update_cursor_readout(10.0, 10.0)
+            self.assertEqual(dlg._cursor_label.text(), "经纬度未知")
+        finally:
+            getattr(dlg, "destroy")()
+
     def test_open_environment_view_prefers_qt_and_falls_back_to_tk(self):
         summary = {
             "domain_center_x": "500000",
