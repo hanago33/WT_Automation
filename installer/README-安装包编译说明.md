@@ -157,9 +157,19 @@ FileCopy('{app}\python\pythonw.exe', '{app}\python\WTOutput.exe', False)
 
 实测结论：解释器改名后 `sys.executable` 正确指向新名，`sys.prefix` 按 exe 所在完整目录解析，项目内部所有子进程都用 `sys.executable` 启动，因此改名不影响调用链。
 
-**已知取舍**：`WTOutput.exe` 没有 `requireAdministrator` 清单，**不会自动提权**。
-需要管理员权限的操作，用开始菜单里的 `WT Console (elevated)` 或 `WT Console.bat`（后者保留了 `--elevated` UAC 逻辑）。
-如果加密软件要求"所有子进程都必须叫 WTOutput.exe"，请告知，需要改用别的打包形态。
+**自动提权（已启用）**
+
+`WTOutput.exe` 自身没有 `requireAdministrator` 清单，但安装器写了一条系统级兼容性标记：
+
+```ini
+Root: HKLM; Subkey: "Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers"
+ValueType: string; ValueName: "{app}\python\WTOutput.exe"; ValueData: "~ RUNASADMIN"
+```
+
+效果：双击 `WTOutput.exe`（或桌面快捷方式）会**弹出 UAC 并自动以管理员运行**，无需改 exe、不破坏 Python 官方签名、也不需要额外工具。
+
+代价：每次启动都会弹一次 UAC（Windows 的固有行为，任何 requireAdministrator 程序都一样）。
+如果测试者嫌烦，可以删掉这条注册表值，改用 `WT Console (elevated)` 入口按需提权。
 
 **2. 图标**
 

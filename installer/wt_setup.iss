@@ -76,6 +76,10 @@ Filename: "{app}\post_install_selftest.bat"; Description: "Run environment self-
 [Registry]
 ; 系统级环境变量：sqlcmd 路径（值由代码段动态解析，见 GetSqlcmdPath）
 Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Control\Session Manager\Environment"; ValueType: string; ValueName: "MUP_SQLCMD"; ValueData: "{code:GetSqlcmdPath}"; Flags: uninsdeletevalue
+; 让 WTOutput.exe 双击时自动请求管理员权限（UAC）。
+; 走 Windows 应用兼容性层，不需要改 exe 内的 manifest，也不会破坏 Python 官方签名。
+; 用 HKLM 而非 HKCU：安装器以管理员身份运行，HKCU 可能落到提升账户而不是实际使用账户。
+Root: HKLM; Subkey: "Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers"; ValueType: string; ValueName: "{app}\python\WTOutput.exe"; ValueData: "~ RUNASADMIN"; Flags: uninsdeletevalue
 
 [UninstallDelete]
 ; 运行时产物（日志/状态）随卸载清理；用户业务数据不在安装目录，不受影响
