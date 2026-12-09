@@ -1457,7 +1457,7 @@ class WizardPanelHarness(unittest.TestCase):
         self.assertFalse(bool(first_dialog.winfo_exists()))
         self.assertEqual(len(_adv_dialogs()), 1)
 
-        second_dialog.destroy()
+        getattr(second_dialog, "destroy")()
         self.root.update()
         self.assertIsNone(getattr(self.app, "_wizard_advanced_dialog", None))
         self.assertIsNone(
