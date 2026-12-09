@@ -4,6 +4,7 @@
 迁移自 MicroSitingDecisionAnalyst/tests/test_splash_screen.py，按 WT 的入口
 形态（根目录脚本 + --splash-ipc 子进程）与本地化文案调整。
 """
+import ast
 import os
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -14,16 +15,26 @@ import time
 from pathlib import Path
 
 import pytest
-from PySide6.QtCore import Qt, QPointF
-from PySide6.QtGui import QKeyEvent, QMouseEvent, QPixmap, QPainter
-from PySide6.QtWidgets import QApplication, QWidget
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-import wt_splash_screen as SP
-from wt_splash_screen import WTSplashScreen
+import wt_splash_ipc as IPC
+
+try:
+    from PySide6.QtCore import Qt, QPointF
+    from PySide6.QtGui import QKeyEvent, QMouseEvent, QPixmap, QPainter
+    from PySide6.QtWidgets import QApplication, QWidget
+    import wt_splash_screen as SP
+    from wt_splash_screen import WTSplashScreen
+    _QT_OK = True
+except Exception:  # noqa: BLE001
+    _QT_OK = False
+    SP = None
+    WTSplashScreen = None
+
+pytestmark = pytest.mark.skipif(not _QT_OK, reason="PySide6 不可用")
 
 
 @pytest.fixture
@@ -106,17 +117,87 @@ def test_wt_splash_skip_events(qapp):
     assert splash2._is_closing is True
 
 
+def test_wt_splash_wait_mode_blocks_skip_until_flag_exists(qapp, tmp_path):
+    """等待模式下未就绪前 Esc/鼠标不得跳过，创建 ready 标记后立即可跳过。"""
+    flag = tmp_path / ".wt_splash_ready"
+    splash = WTSplashScreen()
+    splash._wait_for_flag = True
+    splash._ready_flag_path = str(flag)
+    splash._progress = 0.95
+
+    esc = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Escape,
+                    Qt.KeyboardModifier.NoModifier)
+    click = QMouseEvent(
+        QMouseEvent.Type.MouseButtonPress, QPointF(50.0, 50.0), QPointF(50.0, 50.0),
+        Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    space = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Space,
+                      Qt.KeyboardModifier.NoModifier)
+
+    splash.keyPressEvent(esc)
+    assert splash._is_closing is False
+    splash.mousePressEvent(click)
+    assert splash._is_closing is False
+    assert splash._wait_hint_until > time.monotonic()
+
+    splash.keyPressEvent(space)
+    assert splash._is_closing is False
+    assert splash._progress == 0.0
+
+    flag.touch()
+    splash.keyPressEvent(esc)
+    assert splash._is_closing is True
+
+    splash2 = WTSplashScreen()
+    splash2._wait_for_flag = True
+    splash2._ready_flag_path = str(flag)
+    splash2.mousePressEvent(click)
+    assert splash2._is_closing is True
+
+    splash3 = WTSplashScreen()
+    splash3._wait_for_flag = True
+    splash3._ready_flag_path = str(flag)
+    splash3.keyPressEvent(space)
+    assert splash3._is_closing is True
+
+
 def test_splash_module_imports_time_for_ipc():
     """run_splash_ipc 依赖 time.monotonic()；缺失 import 会让子进程秒退。"""
     assert hasattr(SP, "time")
     assert callable(SP.run_splash_ipc)
+    assert not hasattr(SP, "start_splash_process")
+    assert not hasattr(SP, "finish_splash_process")
+    assert not hasattr(SP, "_splash_flag_path")
+
+
+def test_splash_ipc_does_not_import_pyside6():
+    """父进程导入 wt_splash_ipc 零 Qt 开销，且源码不含 PySide6 导入。"""
+    source = (ROOT / "wt_splash_ipc.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert not alias.name.startswith("PySide6")
+        elif isinstance(node, ast.ImportFrom):
+            assert not (node.module or "").startswith("PySide6")
+
+    proc = subprocess.run(
+        [sys.executable, "-c", "import wt_splash_ipc, sys; print('PySide6' in sys.modules)"],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=True,
+    )
+    assert proc.stdout.strip() == "False"
 
 
 def test_start_splash_process_can_be_disabled(tmp_path):
-    proc, flag = SP.start_splash_process(str(tmp_path), enabled=False)
+    proc, flag = IPC.start_splash_process(str(tmp_path), enabled=False)
     assert proc is None
     assert flag is None
-    SP.finish_splash_process(proc, flag)
+    IPC.finish_splash_process(proc, flag)
 
 
 def test_ipc_splash_process_does_not_die_immediately(tmp_path):
@@ -154,4 +235,9 @@ def test_launcher_entry_supports_frozen_splash_ipc():
     assert '"--splash-ipc" in sys.argv' in source.replace("'", '"')
     assert "run_splash_ipc" in source
     assert "start_splash_process" in source
+    assert "from wt_splash_ipc import start_splash_process, finish_splash_process" in source
+    assert "from wt_splash_screen import start_splash_process" not in source
     assert "--no-splash" in source
+
+    import make_release
+    assert "wt_splash_ipc.py" in make_release.CORE_RUNTIME_FILES

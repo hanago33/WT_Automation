@@ -30529,7 +30529,7 @@ def main():
     # PySide6 缺失或 --no-splash 时静默跳过，不影响总控台启动。
     splash_proc, splash_flag = None, None
     try:
-        from wt_splash_screen import start_splash_process, finish_splash_process
+        from wt_splash_ipc import start_splash_process, finish_splash_process
         splash_proc, splash_flag = start_splash_process(
             os.path.dirname(os.path.abspath(__file__)),
             enabled="--no-splash" not in sys.argv,
