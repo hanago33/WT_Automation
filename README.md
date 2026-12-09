@@ -56,6 +56,17 @@ Do not commit local API keys or runtime state. The repository ignores `launcher_
 
 API keys should be supplied through environment variables such as `VOLC_API_KEY` or `UI_TARS_API_KEY` when needed.
 
+## Release Packaging
+
+Build incremental or full release packages with `make_release.py` and verify caller-callee completeness with `check_release.py`:
+
+```powershell
+python make_release.py
+python check_release.py release_out/<package>.zip
+```
+
+**Mandatory check**: Every release package must include the「调用方-被调方同包」检查结果 (`check_release.py` verifies all `WT_Launcher.py` `import mup_*` modules, referenced symbols, and transitive local dependencies, and `make_release.py` writes the result into `清单.txt`; packaging aborts if the check fails).
+
 ## AI Collaboration Workflow
 
 All AI coding agents must follow the worktree-isolated workflow defined in [AGENTS.md](AGENTS.md): the main checkout (`main` branch) stays clean and publishable, each AI session works in its own git worktree on an `ai/session-N` branch, and only a human merges reviewed commits back to `main`.
