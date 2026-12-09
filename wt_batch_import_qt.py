@@ -717,6 +717,11 @@ class BatchToolsWorkbenchQt(QDialog):
         self._db_check_timer = QTimer(self)
         self._db_check_timer.setInterval(100)
         self._db_check_timer.timeout.connect(self._drain_db_check)
+        self._scanning_vault = False
+        self._scan_q: queue.Queue = queue.Queue()
+        self._scan_timer = QTimer(self)
+        self._scan_timer.setInterval(50)
+        self._scan_timer.timeout.connect(self._drain_scan_queue)
 
         self._gis_rows: list[dict[str, Any]] = []
         self._wtg_rows: list[dict[str, Any]] = []
@@ -1019,25 +1024,29 @@ class BatchToolsWorkbenchQt(QDialog):
 
     def _refresh_gis_table(self) -> None:
         t = self._gis_table
-        t.setRowCount(len(self._gis_rows))
-        for r, row in enumerate(self._gis_rows):
-            t.setItem(r, 0, _make_check_item(row["checked"]))
-            cb = QComboBox(t)
-            cb.addItem("地形", "terrain")
-            cb.addItem("粗糙度", "roughness")
-            cb.setCurrentIndex(1 if row["nature"] == "roughness" else 0)
-            cb.currentIndexChanged.connect(lambda idx, rr=r, combo=cb: self._gis_on_nature(rr, combo))
-            t.setCellWidget(r, 1, cb)
-            fn = QTableWidgetItem(row["filename"])
-            fn.setFlags(fn.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            t.setItem(r, 2, fn)
-            t.setItem(r, 3, QTableWidgetItem(row["title"]))
-            t.setItem(r, 4, QTableWidgetItem(str(row["epsg"] or "")))
-            sz = QTableWidgetItem(row["size_text"])
-            sz.setFlags(sz.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            t.setItem(r, 5, sz)
-            tone = "ok" if row["status"] == "就绪" else ("warn" if row["ok"] else "error")
-            _set_status_cell(t, r, 6, row["status"], tone)
+        t.setUpdatesEnabled(False)
+        try:
+            t.setRowCount(len(self._gis_rows))
+            for r, row in enumerate(self._gis_rows):
+                t.setItem(r, 0, _make_check_item(row["checked"]))
+                cb = QComboBox(t)
+                cb.addItem("地形", "terrain")
+                cb.addItem("粗糙度", "roughness")
+                cb.setCurrentIndex(1 if row["nature"] == "roughness" else 0)
+                cb.currentIndexChanged.connect(lambda idx, rr=r, combo=cb: self._gis_on_nature(rr, combo))
+                t.setCellWidget(r, 1, cb)
+                fn = QTableWidgetItem(row["filename"])
+                fn.setFlags(fn.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                t.setItem(r, 2, fn)
+                t.setItem(r, 3, QTableWidgetItem(row["title"]))
+                t.setItem(r, 4, QTableWidgetItem(str(row["epsg"] or "")))
+                sz = QTableWidgetItem(row["size_text"])
+                sz.setFlags(sz.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                t.setItem(r, 5, sz)
+                tone = "ok" if row["status"] == "就绪" else ("warn" if row["ok"] else "error")
+                _set_status_cell(t, r, 6, row["status"], tone)
+        finally:
+            t.setUpdatesEnabled(True)
 
     def _gis_on_nature(self, row_idx: int, combo: QComboBox) -> None:
         if 0 <= row_idx < len(self._gis_rows):
@@ -1108,19 +1117,23 @@ class BatchToolsWorkbenchQt(QDialog):
 
     def _refresh_wtg_table(self) -> None:
         t = self._wtg_table
-        t.setRowCount(len(self._wtg_rows))
-        for r, row in enumerate(self._wtg_rows):
-            t.setItem(r, 0, _make_check_item(row["checked"]))
-            fn = QTableWidgetItem(row["filename"])
-            fn.setFlags(fn.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            t.setItem(r, 1, fn)
-            t.setItem(r, 2, QTableWidgetItem(row["name"]))
-            t.setItem(r, 3, QTableWidgetItem(row["model"]))
-            t.setItem(r, 4, QTableWidgetItem(row["version_name"]))
-            dt = QTableWidgetItem(row["detail_text"])
-            dt.setFlags(dt.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            t.setItem(r, 5, dt)
-            _set_status_cell(t, r, 6, row["status"], "ok" if row["ok"] else "error")
+        t.setUpdatesEnabled(False)
+        try:
+            t.setRowCount(len(self._wtg_rows))
+            for r, row in enumerate(self._wtg_rows):
+                t.setItem(r, 0, _make_check_item(row["checked"]))
+                fn = QTableWidgetItem(row["filename"])
+                fn.setFlags(fn.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                t.setItem(r, 1, fn)
+                t.setItem(r, 2, QTableWidgetItem(row["name"]))
+                t.setItem(r, 3, QTableWidgetItem(row["model"]))
+                t.setItem(r, 4, QTableWidgetItem(row["version_name"]))
+                dt = QTableWidgetItem(row["detail_text"])
+                dt.setFlags(dt.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                t.setItem(r, 5, dt)
+                _set_status_cell(t, r, 6, row["status"], "ok" if row["ok"] else "error")
+        finally:
+            t.setUpdatesEnabled(True)
 
     def _wtg_add_files(self) -> None:
         files, _ = QFileDialog.getOpenFileNames(
@@ -1212,19 +1225,23 @@ class BatchToolsWorkbenchQt(QDialog):
 
     def _refresh_weather_table(self) -> None:
         t = self._weather_table
-        t.setRowCount(len(self._weather_rows))
-        for r, row in enumerate(self._weather_rows):
-            t.setItem(r, 0, _make_check_item(row["checked"]))
-            t.setItem(r, 1, QTableWidgetItem(row["name"]))
-            t.setItem(r, 2, QTableWidgetItem(row["lon"]))
-            t.setItem(r, 3, QTableWidgetItem(row["lat"]))
-            t.setItem(r, 4, QTableWidgetItem(row["elev"]))
-            t.setItem(r, 5, QTableWidgetItem(row["height"]))
-            src = QTableWidgetItem(row["source_text"])
-            src.setFlags(src.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            t.setItem(r, 6, src)
-            tone = "ok" if row["status"].startswith("就绪") else ("warn" if row["ok"] else "error")
-            _set_status_cell(t, r, 7, row["status"], tone)
+        t.setUpdatesEnabled(False)
+        try:
+            t.setRowCount(len(self._weather_rows))
+            for r, row in enumerate(self._weather_rows):
+                t.setItem(r, 0, _make_check_item(row["checked"]))
+                t.setItem(r, 1, QTableWidgetItem(row["name"]))
+                t.setItem(r, 2, QTableWidgetItem(row["lon"]))
+                t.setItem(r, 3, QTableWidgetItem(row["lat"]))
+                t.setItem(r, 4, QTableWidgetItem(row["elev"]))
+                t.setItem(r, 5, QTableWidgetItem(row["height"]))
+                src = QTableWidgetItem(row["source_text"])
+                src.setFlags(src.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                t.setItem(r, 6, src)
+                tone = "ok" if row["status"].startswith("就绪") else ("warn" if row["ok"] else "error")
+                _set_status_cell(t, r, 7, row["status"], tone)
+        finally:
+            t.setUpdatesEnabled(True)
 
     def _weather_add_files(self) -> None:
         files, _ = QFileDialog.getOpenFileNames(
@@ -1254,6 +1271,7 @@ class BatchToolsWorkbenchQt(QDialog):
         btn_scan = QPushButton("🔄 扫描 Vault 可导出综合清单", tab)
         btn_scan.setProperty("role", "primary")
         btn_scan.clicked.connect(self._export_scan_vault)
+        self._btn_export_scan = btn_scan
         bar.addWidget(btn_scan)
 
         btn_sel_all = QPushButton("全选", tab)
@@ -1282,47 +1300,79 @@ class BatchToolsWorkbenchQt(QDialog):
         return tab
 
     def _export_scan_vault(self) -> None:
-        vault = self._vault_combo.currentText().strip()
-        try:
-            import mup_offline_export as moe
-            import mup_vault_export as mve
-            v_root = vault or str(mve.resolve_vault_root())
-            cases = moe.list_vault_cases(v_root)
-        except Exception as exc:  # noqa: BLE001
-            QMessageBox.critical(self, "扫描失败", f"读取 Vault 综合清单失败：\n{exc}")
+        if self._scanning_vault:
             return
-        self._export_rows = []
-        for idx, c in enumerate(cases):
-            syns = sorted(c.get("syntheses") or [])
-            guid = str(c.get("case") or "")
-            self._export_rows.append({
-                "checked": False,
-                "case_guid": guid,
-                "syntheses": syns,
-                "prefix": f"export_{idx + 1:02d}_{guid[:8]}",
-                "products_mode": "all",
-                "status": "待导出",
-            })
-        self._refresh_export_table()
+        vault = self._vault_combo.currentText().strip()
+        self._scanning_vault = True
+        self._btn_export_scan.setEnabled(False)
+        self._summary_lbl.setText("正在扫描 Vault…")
+
+        def _worker() -> None:
+            try:
+                import mup_offline_export as moe
+                import mup_vault_export as mve
+                v_root = vault or str(mve.resolve_vault_root())
+                cases = moe.list_vault_cases(v_root)
+                self._scan_q.put(("ok", cases))
+            except Exception as exc:  # noqa: BLE001
+                self._scan_q.put(("err", str(exc)))
+
+        threading.Thread(target=_worker, daemon=True).start()
+        if not self._scan_timer.isActive():
+            self._scan_timer.start()
+
+    def _drain_scan_queue(self) -> None:
+        while True:
+            try:
+                kind, payload = self._scan_q.get_nowait()
+            except queue.Empty:
+                break
+            self._scanning_vault = False
+            self._btn_export_scan.setEnabled(True)
+            if kind == "err":
+                self._summary_lbl.setText(f"扫描 Vault 失败：{payload}")
+                QMessageBox.critical(self, "扫描失败", f"读取 Vault 综合清单失败：\n{payload}")
+            else:
+                cases = payload or []
+                self._export_rows = []
+                for idx, c in enumerate(cases):
+                    syns = sorted(c.get("syntheses") or [])
+                    guid = str(c.get("case") or "")
+                    self._export_rows.append({
+                        "checked": False,
+                        "case_guid": guid,
+                        "syntheses": syns,
+                        "prefix": f"export_{idx + 1:02d}_{guid[:8]}",
+                        "products_mode": "all",
+                        "status": "待导出",
+                    })
+                self._refresh_export_table()
+                self._summary_lbl.setText(f"Vault 扫描完成：共 {len(self._export_rows)} 个可导出 Case")
+        if not self._scanning_vault and self._scan_timer.isActive():
+            self._scan_timer.stop()
 
     def _refresh_export_table(self) -> None:
         t = self._export_table
-        t.setRowCount(len(self._export_rows))
-        for r, row in enumerate(self._export_rows):
-            t.setItem(r, 0, _make_check_item(row["checked"]))
-            cg = QTableWidgetItem(row["case_guid"])
-            cg.setFlags(cg.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            t.setItem(r, 1, cg)
-            syns = QTableWidgetItem(", ".join(str(s) for s in row["syntheses"]))
-            syns.setFlags(syns.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            t.setItem(r, 2, syns)
-            t.setItem(r, 3, QTableWidgetItem(row["prefix"]))
-            cb = QComboBox(t)
-            cb.addItem("全套五件套", "all")
-            cb.addItem("仅总表+IEC", "basic")
-            cb.currentIndexChanged.connect(lambda _i, rr=r, box=cb: self._export_on_mode(rr, box))
-            t.setCellWidget(r, 4, cb)
-            _set_status_cell(t, r, 5, row["status"], "muted")
+        t.setUpdatesEnabled(False)
+        try:
+            t.setRowCount(len(self._export_rows))
+            for r, row in enumerate(self._export_rows):
+                t.setItem(r, 0, _make_check_item(row["checked"]))
+                cg = QTableWidgetItem(row["case_guid"])
+                cg.setFlags(cg.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                t.setItem(r, 1, cg)
+                syns = QTableWidgetItem(", ".join(str(s) for s in row["syntheses"]))
+                syns.setFlags(syns.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                t.setItem(r, 2, syns)
+                t.setItem(r, 3, QTableWidgetItem(row["prefix"]))
+                cb = QComboBox(t)
+                cb.addItem("全套五件套", "all")
+                cb.addItem("仅总表+IEC", "basic")
+                cb.currentIndexChanged.connect(lambda _i, rr=r, box=cb: self._export_on_mode(rr, box))
+                t.setCellWidget(r, 4, cb)
+                _set_status_cell(t, r, 5, row["status"], "muted")
+        finally:
+            t.setUpdatesEnabled(True)
 
     def _export_on_mode(self, row_idx: int, box: QComboBox) -> None:
         if 0 <= row_idx < len(self._export_rows):

@@ -536,6 +536,7 @@ if QT_AVAILABLE:
             self._curve_cache: dict[str, list[dict[str, Any]]] = {}
             self._weather_detail_cache: dict[str, dict[str, Any]] = {}
             self._loading = False
+            self._orphan_loading = False
             self._q: queue.Queue = queue.Queue()
             self._timer = QTimer(self)
             self._timer.timeout.connect(self._drain_queue)
@@ -589,8 +590,15 @@ if QT_AVAILABLE:
 
             self._btn_refresh = QPushButton("🔄 刷新库目录", self)
             self._btn_refresh.setProperty("role", "primary")
-            self._btn_refresh.clicked.connect(self.refresh_catalog)
+            self._btn_refresh.clicked.connect(lambda _=False: self.refresh_catalog())
             bar.addWidget(self._btn_refresh)
+
+            self._btn_health_check = QPushButton("🩺 库体检", self)
+            self._btn_health_check.setToolTip("强制绕过本地缓存全量扫描，并精确统计未引用 Files 数")
+            self._btn_health_check.clicked.connect(
+                lambda _=False: self.refresh_catalog(force_refresh=True, include_orphan_files=True)
+            )
+            bar.addWidget(self._btn_health_check)
 
             self._btn_check_ref = QPushButton("🔍 查引用", self)
             self._btn_check_ref.clicked.connect(self._on_check_ref_clicked)
@@ -753,6 +761,7 @@ if QT_AVAILABLE:
             geodata: list[mlc.GeoCatalogEntry],
             turbines: list[mlc.TurbineCatalogEntry],
             stats: mlc.CatalogStatistics,
+            from_cache: bool = False,
         ) -> None:
             """直接注入已查询的目录与统计快照（供异步加载完成回调或无头测试调用）。"""
             self._weather = list(weather or [])
@@ -775,17 +784,28 @@ if QT_AVAILABLE:
                 f"可用版本 {stats.turbine_with_curves_count}/{stats.turbine_version_count} · 未引用 {stats.turbine_unreferenced_count}"
             )
             mb = stats.geo_total_bytes / (1024.0 * 1024.0)
-            orph = "未知" if stats.orphan_file_count is None else str(stats.orphan_file_count)
+            if stats.orphan_file_count is not None:
+                orph = str(stats.orphan_file_count)
+            elif self._orphan_loading:
+                orph = "统计中…"
+            else:
+                orph = "未知"
             unref_total = stats.weather_unreferenced_count + stats.geo_unreferenced_count + stats.turbine_unreferenced_count
             self._kpi_health["value"].setText(f"{mb:.1f} MB")
             self._kpi_health["sub"].setText(f"可清理未引用 {unref_total} · 孤立Files {orph}")
 
+            cache_note = "（本地缓存命中）" if from_cache else ""
             self._status_lbl.setText(
-                f"已加载库 {stats.db}：气象 {stats.weather_count} · 地理 {len(self._geodata)} · 机型 {stats.turbine_count}"
+                f"已加载库 {stats.db}：气象 {stats.weather_count} · 地理 {len(self._geodata)} · 机型 {stats.turbine_count}{cache_note}"
             )
             self._rebuild_table()
 
-        def refresh_catalog(self) -> None:
+        def refresh_catalog(
+            self,
+            *,
+            force_refresh: bool = False,
+            include_orphan_files: bool = False,
+        ) -> None:
             db = str(self._db_getter() or "").strip()
             if not db:
                 self._status_lbl.setText("请先在顶部输入或选择目标库。")
@@ -793,20 +813,58 @@ if QT_AVAILABLE:
             if self._loading:
                 return
             self._loading = True
+            self._orphan_loading = False
             self._btn_refresh.setEnabled(False)
-            self._status_lbl.setText(f"正在读取 {db} 三大资料库目录与引用统计…")
+            self._btn_health_check.setEnabled(False)
+            action_note = "正在全量体检" if (force_refresh or include_orphan_files) else "正在读取"
+            self._status_lbl.setText(f"{action_note} {db} 三大资料库目录与引用统计…")
 
             def _worker() -> None:
                 try:
-                    w = self._backend.list_weather_catalog(db)
-                    g = self._backend.list_geodata_catalog(db)
-                    t = self._backend.list_turbine_catalog(db)
-                    s = self._backend.compute_catalog_statistics(db, weather=w, geodata=g, turbines=t)
-                    self._q.put(("loaded", (w, g, t, s)))
+                    if hasattr(self._backend, "load_catalog_snapshot"):
+                        snap = self._backend.load_catalog_snapshot(
+                            db,
+                            use_cache=not force_refresh,
+                            include_orphan_files=include_orphan_files,
+                            force_refresh=force_refresh,
+                        )
+                        w, g, t, s = snap.weather, snap.geodata, snap.turbines, snap.statistics
+                        from_cache = bool(snap.from_cache)
+                    else:
+                        w = self._backend.list_weather_catalog(db)
+                        g = self._backend.list_geodata_catalog(db)
+                        t = self._backend.list_turbine_catalog(db)
+                        try:
+                            s = self._backend.compute_catalog_statistics(
+                                db, weather=w, geodata=g, turbines=t,
+                                include_orphan_files=include_orphan_files,
+                            )
+                        except TypeError:
+                            s = self._backend.compute_catalog_statistics(
+                                db, weather=w, geodata=g, turbines=t,
+                            )
+                        from_cache = False
+                    self._q.put(("loaded", (w, g, t, s, from_cache, include_orphan_files, db)))
                 except Exception as exc:  # noqa: BLE001
                     self._q.put(("error", str(exc)))
 
             threading.Thread(target=_worker, daemon=True).start()
+            if not self._timer.isActive():
+                self._timer.start(50)
+
+        def _start_async_orphan_count(self, db: str) -> None:
+            if not db or not hasattr(self._backend, "count_orphan_files"):
+                return
+            self._orphan_loading = True
+
+            def _orphan_worker() -> None:
+                try:
+                    cnt = self._backend.count_orphan_files(db)
+                except Exception:  # noqa: BLE001
+                    cnt = None
+                self._q.put(("orphan_count", (db, cnt)))
+
+            threading.Thread(target=_orphan_worker, daemon=True).start()
             if not self._timer.isActive():
                 self._timer.start(50)
 
@@ -819,13 +877,39 @@ if QT_AVAILABLE:
                 if kind == "loaded":
                     self._loading = False
                     self._btn_refresh.setEnabled(True)
-                    w, g, t, s = payload
-                    self.apply_loaded_snapshot(weather=w, geodata=g, turbines=t, stats=s)
+                    self._btn_health_check.setEnabled(True)
+                    w, g, t, s, from_cache, include_orphan_files, db_loaded = payload
+                    need_async_orphan = (
+                        s.orphan_file_count is None
+                        and not include_orphan_files
+                        and hasattr(self._backend, "count_orphan_files")
+                    )
+                    if need_async_orphan:
+                        self._orphan_loading = True
+                    self.apply_loaded_snapshot(
+                        weather=w, geodata=g, turbines=t, stats=s, from_cache=from_cache,
+                    )
+                    if need_async_orphan:
+                        self._start_async_orphan_count(db_loaded)
+                elif kind == "orphan_count":
+                    self._orphan_loading = False
+                    db_ret, cnt = payload
+                    if self._stats is not None and self._stats.db == db_ret:
+                        self._stats.orphan_file_count = cnt
+                        unref_total = (
+                            self._stats.weather_unreferenced_count
+                            + self._stats.geo_unreferenced_count
+                            + self._stats.turbine_unreferenced_count
+                        )
+                        orph = "未知" if cnt is None else str(cnt)
+                        self._kpi_health["sub"].setText(f"可清理未引用 {unref_total} · 孤立Files {orph}")
                 elif kind == "error":
                     self._loading = False
+                    self._orphan_loading = False
                     self._btn_refresh.setEnabled(True)
+                    self._btn_health_check.setEnabled(True)
                     self._status_lbl.setText(f"读取失败: {payload}")
-            if not self._loading and self._timer.isActive():
+            if not self._loading and not self._orphan_loading and self._timer.isActive():
                 self._timer.stop()
 
         def _filtered_rows(self) -> list[Any]:
@@ -872,59 +956,63 @@ if QT_AVAILABLE:
             return [x for x in source_t if _match_t(x)]
 
         def _rebuild_table(self) -> None:
-            self._table.setSortingEnabled(False)
-            self._table.clearSelection()
-            rows = self._filtered_rows()
+            self._table.setUpdatesEnabled(False)
+            try:
+                self._table.setSortingEnabled(False)
+                self._table.clearSelection()
+                rows = self._filtered_rows()
 
-            if self._active_domain == DOMAIN_WEATHER:
-                _setup_table(self._table, ["名称", "高度(m)", "完整度", "观测区间", "引用(硬/软)", "归属", "级别"], 0)
-                self._table.setRowCount(len(rows))
-                for i, w in enumerate(rows):
-                    h_txt = ",".join(f"{h:g}" for h in w.heights) or "—"
-                    comp = "✓ 完整" if w.is_complete else "⚠ 缺项"
-                    span = f"{w.start_date[:10]}~{w.end_date[:10]}" if w.start_date else "—"
-                    lvl = "内置" if w.is_builtin else "自定义"
-                    self._table.setItem(i, 0, _make_item(w.name, w.id))
-                    self._table.setItem(i, 1, _make_item(h_txt))
-                    self._table.setItem(i, 2, _make_item(comp))
-                    self._table.setItem(i, 3, _make_item(span))
-                    self._table.setItem(i, 4, _make_item(f"{w.ref_count} / {w.soft_ref_count}", align=Qt.AlignmentFlag.AlignCenter))
-                    self._table.setItem(i, 5, _make_item(w.owner_login or "—"))
-                    self._table.setItem(i, 6, _make_item(lvl, align=Qt.AlignmentFlag.AlignCenter))
-            elif self._active_domain == DOMAIN_GEODATA:
-                _setup_table(self._table, ["标题", "类别", "来源", "EPSG", "体积(KB)", "覆盖", "引用", "归属"], 0)
-                self._table.setRowCount(len(rows))
-                for i, g in enumerate(rows):
-                    kb = f"{g.size / 1024.0:.1f}" if g.size else "0"
-                    cov = "有范围" if g.bounds_wgs84 else "无"
-                    self._table.setItem(i, 0, _make_item(g.title, g.id))
-                    self._table.setItem(i, 1, _make_item(g.nature_label))
-                    self._table.setItem(i, 2, _make_item(g.kind.upper()))
-                    self._table.setItem(i, 3, _make_item(str(g.epsg or "—")))
-                    self._table.setItem(i, 4, _make_item(kb, align=Qt.AlignmentFlag.AlignRight))
-                    self._table.setItem(i, 5, _make_item(cov))
-                    self._table.setItem(i, 6, _make_item(str(g.ref_count), align=Qt.AlignmentFlag.AlignCenter))
-                    self._table.setItem(i, 7, _make_item(g.owner_login or "—"))
-            else:
-                _setup_table(self._table, ["机型名称", "型号", "直径 / 额定", "轮毂(m)", "可用版本", "引用", "归属"], 0)
-                self._table.setRowCount(len(rows))
-                for i, t in enumerate(rows):
-                    d_txt = f"D{t.rotor_diameter:g}m" if t.rotor_diameter else "—"
-                    p_txt = f"{t.rated_power_mw:g}MW" if t.rated_power_mw else "—"
-                    hubs = ",".join(f"{h:g}" for h in t.hub_heights) or "—"
-                    self._table.setItem(i, 0, _make_item(t.name, t.id))
-                    self._table.setItem(i, 1, _make_item(t.turbine_model or "—"))
-                    self._table.setItem(i, 2, _make_item(f"{d_txt} / {p_txt}"))
-                    self._table.setItem(i, 3, _make_item(hubs))
-                    self._table.setItem(i, 4, _make_item(f"{t.usable_version_count}/{len(t.versions)}", align=Qt.AlignmentFlag.AlignCenter))
-                    self._table.setItem(i, 5, _make_item(str(t.ref_count), align=Qt.AlignmentFlag.AlignCenter))
-                    self._table.setItem(i, 6, _make_item(t.owner_login or "—"))
+                if self._active_domain == DOMAIN_WEATHER:
+                    _setup_table(self._table, ["名称", "高度(m)", "完整度", "观测区间", "引用(硬/软)", "归属", "级别"], 0)
+                    self._table.setRowCount(len(rows))
+                    for i, w in enumerate(rows):
+                        h_txt = ",".join(f"{h:g}" for h in w.heights) or "—"
+                        comp = "✓ 完整" if w.is_complete else "⚠ 缺项"
+                        span = f"{w.start_date[:10]}~{w.end_date[:10]}" if w.start_date else "—"
+                        lvl = "内置" if w.is_builtin else "自定义"
+                        self._table.setItem(i, 0, _make_item(w.name, w.id))
+                        self._table.setItem(i, 1, _make_item(h_txt))
+                        self._table.setItem(i, 2, _make_item(comp))
+                        self._table.setItem(i, 3, _make_item(span))
+                        self._table.setItem(i, 4, _make_item(f"{w.ref_count} / {w.soft_ref_count}", align=Qt.AlignmentFlag.AlignCenter))
+                        self._table.setItem(i, 5, _make_item(w.owner_login or "—"))
+                        self._table.setItem(i, 6, _make_item(lvl, align=Qt.AlignmentFlag.AlignCenter))
+                elif self._active_domain == DOMAIN_GEODATA:
+                    _setup_table(self._table, ["标题", "类别", "来源", "EPSG", "体积(KB)", "覆盖", "引用", "归属"], 0)
+                    self._table.setRowCount(len(rows))
+                    for i, g in enumerate(rows):
+                        kb = f"{g.size / 1024.0:.1f}" if g.size else "0"
+                        cov = "有范围" if g.bounds_wgs84 else "无"
+                        self._table.setItem(i, 0, _make_item(g.title, g.id))
+                        self._table.setItem(i, 1, _make_item(g.nature_label))
+                        self._table.setItem(i, 2, _make_item(g.kind.upper()))
+                        self._table.setItem(i, 3, _make_item(str(g.epsg or "—")))
+                        self._table.setItem(i, 4, _make_item(kb, align=Qt.AlignmentFlag.AlignRight))
+                        self._table.setItem(i, 5, _make_item(cov))
+                        self._table.setItem(i, 6, _make_item(str(g.ref_count), align=Qt.AlignmentFlag.AlignCenter))
+                        self._table.setItem(i, 7, _make_item(g.owner_login or "—"))
+                else:
+                    _setup_table(self._table, ["机型名称", "型号", "直径 / 额定", "轮毂(m)", "可用版本", "引用", "归属"], 0)
+                    self._table.setRowCount(len(rows))
+                    for i, t in enumerate(rows):
+                        d_txt = f"D{t.rotor_diameter:g}m" if t.rotor_diameter else "—"
+                        p_txt = f"{t.rated_power_mw:g}MW" if t.rated_power_mw else "—"
+                        hubs = ",".join(f"{h:g}" for h in t.hub_heights) or "—"
+                        self._table.setItem(i, 0, _make_item(t.name, t.id))
+                        self._table.setItem(i, 1, _make_item(t.turbine_model or "—"))
+                        self._table.setItem(i, 2, _make_item(f"{d_txt} / {p_txt}"))
+                        self._table.setItem(i, 3, _make_item(hubs))
+                        self._table.setItem(i, 4, _make_item(f"{t.usable_version_count}/{len(t.versions)}", align=Qt.AlignmentFlag.AlignCenter))
+                        self._table.setItem(i, 5, _make_item(str(t.ref_count), align=Qt.AlignmentFlag.AlignCenter))
+                        self._table.setItem(i, 6, _make_item(t.owner_login or "—"))
 
-            self._table.setSortingEnabled(True)
-            if rows:
-                self._table.selectRow(0)
-            else:
-                self._clear_detail()
+                self._table.setSortingEnabled(True)
+                if rows:
+                    self._table.selectRow(0)
+                else:
+                    self._clear_detail()
+            finally:
+                self._table.setUpdatesEnabled(True)
 
         def _selected_entry(self) -> Optional[Any]:
             sel = self._table.selectedItems()
@@ -1148,7 +1236,7 @@ if QT_AVAILABLE:
             if res.ok:
                 QMessageBox.information(self, "编辑完成", f"{res.message}\n审计目录：{res.plan_dir}")
                 if apply_mode:
-                    self.refresh_catalog()
+                    self.refresh_catalog(force_refresh=True)
             else:
                 QMessageBox.warning(self, "编辑未执行", res.message)
 
@@ -1193,7 +1281,7 @@ if QT_AVAILABLE:
             if res.ok:
                 QMessageBox.information(self, "删除处理完成", f"{res.message}\n审计目录：{res.plan_dir}")
                 if apply_mode:
-                    self.refresh_catalog()
+                    self.refresh_catalog(force_refresh=True)
             else:
                 QMessageBox.warning(self, "删除被拦截", res.message)
 

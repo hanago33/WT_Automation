@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -15,6 +16,7 @@ import mup_environment_library as mel
 import mup_library_catalog as mlc
 import mup_turbine_library as mtl
 import mup_weather_import as mw
+import wt_library_cache as wlc
 
 
 class TestMupLibraryCatalog(unittest.TestCase):
@@ -23,25 +25,24 @@ class TestMupLibraryCatalog(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
 
     def test_weather_catalog_and_detail(self) -> None:
+        seen_sqls: list[str] = []
+
         def fake_query(db, sql, timeout=120, var_width=None):
-            if "JOIN dbo.Elements e ON e.Label = c.Name" in sql:
-                return [["c1", "1"]]
-            if "FROM dbo.Identities" in sql:
-                return [["u1", "20251080"]]
-            if "FROM dbo.Climatologies c ORDER BY" in sql:
+            seen_sqls.append(sql)
+            if "FROM dbo.Climatologies c LEFT JOIN dbo.Identities" in sql:
                 return [
                     ["c1", "Mast_A", "MTDClimatologyMast", "测风塔A", "31.2", "121.4", "150.0",
-                     "2024-01-01 00:00:00", "2024-12-31 00:00:00", "2025-01-01 10:00:00", "u1", "2", "1"],
-                    ["c0", "Builtin_W", "MTDClimatologyMast", "", "0", "0", "", "", "", "", "", "0", "0"],
+                     "2024-01-01 00:00:00", "2024-12-31 00:00:00", "2025-01-01 10:00:00", "u1", "2", "1", "20251080"],
+                    ["c0", "Builtin_W", "MTDClimatologyMast", "", "0", "0", "", "", "", "", "", "0", "0", ""],
                 ]
-            if "FROM dbo.ClimatologyHeights h ORDER BY" in sql:
+            if "FROM dbo.ClimatologyHeights h LEFT JOIN freq_h" in sql:
                 return [
                     ["c1", "100.0", "1", "1", "1", "1"],
                     ["c1", "125.0", "1", "1", "0", "0"],
                     ["c0", "80.0", "1", "1", "0", "0"],
                 ]
-            if "FROM dbo.WRAAnalysisClimatologyConfiguration" in sql and "UNION ALL" in sql:
-                return [["c1", "2"]]
+            if "WITH refs AS (" in sql and "WRAAnalysisClimatologyConfiguration" in sql:
+                return [["hard", "c1", "2"], ["soft", "c1", "1"]]
             if "WHERE h.Climatology_Id =" in sql:
                 return [["h1", "100.0", "MTDClimatologyHeight", "1", "1", "1", "1", "1", "0"]]
             if "SELECT TOP 1" in sql and "FROM dbo.Climatologies" in sql:
@@ -56,6 +57,8 @@ class TestMupLibraryCatalog(unittest.TestCase):
 
         with patch("mup_weather_import._query_rows", side_effect=fake_query):
             items = mlc.list_weather_catalog("MUPLocalDb_verify")
+            # 主查询(含Identities) + 高度CTE + 引用CTE：仅 3 次往返
+            self.assertEqual(len(seen_sqls), 3)
             self.assertEqual(len(items), 2)
             c1 = items[0]
             self.assertEqual(c1.name, "Mast_A")
@@ -73,37 +76,35 @@ class TestMupLibraryCatalog(unittest.TestCase):
             self.assertFalse(detail["references"][1].hard)
 
     def test_geodata_catalog_and_statistics(self) -> None:
-        lib_terrain = mel.LibraryEntry(
-            id="g1", title="DEM_1", nature=1, kind="file", source="db",
-            file_id="f1", file_path="DATAFILES\\OROGRAPHY\\a.tif", epsg=4527,
-            bounds_wgs84=(110.0, 30.0, 111.0, 31.0), size=2048 * 1024, registered=True,
-        )
-        lib_rough = mel.LibraryEntry(
-            id="g2", title="Rough_Builtin", nature=2, kind="ogc", source="db",
-            ogc_stream_id="s1", idogc="GlobCover", epsg=4326, size=0, registered=True,
-        )
-
-        def fake_scan_db(db, nature):
-            return [lib_terrain] if nature == 1 else [lib_rough]
+        fp_json = '{"type":"Polygon","coordinates":[[[110.0,30.0],[111.0,30.0],[111.0,31.0],[110.0,31.0],[110.0,30.0]]]}'
+        seen_sqls: list[str] = []
 
         def fake_query(db, sql, timeout=120, var_width=None):
-            if "FROM dbo.GeoData g;" in sql:
-                return [["g1", "u1", "2", "2026-01-01 00:00:00", "地形A"], ["g2", "", "0", "", "全球粗糙度"]]
-            if "FROM dbo.Identities" in sql:
-                return [["u1", "20251080"]]
-            if "FROM dbo.DataSource WHERE File_Id" in sql:
-                return []
-            if "FROM dbo.DataSource" in sql and "TopographyStream_Id" in sql:
-                return [["s1", "1"]]
+            seen_sqls.append(sql)
+            if "FROM dbo.GeoData g LEFT JOIN dbo.Files f" in sql:
+                return [
+                    ["g1", "DEM_1", "1", "a.tif", "0", "4527", "MTDGeoDataFile", "f1", "",
+                     "DATAFILES\\OROGRAPHY\\a.tif", "a.tif", "MUPFile", "", "",
+                     str(2048 * 1024), fp_json, "u1", "2", "2026-01-01 00:00:00", "地形A", "20251080"],
+                    ["g2", "Rough_Builtin", "2", "", "0", "4326", "MTDGeoDataOGC", "", "s1",
+                     "", "", "", "GlobCover", "GlobCover",
+                     "0", "", "", "0", "", "全球粗糙度", ""],
+                ]
+            if "WITH refs AS (" in sql and "TopographyStream_Id" in sql:
+                return [["stream", "s1", "1"]]
             if "FROM dbo.Files f" in sql:
                 return [["4"]]
             return []
 
-        with patch("mup_environment_library.scan_db", side_effect=fake_scan_db), \
+        with patch("mup_environment_library.scan_db", side_effect=AssertionError("不应按 nature 循环调 scan_db")), \
              patch("mup_weather_import._query_rows", side_effect=fake_query):
             geo = mlc.list_geodata_catalog("MUPLocalDb_verify")
+            # 单次全量 GeoData SQL + 单次合并 CTE 引用查询：仅 2 次往返
+            self.assertEqual(len(seen_sqls), 2)
             self.assertEqual(len(geo), 2)
             self.assertEqual(geo[0].ref_count, 0)
+            self.assertEqual(geo[0].owner_login, "20251080")
+            self.assertEqual(geo[0].description, "地形A")
             self.assertEqual(geo[1].ref_count, 1)
             self.assertTrue(geo[1].is_builtin)
 
@@ -624,6 +625,174 @@ class TestMupLibraryCatalog(unittest.TestCase):
         self.assertIn("Mast1", text)
         self.assertIn("DEM1", text)
         self.assertIn("WT1", text)
+
+    def test_catalog_cache_hit_invalidation_and_large_scale(self) -> None:
+        cache_root = Path(self.tmp.name) / "wt_cache_root"
+        # 构造 10k+ Files 指纹 + 1200+ 条目，验证缓存命中 < 1s 与失效重算
+        state = {
+            "files_count": 10500,
+            "weather_n": 400,
+            "geo_n": 500,
+            "turb_n": 300,
+            "max_geo_id": "g-499",
+            "full_scan_calls": 0,
+            "orphan_calls": 0,
+        }
+
+        def fake_query(db, sql, timeout=120, var_width=None):
+            if "FROM dbo.Climatologies" in sql and "UNION ALL" in sql:
+                return [
+                    ["Climatologies", str(state["weather_n"]), f"w-{state['weather_n']-1}", "2026-12-09T01:00:00"],
+                    ["ClimatologyHeights", str(state["weather_n"] * 2), "h-99", ""],
+                    ["GeoData", str(state["geo_n"]), state["max_geo_id"], ""],
+                    ["WTType", str(state["turb_n"]), f"t-{state['turb_n']-1}", "2026-12-09T01:00:00"],
+                    ["WTTypeVersion", str(state["turb_n"]), "v-1", ""],
+                    ["WRAAnalysis", "12", "a-12", ""],
+                    ["WRAAnalysisClimatologyConfiguration", "20", "cfg-20", ""],
+                    ["DataSource", "30", "ds-30", ""],
+                    ["Files", str(state["files_count"]), "f-10500", ""],
+                    ["WRAWTType", "15", "wt-15", ""],
+                    ["OPTWTLWTType", "5", "opt-5", ""],
+                    ["Elements", "40", "el-40", ""],
+                ]
+            if "FROM dbo.Files f" in sql:
+                state["orphan_calls"] += 1
+                return [["321"]]
+            return []
+
+        def fake_weather(db, *, include_refs=True):
+            state["full_scan_calls"] += 1
+            return [
+                mlc.WeatherCatalogEntry(
+                    id=f"w-{i}", name=f"Mast_{i}", heights=[100.0],
+                    has_freq=True, has_ti=True, ref_count=i % 2, access_level=2,
+                )
+                for i in range(state["weather_n"])
+            ]
+
+        def fake_geo(db, nature=None, *, include_refs=True):
+            return [
+                mlc.GeoCatalogEntry(
+                    id=f"g-{i}", title=f"DEM_{i}", nature=1 if i % 2 == 0 else 2,
+                    kind="file", epsg=4527, bounds_wgs84=(110.0, 30.0, 111.0, 31.0),
+                    size=1024, ref_count=0, access_level=2,
+                )
+                for i in range(state["geo_n"])
+            ]
+
+        def fake_turb(db, *, include_refs=True):
+            return [
+                mlc.TurbineCatalogEntry(
+                    id=f"t-{i}", name=f"WT_{i}", turbine_model="M5",
+                    versions=[mtl.TurbineVersion(name="V1", id=f"v-{i}", type=0, curve_rows=20, thrust_rows=20, has_curve_rows=True, has_version_row=True)],
+                    ref_count=0, access_level=2,
+                )
+                for i in range(state["turb_n"])
+            ]
+
+        with patch.dict(os.environ, {"WU_CACHE_ROOT": str(cache_root)}), \
+             patch("mup_weather_import._query_rows", side_effect=fake_query), \
+             patch("mup_library_catalog.list_weather_catalog", side_effect=fake_weather), \
+             patch("mup_library_catalog.list_geodata_catalog", side_effect=fake_geo), \
+             patch("mup_library_catalog.list_turbine_catalog", side_effect=fake_turb):
+            # 1) 首次读取：缓存 miss，走全量并发聚合，且默认不阻塞 _count_orphan_files
+            snap1 = mlc.load_catalog_snapshot("MUPLocalDb_verify")
+            self.assertFalse(snap1.from_cache)
+            self.assertEqual(state["full_scan_calls"], 1)
+            self.assertEqual(state["orphan_calls"], 0)
+            self.assertIsNone(snap1.statistics.orphan_file_count)
+            self.assertEqual(snap1.statistics.weather_count, 400)
+            self.assertEqual(snap1.statistics.terrain_count + snap1.statistics.roughness_count, 500)
+            self.assertEqual(snap1.statistics.turbine_count, 300)
+
+            cache_file = wlc.catalog_cache_path("MUPLocalDb_verify")
+            self.assertTrue(cache_file.is_file())
+            self.assertIn(f"library_catalog__{wlc.SCHEMA_VERSION}__", cache_file.name)
+
+            # 2) 第二次读取：指纹一致 -> 缓存命中，< 1s，不再触发全量 SQL
+            t0 = time.perf_counter()
+            snap2 = mlc.load_catalog_snapshot("MUPLocalDb_verify")
+            elapsed = time.perf_counter() - t0
+            self.assertTrue(snap2.from_cache)
+            self.assertLess(elapsed, 1.0)
+            self.assertEqual(state["full_scan_calls"], 1)
+            self.assertEqual(len(snap2.weather), 400)
+            self.assertEqual(len(snap2.geodata), 500)
+            self.assertEqual(len(snap2.turbines), 300)
+            self.assertEqual(snap2.geodata[0].bounds_wgs84, (110.0, 30.0, 111.0, 31.0))
+
+            # 3) 库内新增一行 -> 指纹变更 -> 缓存失效并重算
+            state["geo_n"] = 501
+            state["max_geo_id"] = "g-500"
+            snap3 = mlc.load_catalog_snapshot("MUPLocalDb_verify")
+            self.assertFalse(snap3.from_cache)
+            self.assertEqual(state["full_scan_calls"], 2)
+            self.assertEqual(len(snap3.geodata), 501)
+
+            # 4) 损坏缓存文件 -> 视为 miss 并安全回退全量路径
+            cache_file.write_text("{broken json", encoding="utf-8")
+            snap4 = mlc.load_catalog_snapshot("MUPLocalDb_verify")
+            self.assertFalse(snap4.from_cache)
+            self.assertEqual(state["full_scan_calls"], 3)
+
+            # 5) 写路径（rename apply=True）成功后主动失效缓存
+            def fake_rename_query(db, sql, timeout=120, var_width=None):
+                if "Id <>" in sql:
+                    return []
+                return [["c1", "2", "OldName".encode("utf-16-le").hex().upper()]]
+
+            self.assertTrue(cache_file.is_file())
+            with patch("mup_weather_import._query_rows", side_effect=fake_rename_query), \
+                 patch("mup_weather_import._run_sql", return_value=(True, "", "")):
+                res_edit = mlc.rename_or_update_metadata(
+                    "MUPLocalDb_verify", "weather", "c1", {"name": "NewName"},
+                    apply=True, out_dir=Path(self.tmp.name) / "audit_inv",
+                )
+                self.assertTrue(res_edit.ok)
+            self.assertFalse(cache_file.is_file())
+
+    def test_project_tree_cache_hit_and_invalidation(self) -> None:
+        cache_root = Path(self.tmp.name) / "wt_tree_cache"
+        state = {"cases": 10, "read_calls": 0}
+
+        def fake_query(db, sql, timeout=120, var_width=None):
+            if "FROM dbo.Projects" in sql and "UNION ALL" in sql:
+                return [
+                    ["Projects", "1", "p1", "2026-12-09T01:00:00"],
+                    ["Sites", "2", "s2", "2026-12-09T01:00:00"],
+                    ["Cases", str(state["cases"]), f"c-{state['cases']}", ""],
+                ]
+            return []
+
+        def fake_tree(db):
+            state["read_calls"] += 1
+            return mw.ImportResult(
+                True, mw.ImportCode.OK, "ok",
+                data={
+                    "projects": [{"id": "p1", "name": "Demo"}],
+                    "sites": [{"id": "s1", "name": "Site1", "cases": [{"id": f"c{i}", "name": f"C{i}"} for i in range(state["cases"])]}],
+                    "orphan_cases": [],
+                },
+            )
+
+        with patch.dict(os.environ, {"WU_CACHE_ROOT": str(cache_root)}), \
+             patch("mup_weather_import._query_rows", side_effect=fake_query), \
+             patch("mup_project_readback.read_project_tree", side_effect=fake_tree):
+            r1, hit1 = wlc.read_project_tree_cached("MUPLocalDb_verify")
+            self.assertTrue(r1.ok)
+            self.assertFalse(hit1)
+            self.assertEqual(state["read_calls"], 1)
+
+            r2, hit2 = wlc.read_project_tree_cached("MUPLocalDb_verify")
+            self.assertTrue(r2.ok)
+            self.assertTrue(hit2)
+            self.assertEqual(state["read_calls"], 1)
+
+            state["cases"] = 11
+            r3, hit3 = wlc.read_project_tree_cached("MUPLocalDb_verify")
+            self.assertTrue(r3.ok)
+            self.assertFalse(hit3)
+            self.assertEqual(state["read_calls"], 2)
 
 
 if __name__ == "__main__":
