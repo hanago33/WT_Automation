@@ -902,6 +902,42 @@ class BatchWorkbenchQtTests(unittest.TestCase):
         finally:
             dlg.close()
 
+    def test_export_scan_vault_runs_async_and_disables_button(self):
+        import threading
+        import time
+        from PySide6.QtWidgets import QApplication
+
+        entered = threading.Event()
+        release = threading.Event()
+        observed_thread_id = []
+
+        def slow_list_cases(v_root):
+            observed_thread_id.append(threading.get_ident())
+            entered.set()
+            release.wait(timeout=3.0)
+            return [{"case": "11111111-2222-3333-4444-555555555555", "syntheses": [1, 2]}]
+
+        dlg = bqt.BatchToolsWorkbenchQt(None, initial_tab=bqt.BatchToolsWorkbenchQt.TAB_EXPORT, default_vault="C:\\fake_vault")
+        try:
+            app = QApplication.instance()
+            with mock.patch("mup_offline_export.list_vault_cases", side_effect=slow_list_cases):
+                dlg._export_scan_vault()
+                self.assertTrue(entered.wait(timeout=2.0))
+                self.assertFalse(dlg._btn_export_scan.isEnabled())
+                self.assertIn("正在扫描 Vault", dlg._summary_lbl.text())
+                release.set()
+                deadline = time.monotonic() + 3.0
+                while dlg._scanning_vault and time.monotonic() < deadline:
+                    app.processEvents()
+                    time.sleep(0.02)
+            self.assertFalse(dlg._scanning_vault)
+            self.assertTrue(dlg._btn_export_scan.isEnabled())
+            self.assertEqual(dlg._export_table.rowCount(), 1)
+            self.assertNotEqual(observed_thread_id[0], threading.get_ident())
+        finally:
+            release.set()
+            dlg.close()
+
 
 class SimpleContextBarIntegrationTests(unittest.TestCase):
 

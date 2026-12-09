@@ -166,6 +166,54 @@ class TestLibraryCatalogQt(unittest.TestCase):
         self.assertEqual(cat_dlg._db_combo.currentText(), "MUPLocalDb_verify")
         self.assertFalse(cat_dlg._apply_cb.isChecked())
 
+    def test_refresh_defers_orphan_files_and_health_check_forces_precise(self) -> None:
+        import time
+        w, g, t, s = self._sample_snapshot()
+        calls = []
+
+        def fake_load_snapshot(db, *, use_cache=True, include_orphan_files=False, force_refresh=False):
+            calls.append((use_cache, include_orphan_files, force_refresh))
+            st = mlc.CatalogStatistics(
+                db=db,
+                weather_count=len(w), weather_complete_count=2, weather_unreferenced_count=0,
+                terrain_count=1, roughness_count=0, geo_with_footprint_count=1, geo_unreferenced_count=1,
+                geo_total_bytes=1024 * 512,
+                turbine_count=1, turbine_version_count=1, turbine_with_curves_count=1, turbine_unreferenced_count=1,
+                orphan_file_count=9 if include_orphan_files else None,
+            )
+            return mlc.CatalogSnapshot(
+                db=db, weather=w, geodata=g, turbines=t, statistics=st,
+                from_cache=(not force_refresh and len(calls) > 1),
+            )
+
+        backend = self._sample_backend()
+        backend.load_catalog_snapshot = fake_load_snapshot
+        backend.count_orphan_files = lambda db: 7
+
+        widget = _cqt.LibraryCatalogWidget(
+            db_getter=lambda: "MUPLocalDb_verify",
+            catalog_backend=backend,
+        )
+        self.addCleanup(widget.close)
+
+        # 1) 默认刷新：use_cache=True, include_orphan_files=False，异步补全 orphan_file_count=7
+        widget.refresh_catalog()
+        deadline = time.monotonic() + 3.0
+        while (widget._loading or widget._orphan_loading) and time.monotonic() < deadline:
+            self.app.processEvents()
+            time.sleep(0.02)
+        self.assertEqual(calls[0], (True, False, False))
+        self.assertIn("孤立Files 7", widget._kpi_health["sub"].text())
+
+        # 2) 点击「库体检」：force_refresh=True, include_orphan_files=True
+        widget._btn_health_check.click()
+        deadline = time.monotonic() + 3.0
+        while (widget._loading or widget._orphan_loading) and time.monotonic() < deadline:
+            self.app.processEvents()
+            time.sleep(0.02)
+        self.assertEqual(calls[1], (False, True, True))
+        self.assertIn("孤立Files 9", widget._kpi_health["sub"].text())
+
 
 if __name__ == "__main__":
     unittest.main()
