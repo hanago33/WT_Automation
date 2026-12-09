@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import math
 import os
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -105,6 +104,8 @@ class WTSplashScreen(QWidget):
         self._is_closing = False
         self._target_window: Optional[QWidget] = None
         self._wait_for_flag = False
+        self._ready_flag_path: Optional[str] = None
+        self._wait_hint_until: float = 0.0
         self._cruise_timer: Optional[QTimer] = None
         self._cached_shadow_pixmap = None
 
@@ -163,10 +164,21 @@ class WTSplashScreen(QWidget):
         """重新播放（空格触发）。"""
         if self._is_closing:
             return
+        if self._cruise_timer is not None:
+            self._cruise_timer.stop()
         self.timeline.stop()
         self._progress = 0.0
         self._rotor_angle = 0.0
         self.timeline.start()
+
+    def _can_user_skip(self) -> bool:
+        if not self._wait_for_flag:
+            return True
+        return bool(self._ready_flag_path) and os.path.isfile(self._ready_flag_path)
+
+    def _notify_wait_for_ready(self) -> None:
+        self._wait_hint_until = time.monotonic() + 2.0
+        self.update()
 
     def skip_and_close(self):
         """平滑跳过并进入主程序。"""
@@ -220,13 +232,22 @@ class WTSplashScreen(QWidget):
                 self.update()
 
             self._cruise_timer.timeout.connect(cruise_step)
+        if not self._cruise_timer.isActive():
             self._cruise_timer.start(16)
 
     def keyPressEvent(self, event: QKeyEvent):
         if event.key() == Qt.Key.Key_Escape:
-            self.skip_and_close()
+            if self._can_user_skip():
+                self.skip_and_close()
+            else:
+                self._notify_wait_for_ready()
         elif event.key() == Qt.Key.Key_Space:
-            if self._progress > 0.88 or self._target_window is not None:
+            if self._wait_for_flag:
+                if self._can_user_skip():
+                    self.skip_and_close()
+                else:
+                    self.restart_animation()
+            elif self._progress > 0.88 or self._target_window is not None:
                 self.skip_and_close()
             else:
                 self.restart_animation()
@@ -234,7 +255,10 @@ class WTSplashScreen(QWidget):
 
     def mousePressEvent(self, event: QMouseEvent):
         if event.button() == Qt.MouseButton.LeftButton:
-            self.skip_and_close()
+            if self._can_user_skip():
+                self.skip_and_close()
+            else:
+                self._notify_wait_for_ready()
         super().mousePressEvent(event)
 
     # ------------------------------------------------------------------
@@ -695,9 +719,14 @@ class WTSplashScreen(QWidget):
         painter.drawText(QRectF(bar_x, bar_y + 9, bar_w * 0.75, 20),
                          Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                          self._get_stage_status_text(p))
+        action_hint = (
+            "主程序正在启动，请稍候…"
+            if self._wait_hint_until > time.monotonic() and not self._can_user_skip()
+            else "点击 / Esc 跳过"
+        )
         painter.drawText(QRectF(bar_x + bar_w * 0.38, bar_y + 9, bar_w * 0.62, 20),
                          Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-                         f"{int(p * 100):3d}%  |  点击 / Esc 跳过")
+                         f"{int(p * 100):3d}%  |  {action_hint}")
         painter.restore()
 
     @staticmethod
@@ -712,12 +741,8 @@ class WTSplashScreen(QWidget):
 
 
 # ----------------------------------------------------------------------
-# 独立开屏进程与启动辅助
+# 独立开屏进程入口
 # ----------------------------------------------------------------------
-def _splash_flag_path(root_dir: str) -> str:
-    return os.path.join(root_dir, "logs", ".wt_splash_ready")
-
-
 def run_splash_ipc(flag_path: str, duration_ms: int = 2800):
     """独立开屏动画进程：只播放动画，不做数据加载。
 
@@ -729,6 +754,7 @@ def run_splash_ipc(flag_path: str, duration_ms: int = 2800):
         flag_p = Path(flag_path)
         splash = WTSplashScreen(duration_ms=duration_ms)
         splash._wait_for_flag = True
+        splash._ready_flag_path = str(flag_p) if flag_path else ""
 
         t0 = time.monotonic()
         timer = QTimer()
@@ -751,59 +777,6 @@ def run_splash_ipc(flag_path: str, duration_ms: int = 2800):
         import traceback
         traceback.print_exc()
         sys.exit(0)
-
-
-def start_splash_process(root_dir: str, enabled: bool = True) -> Tuple[object, str]:
-    """启动开屏子进程，返回 (进程对象或 None, 标记文件路径或 None)。"""
-    if not enabled:
-        return None, None
-    try:  # PySide6 在 WT 项目里是可选依赖，缺失时静默跳过动画
-        import PySide6  # noqa: F401
-    except Exception:  # noqa: BLE001
-        return None, None
-
-    flag = _splash_flag_path(root_dir)
-    try:
-        if os.path.exists(flag):
-            os.remove(flag)
-        os.makedirs(os.path.dirname(flag), exist_ok=True)
-        if getattr(sys, "frozen", False):
-            cmd = [sys.executable, "--splash-ipc", flag]
-        else:
-            cmd = [sys.executable, os.path.join(root_dir, "WT_Launcher.py"),
-                   "--splash-ipc", flag]
-        proc = subprocess.Popen(
-            cmd, cwd=root_dir,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-        return proc, flag
-    except Exception:  # noqa: BLE001 - 开屏失败不应阻止主界面
-        return None, None
-
-
-def finish_splash_process(proc, flag_path) -> None:
-    """通知开屏进程淡出，并做 8 秒兜底（避免动画进程异常拖住主界面）。"""
-    if not flag_path:
-        return
-    try:
-        Path(flag_path).touch()
-    except Exception:  # noqa: BLE001 - 标记失败时靠下面的超时兜底
-        pass
-    if proc is None:
-        return
-    deadline = time.monotonic() + 8.0
-    while proc.poll() is None and time.monotonic() < deadline:
-        time.sleep(0.015)
-    if proc.poll() is None:
-        try:
-            proc.terminate()
-        except Exception:  # noqa: BLE001
-            pass
-    try:
-        if os.path.exists(flag_path):
-            os.remove(flag_path)
-    except Exception:  # noqa: BLE001
-        pass
 
 
 # ----------------------------------------------------------------------
