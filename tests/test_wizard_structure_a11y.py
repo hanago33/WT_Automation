@@ -125,11 +125,13 @@ class WizardLibraryDrawerTests(_WizardPanelBase):
         self.assertFalse(self.app.wizard_library_drawer.winfo_manager())
 
     def test_drawer_hosts_existing_controls_with_commands_intact(self):
-        # 既有三个次级按钮仍挂在 wizard_sub_actions_frame 下（属性语义不变）
+        # 既有次级按钮仍挂在 wizard_sub_actions_frame 下；参数设置与覆盖可视化突出在 wizard_action_row
         children = self.app.wizard_sub_actions_frame.winfo_children()
-        for button in (self.app.btn_wizard_preview, self.app.btn_wizard_reparse,
-                       self.app.btn_wizard_clear):
+        for button in (self.app.btn_wizard_reparse, self.app.btn_wizard_clear):
             self.assertIn(button, children)
+        action_children = self.app.wizard_action_row.winfo_children()
+        for button in (self.app.btn_wizard_preview, self.app.btn_wizard_env):
+            self.assertIn(button, action_children)
         # 抽屉整体在步骤 1 卡片内，且详细设置/高级选项也收进来了
         self.assertIn(self.app.wizard_library_drawer,
                       _walk(self.app._wizard_step1_card))

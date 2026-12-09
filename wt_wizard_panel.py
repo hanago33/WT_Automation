@@ -84,10 +84,14 @@ def wizard_card(app, parent, number, title, subtitle):
         bg=theme["card"], fg=theme["text"],
     ).pack(side=tk.LEFT)
     if subtitle:
-        tk.Label(
+        sub_lbl = tk.Label(
             head, text=subtitle, font=("Microsoft YaHei UI", 9),
             bg=theme["card"], fg=theme["muted"],
-        ).pack(side=tk.LEFT, padx=(10, 0))
+        )
+        sub_lbl.pack(side=tk.LEFT, padx=(10, 0))
+        reg = getattr(app, "_ui_note_register", None)
+        if callable(reg):
+            reg(sub_lbl)
     body = tk.Frame(card, bg=theme["card"])
     body.pack(fill=tk.X, anchor="w", pady=(8, 0))
     return card, body
@@ -149,7 +153,7 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
     left = tk.Frame(top, bg=theme["bg"])
     left.pack(side=tk.LEFT, fill=tk.X, expand=True)
     tk.Label(
-        left, text="🚀 全链构建", font=("Microsoft YaHei UI", 19, "bold"),
+        left, text="🚀 项目构建", font=("Microsoft YaHei UI", 19, "bold"),
         bg=theme["bg"], fg=theme["text"],
     ).pack(anchor="w")
     right = tk.Frame(top, bg=theme["bg"])
@@ -209,18 +213,6 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
     app.wizard_sub_actions_frame = tk.Frame(app.wizard_library_drawer, bg=theme["card"])
     app.wizard_sub_actions_frame.pack(fill=tk.X)
     row1b = app.wizard_sub_actions_frame
-    app.btn_wizard_preview = tk.Button(
-        row1b, text="🔎 项目参数预览（默认值可改）",
-        command=app._wizard_open_project_preview,
-        bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
-        padx=12, pady=4, cursor="hand2", font=("Microsoft YaHei UI", 10, "bold"),
-        activebackground=theme["secondary_active"], state=tk.DISABLED,
-    )
-    app.btn_wizard_preview.pack(side=tk.LEFT)
-    _attach_tooltip(
-        app.btn_wizard_preview,
-        "查看输入材料、计算核数、分幅扫描/挂载与本地 tif 添加。",
-    )
     # 重新扫描已选文件夹：文件夹内容变了（补了 tif/气象/机位文件或改了 project.params.json）
     # 而用户不想重选目录时用。保留预览里已改的覆盖值（不读回未保存的界面编辑）。
     app.btn_wizard_reparse = tk.Button(
@@ -229,7 +221,7 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
         padx=10, pady=4, cursor="hand2", font=("Microsoft YaHei UI", 10),
         activebackground=theme["secondary_active"], state=tk.DISABLED,
     )
-    app.btn_wizard_reparse.pack(side=tk.LEFT, padx=(8, 0))
+    app.btn_wizard_reparse.pack(side=tk.LEFT)
     app.btn_wizard_clear = tk.Button(
         row1b, text="🗑 清除项目选择", command=app._wizard_clear_project_selection,
         bg=theme["card"], fg=theme["muted"], relief=tk.FLAT,
@@ -264,7 +256,7 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
     app.wizard_mat_turbines_var = tk.StringVar(value="○ 机组排布: 未识别")
     app.wizard_mat_masts_var = tk.StringVar(value="○ 测风塔: 未识别")
     app.wizard_mat_domain_var = tk.StringVar(value="○ 中心半径: 待解析")
-    app.wizard_mat_coverage_var = tk.StringVar(value="○ 计算域覆盖: 在“项目参数预览”里查看")
+    app.wizard_mat_coverage_var = tk.StringVar(value="○ 计算域覆盖: 在“项目参数设置”里查看")
 
     _mat_font = ("Microsoft YaHei UI", 10, "bold")
     # Row 0 of mat card: 站点工程, 地形 DEM, 机组排布
@@ -300,6 +292,30 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
         bg=theme["panel_soft"], fg=theme["text"], font=_mat_font, anchor="w",
     )
     app.wizard_mat_coverage_label.grid(row=1, column=2, sticky="ew", padx=8, pady=4)
+
+    # 主操作行（突出展示参数设置与覆盖可视化入口）
+    app.wizard_action_row = tk.Frame(step1, bg=theme["card"])
+    app.wizard_action_row.pack(fill=tk.X, pady=(10, 0))
+    app.btn_wizard_preview = tk.Button(
+        app.wizard_action_row, text="🔎 项目参数设置",
+        command=app._wizard_open_project_preview,
+        bg=theme["primary"], fg="#ffffff", relief=tk.FLAT,
+        padx=16, pady=6, cursor="hand2", font=("Microsoft YaHei UI", 10, "bold"),
+        activebackground=theme["primary_hover"], state=tk.DISABLED,
+    )
+    app.btn_wizard_preview.pack(side=tk.LEFT)
+    _attach_tooltip(
+        app.btn_wizard_preview,
+        "查看输入材料、计算核数、分幅扫描/挂载与本地 tif 添加。",
+    )
+    app.btn_wizard_env = tk.Button(
+        app.wizard_action_row, text="🗺️ 查看地形/粗糙度覆盖",
+        command=lambda: app._wizard_open_project_preview(open_map=True),
+        bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
+        padx=16, pady=6, cursor="hand2", font=("Microsoft YaHei UI", 10, "bold"),
+        activebackground=theme["secondary_active"], state=tk.DISABLED,
+    )
+    app.btn_wizard_env.pack(side=tk.LEFT, padx=(10, 0))
 
     # 保留变量与隐藏控件以兼容既有状态刷新与测试，不再在界面上重复占行展示
     app.wizard_project_summary_var = tk.StringVar(value="尚未选择项目文件夹。")
@@ -454,7 +470,7 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
 
     # ── 3. 运行 ──
     app._wizard_step3_card, step3 = wizard_card(
-        app, outer, "3", "执行全链构建", "")
+        app, outer, "3", "执行项目构建", "")
 
     # 运行选项分组：2 列整齐网格，窄屏/高 DPI 不再横向裁切
     options_grid = tk.Frame(step3, bg=theme["card"])
@@ -526,13 +542,17 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
         state="readonly", width=22, font=("Microsoft YaHei UI", 9),
     )
     app.wizard_send_priority_combo.pack(side=tk.LEFT, padx=(4, 10))
-    tk.Label(
+    priority_note = tk.Label(
         _priority_row,
         text="决定集群排队档：VERYLOW 最低 → CRITICAL 最高；缺省 MEDIUM"
              "（MUP 常规级）。",
         bg=theme["card"], fg=theme["muted"],
         font=("Microsoft YaHei UI", 9), anchor="w",
-    ).pack(side=tk.LEFT)
+    )
+    priority_note.pack(side=tk.LEFT)
+    reg = getattr(app, "_ui_note_register", None)
+    if callable(reg):
+        reg(priority_note)
 
     def _priority_changed(*_args):
         save = getattr(app, "_schedule_launcher_state_save", None)
@@ -582,12 +602,15 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
         anchor="w", justify="left", wraplength=wt_dpi.scale(980),
     )
     app.wizard_notes_label.pack(fill=tk.X, pady=(2, 4))
+    if callable(reg):
+        reg(app.wizard_notes_toggle)
+        reg(app.wizard_notes_collapsible)
 
-    # 主操作行：唯一突出主 CTA「🚀 开始全链构建」+ 次级「打开输出目录」
+    # 主操作行：唯一突出主 CTA「▶ 开始构建」+ 次级「打开输出目录」
     cta_row = tk.Frame(step3, bg=theme["card"])
     cta_row.pack(fill=tk.X, pady=(10, 0))
     app.btn_wizard_start = tk.Button(
-        cta_row, text="🚀 开始全链构建", command=app._wizard_start,
+        cta_row, text="▶ 开始构建", command=app._wizard_start,
         bg=theme["success"], fg="#ffffff", relief=tk.FLAT, padx=28, pady=8,
         cursor="hand2", font=("Microsoft YaHei UI", 12, "bold"),
         activebackground=theme["success_hover"],
@@ -780,7 +803,7 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
         app.wizard_result_frame, bg=theme["success_soft"])
     app.wizard_actions_frame.pack(fill=tk.X, pady=(7, 0))
     app.btn_wizard_goto_fix = tk.Button(
-        app.wizard_actions_frame, text="🛠 到分步执行修复",
+        app.wizard_actions_frame, text="🛠 到分步修复",
         command=app._wizard_goto_fix, bg=theme["secondary"], fg=theme["text"],
         relief=tk.FLAT, padx=12, pady=4, cursor="hand2",
         font=("Microsoft YaHei UI", 9, "bold"),
@@ -833,15 +856,18 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
     wizard_adv_entry(app, app.wizard_advanced_frame, 0, "站点名覆盖（可空）", app.wizard_site_var)
     wizard_adv_entry(app, app.wizard_advanced_frame, 1, "输出目录（可空）", app.wizard_out_var, browse=True)
 
-    # 底部导航：让用户知道单步和专家入口在哪
+    # 底部导航：让用户知道单步和高级入口在哪
     footer = tk.Frame(outer, bg=theme["bg"])
     footer.pack(fill=tk.X, pady=(6, 0))
-    tk.Label(
-        footer, text="单环节修复请用「分步执行」；原生流程界面请用「专家模式」。",
+    footer_note = tk.Label(
+        footer, text="单环节修复请用「分步修复」；流程模板与日志在「高级模式」。",
         bg=theme["bg"], fg=theme["muted"], font=("Microsoft YaHei UI", 9),
-    ).pack(side=tk.LEFT)
+    )
+    footer_note.pack(side=tk.LEFT)
+    if callable(reg):
+        reg(footer_note)
     tk.Button(
-        footer, text="🧩 分步执行", command=lambda: app._switch_ui_mode("simple"),
+        footer, text="🧩 分步与批量", command=lambda: app._switch_ui_mode("simple"),
         bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT, padx=12, pady=4,
         cursor="hand2", font=("Microsoft YaHei UI", 9),
         activebackground=theme["secondary_active"],
@@ -874,4 +900,10 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
         app._wizard_bind_keyboard()
     except Exception:  # noqa: BLE001 —— 键盘钩子失败不挡面板
         pass
+    capture = getattr(app, "_ui_notes_capture_layout", None)
+    if callable(capture):
+        capture()
+    refresh = getattr(app, "_refresh_ui_notes", None)
+    if callable(refresh):
+        refresh()
 

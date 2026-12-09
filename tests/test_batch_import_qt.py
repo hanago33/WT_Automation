@@ -876,8 +876,8 @@ class BatchWorkbenchQtTests(unittest.TestCase):
         _tk, root = shared_tk_root()
         app = LauncherApp(root)
         app._switch_ui_mode("simple")
-        self.assertIn("单步与批处理", app.btn_simple_mode.cget("text"))
-        self.assertIn("流程与调试", app.btn_advanced_mode.cget("text"))
+        self.assertIn("分步与批量", app.btn_simple_mode.cget("text"))
+        self.assertIn("高级模式", app.btn_advanced_mode.cget("text"))
         self.assertTrue(hasattr(app, "btn_simple_library_catalog"))
         self.assertTrue(hasattr(app, "btn_simple_project_tree"))
         with mock.patch.object(app, "open_library_catalog") as m_cat, \

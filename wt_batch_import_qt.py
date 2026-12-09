@@ -423,7 +423,7 @@ def _weather_skip_decision(db: str, name: str, on_existing: str):
         note += "；气象对象不支持删除重建，覆盖请求按「沿用」处理"
     owner_login = str(probe.get("owner_login") or "")
     if owner_login and owner_login != _current_login():
-        note += "；当前登录账号与归属不同，GUI 里可能看不到该对象（可在 MUP 改归属，或改用全链构建的「跳过并接管」）"
+        note += "；当前登录账号与归属不同，GUI 里可能看不到该对象（可在 MUP 改归属，或改用项目构建的「跳过并接管」）"
     return {"ok": True, "code": mw.ImportCode.SKIPPED, "message": note}, note
 
 

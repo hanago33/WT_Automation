@@ -136,7 +136,7 @@ class TestStopDuringChain(WizardStopHarness):
         self.app._datalayer_dlg.assert_called_once()
         args = self.app._datalayer_dlg.call_args[0]
         self.assertEqual(args[0], "askyesno")
-        self.assertEqual(args[1], "停止全链构建")
+        self.assertEqual(args[1], "停止构建")
         message = args[2]
         for phrase in ("当前步骤会跑完", "下一步开始前停止", "自动撤销",
                        "已派发计算作业", "链级自动回滚不会执行", "集群"):
