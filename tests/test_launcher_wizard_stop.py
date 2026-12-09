@@ -28,9 +28,8 @@ import wt_theme
 import WT_Launcher
 
 _LOCKED_BUTTONS = (
-    "btn_wizard_profile", "btn_wizard_preview", "btn_wizard_reparse",
-    "btn_wizard_clear", "btn_wizard_check_db", "btn_wizard_refresh_db",
-    "btn_wizard_pick_vault",
+    "btn_wizard_profile", "btn_wizard_preview", "btn_wizard_more",
+    "btn_wizard_check_db", "btn_wizard_refresh_db", "btn_wizard_pick_vault",
 )
 
 

@@ -102,69 +102,69 @@ class _WizardPanelBase(unittest.TestCase):
         return path
 
 
-class WizardLibraryDrawerTests(_WizardPanelBase):
-    """P1：次级操作收进步骤 1 的内嵌折叠抽屉。"""
+class WizardMoreMenuTests(_WizardPanelBase):
+    """W62：步骤 1「⋯ 更多」菜单与内联高级选项框（取代旧抽屉）。"""
 
-    def test_drawer_is_collapsed_by_default_and_toggles(self):
-        self.assertFalse(self.app.wizard_library_drawer.winfo_manager())
-        self.assertIn("▸", self.app.wizard_drawer_toggle.cget("text"))
+    def test_advanced_frame_is_collapsed_by_default_and_toggles(self):
+        self.assertFalse(self.app.wizard_advanced_frame.winfo_manager())
+        self.assertFalse(getattr(self.app, "_wizard_adv_visible", False))
 
-        self.app._wizard_toggle_library_drawer()
-        self.assertEqual(self.app.wizard_library_drawer.winfo_manager(), "pack")
-        self.assertIn("▾", self.app.wizard_drawer_toggle.cget("text"))
+        self.app._wizard_toggle_advanced()
+        self.assertEqual(self.app.wizard_advanced_frame.winfo_manager(), "pack")
+        self.assertIn("收起高级选项", self.app.wizard_more_menu.entrycget(3, "label"))
 
-        self.app._wizard_toggle_library_drawer()
-        self.assertFalse(self.app.wizard_library_drawer.winfo_manager())
-        self.assertIn("▸", self.app.wizard_drawer_toggle.cget("text"))
+        self.app._wizard_toggle_advanced()
+        self.assertFalse(self.app.wizard_advanced_frame.winfo_manager())
+        self.assertIn("高级选项", self.app.wizard_more_menu.entrycget(3, "label"))
 
     def test_force_close_only_closes(self):
-        self.app._wizard_toggle_library_drawer(force_close=True)
-        self.assertFalse(self.app.wizard_library_drawer.winfo_manager())
-        self.app._wizard_toggle_library_drawer()
-        self.app._wizard_toggle_library_drawer(force_close=True)
-        self.assertFalse(self.app.wizard_library_drawer.winfo_manager())
+        self.app._wizard_toggle_advanced(force_close=True)
+        self.assertFalse(self.app.wizard_advanced_frame.winfo_manager())
+        self.app._wizard_toggle_advanced()
+        self.app._wizard_toggle_advanced(force_close=True)
+        self.assertFalse(self.app.wizard_advanced_frame.winfo_manager())
 
-    def test_drawer_hosts_existing_controls_with_commands_intact(self):
-        # 既有次级按钮仍挂在 wizard_sub_actions_frame 下；参数设置与覆盖可视化突出在 wizard_action_row
-        children = self.app.wizard_sub_actions_frame.winfo_children()
-        for button in (self.app.btn_wizard_reparse, self.app.btn_wizard_clear):
-            self.assertIn(button, children)
+    def test_more_menu_hosts_commands_and_advanced_frame_under_step1(self):
+        row1_children = self.app.btn_wizard_workdir.master.winfo_children()
+        self.assertIn(self.app.btn_wizard_workdir, row1_children)
+        self.assertIn(self.app.btn_wizard_more, row1_children)
         action_children = self.app.wizard_action_row.winfo_children()
         for button in (self.app.btn_wizard_preview, self.app.btn_wizard_env):
             self.assertIn(button, action_children)
-        # 抽屉整体在步骤 1 卡片内，且详细设置/高级选项也收进来了
-        self.assertIn(self.app.wizard_library_drawer,
-                      _walk(self.app._wizard_step1_card))
-        self.assertIn(self.app.btn_wizard_detailed,
-                      _walk(self.app.wizard_library_drawer))
-        self.assertIn(self.app.btn_wizard_advanced,
-                      _walk(self.app.wizard_library_drawer))
         self.assertIn(self.app.wizard_advanced_frame,
-                      _walk(self.app.wizard_library_drawer))
+                      _walk(self.app._wizard_step1_card))
+        self.assertIn(self.app.wizard_workdir_label,
+                      _walk(self.app._wizard_step1_card))
 
     def test_toggle_does_not_write_config_or_touch_params(self):
         before = dict(self.app.project_params)
-        self.app._wizard_toggle_library_drawer()
-        self.app._wizard_toggle_library_drawer()
+        self.app._wizard_toggle_advanced()
+        self.app._wizard_toggle_advanced()
         self.assertEqual(self.app.project_params, before)
-        # 开合状态只活在内存：收起后没有任何持久化痕迹
-        self.assertFalse(getattr(self.app, "_wizard_drawer_visible"))
-        self.assertIsNone(getattr(self.app, "_wizard_drawer_saved", None))
+        self.assertFalse(getattr(self.app, "_wizard_adv_visible"))
 
-    def test_drawer_buttons_follow_project_selection(self):
-        self.assertEqual(str(self.app.btn_wizard_detailed.cget("state")), "disabled")
+    def test_more_menu_items_follow_project_selection(self):
+        self.assertEqual(str(self.app.wizard_more_menu.entrycget(0, "state")), "disabled")
+        self.assertEqual(str(self.app.wizard_more_menu.entrycget(1, "state")), "disabled")
         work_dir = self.make_project_dir()
         self.app.project_work_dir = work_dir
         self.app._wizard_refresh()
-        self.assertEqual(str(self.app.btn_wizard_detailed.cget("state")), "normal")
+        self.assertEqual(str(self.app.wizard_more_menu.entrycget(0, "state")), "normal")
+        self.assertEqual(str(self.app.wizard_more_menu.entrycget(1, "state")), "normal")
         self.assertEqual(str(self.app.btn_wizard_preview.cget("state")), "normal")
 
-    def test_detailed_settings_entry_reuses_fix_params_path(self):
+    def test_more_menu_commands_invoke_handlers(self):
         calls = []
-        self.app._wizard_fix_params_after_failure = lambda: calls.append(1)
-        self.app.btn_wizard_detailed.config(state=tk.NORMAL)
-        self.app.btn_wizard_detailed.invoke()
-        self.assertEqual(calls, [1])
+        self.app._wizard_reparse_project = lambda: calls.append("reparse")
+        self.app._wizard_clear_project_selection = lambda: calls.append("clear")
+        self.app._wizard_toggle_advanced = lambda: calls.append("adv")
+        work_dir = self.make_project_dir()
+        self.app.project_work_dir = work_dir
+        self.app._wizard_refresh()
+        self.app.wizard_more_menu.invoke(0)
+        self.app.wizard_more_menu.invoke(1)
+        self.app.wizard_more_menu.invoke(3)
+        self.assertEqual(calls, ["reparse", "clear", "adv"])
 
 
 class WizardPanelModuleTests(_WizardPanelBase):
@@ -200,15 +200,15 @@ class WizardPanelModuleTests(_WizardPanelBase):
         self.assertTrue(callable(wt_wizard_panel.wizard_adv_entry))
 
     def test_panel_attributes_survive_the_move(self):
-        # 移动前就存在的属性名一个都不能少（外部与单测按名取用）
-        for name in ("_wizard_canvas", "_wizard_inner", "wizard_drawer_toggle",
-                     "wizard_library_drawer", "wizard_sub_actions_frame",
+        # 保留并核对模块化后的核心控件属性名
+        for name in ("_wizard_canvas", "_wizard_inner",
+                     "btn_wizard_more", "wizard_more_menu", "wizard_workdir_label",
                      "wizard_mat_card", "wizard_db_combo", "wizard_vault_combo",
                      "wizard_notes_toggle", "wizard_notes_collapsible",
                      "wizard_timeline_frame", "wizard_extra_steps_bar",
                      "wizard_prod_warning_box", "wizard_prod_grant_bar",
-                     "wizard_advanced_frame", "btn_wizard_advanced",
-                     "btn_wizard_start", "btn_wizard_stop", "btn_wizard_detailed",
+                     "wizard_advanced_frame", "wizard_health_bar",
+                     "btn_wizard_start", "btn_wizard_stop",
                      "wizard_result_frame", "wizard_fail_reason_card"):
             self.assertTrue(hasattr(self.app, name), name)
 
@@ -384,15 +384,14 @@ class WizardKeyboardTests(_WizardPanelBase):
 
     def test_enter_on_secondary_button_invokes_that_button(self):
         calls = []
-        self.app._wizard_open_detailed_settings = lambda: calls.append("detailed")
-        self.app.btn_wizard_detailed.config(
-            state=tk.NORMAL, command=self.app._wizard_open_detailed_settings)
+        self.app.btn_wizard_preview.config(
+            state=tk.NORMAL, command=lambda: calls.append("preview"))
         original_focus_get = self.root.focus_get
-        self.root.focus_get = lambda: self.app.btn_wizard_detailed
+        self.root.focus_get = lambda: self.app.btn_wizard_preview
         self.addCleanup(setattr, self.root, "focus_get", original_focus_get)
 
         self.assertEqual(self.app._wizard_handle_return(), "break")
-        self.assertEqual(calls, ["detailed"])
+        self.assertEqual(calls, ["preview"])
         self.app._wizard_start.assert_not_called()
 
     def test_enter_on_checkbutton_does_not_start_chain(self):
@@ -412,25 +411,25 @@ class WizardKeyboardTests(_WizardPanelBase):
         self.assertIsNone(self.app._wizard_handle_return())
         self.app._wizard_start.assert_not_called()
 
-    def test_escape_closes_drawer_only(self):
-        self.app._wizard_toggle_library_drawer()
-        self.assertEqual(self.app.wizard_library_drawer.winfo_manager(), "pack")
+    def test_escape_closes_advanced_frame_only(self):
+        self.app._wizard_toggle_advanced()
+        self.assertEqual(self.app.wizard_advanced_frame.winfo_manager(), "pack")
         self.assertEqual(self.app._wizard_handle_escape(), "break")
-        self.assertFalse(self.app.wizard_library_drawer.winfo_manager())
+        self.assertFalse(self.app.wizard_advanced_frame.winfo_manager())
         # 再按一次不会有副作用（不会误触发主操作）
         self.assertIsNone(self.app._wizard_handle_escape())
         self.app._wizard_start.assert_not_called()
 
     def test_escape_does_not_fire_on_other_pages(self):
         self.app.ui_mode_var = tk.StringVar(value="simple")
-        self.app._wizard_toggle_library_drawer()
+        self.app._wizard_toggle_advanced()
         self.assertIsNone(self.app._wizard_handle_escape())
         self.assertIsNone(self.app._wizard_handle_return())
-        self.assertEqual(self.app.wizard_library_drawer.winfo_manager(), "pack")
+        self.assertEqual(self.app.wizard_advanced_frame.winfo_manager(), "pack")
         self.app._wizard_start.assert_not_called()
 
     def test_key_widgets_are_tab_reachable(self):
-        for widget in (self.app.wizard_drawer_toggle, self.app.btn_wizard_start,
+        for widget in (self.app.btn_wizard_more, self.app.btn_wizard_start,
                        self.app.btn_wizard_stop, self.app.btn_wizard_preview,
                        self.app.wizard_db_combo, self.app.wizard_vault_combo):
             self.assertNotEqual(str(widget.cget("takefocus")), "0")

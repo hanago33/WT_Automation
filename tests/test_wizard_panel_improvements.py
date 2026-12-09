@@ -49,12 +49,13 @@ class TestWizardPanelImprovements(unittest.TestCase):
         self.app._wizard_set_run_lock(False)
         self.assertEqual(str(self.app.btn_wizard_workdir.cget("state")), "normal")
 
-    def test_drawer_toggle_uses_simplified_label(self):
-        self.assertEqual(self.app.wizard_drawer_toggle.cget("text"), "▸ 资料库与高级配置")
-        self.app._wizard_toggle_library_drawer()
-        self.assertEqual(self.app.wizard_drawer_toggle.cget("text"), "▾ 资料库与高级配置")
-        self.app._wizard_toggle_library_drawer()
-        self.assertEqual(self.app.wizard_drawer_toggle.cget("text"), "▸ 资料库与高级配置")
+    def test_more_menu_toggle_updates_advanced_label(self):
+        self.assertEqual(self.app.btn_wizard_more.cget("text"), "⋯ 更多")
+        self.assertIn("高级选项", self.app.wizard_more_menu.entrycget(3, "label"))
+        self.app._wizard_toggle_advanced()
+        self.assertIn("收起高级选项", self.app.wizard_more_menu.entrycget(3, "label"))
+        self.app._wizard_toggle_advanced()
+        self.assertIn("高级选项", self.app.wizard_more_menu.entrycget(3, "label"))
 
     def test_timeline_uses_two_column_grid_and_duplicate_summary_hidden(self):
         cols = {
