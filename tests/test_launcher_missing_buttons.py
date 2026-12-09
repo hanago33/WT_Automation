@@ -108,8 +108,10 @@ class MissingButtonsHarness(unittest.TestCase):
             patch.object(WT_Launcher.messagebox, "askyesno", side_effect=self._askyesno),
             patch.object(WT_Launcher.filedialog, "askopenfilename",
                          side_effect=lambda **kwargs: self._askopen()),
-            patch.object(WT_Launcher.filedialog, "askdirectory",
-                         side_effect=lambda **kwargs: self.pick_dir),
+            # 2026-12-09：Vault 浏览改走自绘选择器（原生 askdirectory 在
+            # DPI 兼容下会挂起），打桩入口随之改为 _simple_pick_directory。
+            patch.object(WT_Launcher.LauncherApp, "_simple_pick_directory",
+                         side_effect=lambda *args, **kwargs: self.pick_dir),
             patch.object(threading, "Thread", _SyncThread),
             # 副本库存在性探测会真连 LocalDB（子进程），本文件只测表单/守卫，
             # 直接声明「库已存在」放行；建库流程见 test_launcher_datalayer_ui.py。
