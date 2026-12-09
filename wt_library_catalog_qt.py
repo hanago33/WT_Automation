@@ -551,6 +551,10 @@ if QT_AVAILABLE:
             self._rebuild_table_generation = 0
             self._detail_seq = 0
             self._pending_detail_tokens: set[int] = set()
+            self._action_seq = 0
+            self._action_busy = False
+            self._action_is_write = False
+            self._pending_action_tokens: set[int] = set()
             self._stale_refreshed_dbs: set[str] = set()
             self._q: queue.Queue = queue.Queue()
             self._timer = QTimer(self)
@@ -772,8 +776,9 @@ if QT_AVAILABLE:
                     )
 
         def _sync_selection_buttons(self, has_selection: bool) -> None:
+            enabled = bool(has_selection) and not self._action_busy
             for btn in (self._btn_check_ref, self._btn_edit, self._btn_delete):
-                btn.setEnabled(bool(has_selection))
+                btn.setEnabled(enabled)
 
         def _stop_timer_if_idle(self) -> None:
             if (
@@ -781,6 +786,7 @@ if QT_AVAILABLE:
                 and not self._orphan_loading
                 and not self._validating
                 and not self._pending_detail_tokens
+                and not self._pending_action_tokens
                 and self._q.empty()
                 and self._timer.isActive()
             ):
@@ -791,9 +797,13 @@ if QT_AVAILABLE:
             self._loading = False
             self._orphan_loading = False
             self._validating = False
+            self._action_busy = False
+            self._action_is_write = False
             self._rebuild_table_generation += 1
             self._detail_seq += 1
+            self._action_seq += 1
             self._pending_detail_tokens.clear()
+            self._pending_action_tokens.clear()
             for t in (self._timer, self._search_timer):
                 try:
                     if t.isActive():
@@ -805,6 +815,13 @@ if QT_AVAILABLE:
                     self._q.get_nowait()
                 except queue.Empty:
                     break
+
+        def done(self, result: int) -> None:
+            try:
+                self.catalog._stop_background_tasks()
+            except Exception:  # noqa: BLE001
+                pass
+            super().done(result)
 
         def closeEvent(self, event) -> None:
             self._stop_background_tasks()
@@ -1078,10 +1095,16 @@ if QT_AVAILABLE:
                         if refs is not None:
                             self._turbine_ref_cache[eid] = list(refs)
                         cur = self._selected_entry()
-                        if token == self._detail_seq and cur is not None and cur.id == eid and self._active_domain == DOMAIN_TURBINE:
-                            if series is not None:
-                                self._curve_chart.set_series(series)
-                            if refs is not None:
+                        if cur is not None and cur.id == eid and self._active_domain == DOMAIN_TURBINE:
+                            if token == self._detail_seq:
+                                if series is not None:
+                                    self._curve_chart.set_series(series)
+                                if refs is not None:
+                                    self._populate_refs(refs)
+                                elif eid in self._turbine_ref_cache and self._ref_list_has_loading_placeholder():
+                                    self._populate_refs(self._turbine_ref_cache[eid])
+                            elif refs is not None and self._ref_list_has_loading_placeholder():
+                                # 先前全查请求返回时若版本号切换过，仍即时消除“正在异步…”占位
                                 self._populate_refs(refs)
                     elif kind == "detail_err":
                         token, err = payload
@@ -1089,6 +1112,74 @@ if QT_AVAILABLE:
                         if token == self._detail_seq:
                             self._ref_list.clear()
                             self._ref_list.addItem(f"异步加载详情失败: {err}")
+                    elif kind == "action_check_refs":
+                        token, domain, eid, name, refs = payload
+                        self._pending_action_tokens.discard(token)
+                        if token != self._action_seq:
+                            continue
+                        self._action_busy = False
+                        self._action_is_write = False
+                        cur = self._selected_entry()
+                        self._sync_selection_buttons(cur is not None)
+                        if cur is None or cur.id != eid or self._active_domain != domain:
+                            continue
+                        self._populate_refs(refs)
+                        hard = [r for r in refs if r.hard]
+                        soft = [r for r in refs if not r.hard]
+                        self._status_lbl.setText(f"对象「{name}」共发现 {len(hard)} 条硬引用、{len(soft)} 条软匹配。")
+                    elif kind == "delete_refs_ready":
+                        token, domain, eid, name, db_d, apply_mode, refs = payload
+                        self._pending_action_tokens.discard(token)
+                        if token != self._action_seq:
+                            continue
+                        self._action_busy = False
+                        self._action_is_write = False
+                        cur = self._selected_entry()
+                        self._sync_selection_buttons(cur is not None)
+                        if cur is None or cur.id != eid or self._active_domain != domain:
+                            continue
+                        self._finish_delete_after_refs(domain, eid, name, db_d, apply_mode, refs)
+                    elif kind == "delete_write_done":
+                        token, name, apply_mode, res = payload
+                        self._pending_action_tokens.discard(token)
+                        if token != self._action_seq:
+                            continue
+                        self._action_busy = False
+                        self._action_is_write = False
+                        self._sync_selection_buttons(self._selected_entry() is not None)
+                        if res.ok:
+                            self._status_lbl.setText(f"安全删除完成：{res.message}")
+                            QMessageBox.information(self, "删除处理完成", f"{res.message}\n审计目录：{res.plan_dir}")
+                            if apply_mode:
+                                self.refresh_catalog(force_refresh=True)
+                        else:
+                            self._status_lbl.setText(f"安全删除未执行：{res.message}")
+                            QMessageBox.warning(self, "删除被拦截", res.message)
+                    elif kind == "edit_write_done":
+                        token, name, apply_mode, res = payload
+                        self._pending_action_tokens.discard(token)
+                        if token != self._action_seq:
+                            continue
+                        self._action_busy = False
+                        self._action_is_write = False
+                        self._sync_selection_buttons(self._selected_entry() is not None)
+                        if res.ok:
+                            self._status_lbl.setText(f"编辑完成：{res.message}")
+                            QMessageBox.information(self, "编辑完成", f"{res.message}\n审计目录：{res.plan_dir}")
+                            if apply_mode:
+                                self.refresh_catalog(force_refresh=True)
+                        else:
+                            self._status_lbl.setText(f"编辑未执行：{res.message}")
+                            QMessageBox.warning(self, "编辑未执行", res.message)
+                    elif kind == "action_error":
+                        token, action_label, err = payload
+                        self._pending_action_tokens.discard(token)
+                        if token != self._action_seq:
+                            continue
+                        self._action_busy = False
+                        self._action_is_write = False
+                        self._sync_selection_buttons(self._selected_entry() is not None)
+                        self._status_lbl.setText(f"{action_label}失败: {err}")
                     elif kind == "error":
                         self._loading = False
                         self._validating = False
@@ -1284,6 +1375,9 @@ if QT_AVAILABLE:
                 self._btn_geo_2d.setEnabled(False)
             self._curve_chart.set_series([])
 
+        def _ref_list_has_loading_placeholder(self) -> bool:
+            return self._ref_list.count() == 1 and "正在" in self._ref_list.item(0).text()
+
         def _populate_refs(self, refs: list[mlc.ReferenceItem]) -> None:
             self._ref_list.clear()
             if not refs:
@@ -1319,8 +1413,14 @@ if QT_AVAILABLE:
                 entry = self._selected_entry()
                 if entry is None:
                     self._detail_seq += 1
+                    if not self._action_is_write:
+                        self._action_busy = False
+                        self._action_seq += 1
                     self._sync_selection_buttons(False)
                     return
+                if not self._action_is_write and self._action_busy:
+                    self._action_busy = False
+                    self._action_seq += 1
                 self._sync_selection_buttons(True)
                 db = str(self._db_getter() or "").strip()
                 self._ref_list.clear()
@@ -1416,19 +1516,21 @@ if QT_AVAILABLE:
             db = str(self._db_getter() or "").strip()
             curve_key = f"{wt_id}::{version}"
             cached_series = self._curve_cache.get(curve_key)
-            cached_refs = self._turbine_ref_cache.get(wt_id) if include_refs else []
+            need_fill_placeholder = self._ref_list_has_loading_placeholder()
+            want_refs = include_refs or need_fill_placeholder
+            cached_refs = self._turbine_ref_cache.get(wt_id) if want_refs else None
             if cached_series is not None:
                 self._curve_chart.set_series(cached_series)
             else:
                 self._curve_chart.set_series([])
-            if include_refs and cached_refs is not None:
+            if want_refs and cached_refs is not None:
                 self._populate_refs(cached_refs)
             elif include_refs:
                 self._ref_list.clear()
                 self._ref_list.addItem("正在异步解码曲线与查询引用…")
 
             need_series = cached_series is None and bool(db)
-            need_refs = include_refs and (cached_refs is None) and bool(db)
+            need_refs = want_refs and (cached_refs is None) and bool(db)
             if not (need_series or need_refs):
                 self._detail_seq += 1
                 return
@@ -1482,103 +1584,153 @@ if QT_AVAILABLE:
             return True
 
         def _on_open_geo_2d_view(self) -> None:
-            entry = self._selected_entry()
-            if entry is None or self._active_domain != DOMAIN_GEODATA:
-                return
             try:
-                import wt_environment_view as _wev
-                import wt_environment_view_qt as _wev_qt
+                entry = self._selected_entry()
+                if entry is None or self._active_domain != DOMAIN_GEODATA:
+                    return
+                try:
+                    import wt_environment_view as _wev
+                    import wt_environment_view_qt as _wev_qt
+                except Exception as exc:  # noqa: BLE001
+                    QMessageBox.warning(self, "无法打开地图视图", f"二维覆盖视图不可用：{exc}")
+                    return
+                nature_key = "terrain" if entry.nature == 1 else "roughness"
+                layer = {
+                    "id": entry.id,
+                    "title": entry.title,
+                    "kind": entry.kind,
+                    "epsg": entry.epsg,
+                    "bounds_wgs84": entry.bounds_wgs84,
+                    "footprint_wgs84": entry.footprint_wgs84,
+                    "registered": True,
+                    "source": "db",
+                }
+                summary = dict(self._project_params or {})
+                if "domain" not in summary and entry.bounds_wgs84 and not summary.get("center_lon"):
+                    b = entry.bounds_wgs84
+                    summary["center_lon"] = (b[0] + b[2]) / 2.0
+                    summary["center_lat"] = (b[1] + b[3]) / 2.0
+                    summary["radius_km"] = summary.get("radius_km") or 10.0
+                epsg = int(summary.get("epsg") or entry.epsg or 4326)
+                model = _wev.build_environment_view(summary, {nature_key: [layer]}, epsg=epsg)
+                _wev_qt.open_environment_view_qt(self, model, theme=self.theme, focus=entry.title)
             except Exception as exc:  # noqa: BLE001
-                QMessageBox.warning(self, "无法打开地图视图", f"二维覆盖视图不可用：{exc}")
-                return
-            nature_key = "terrain" if entry.nature == 1 else "roughness"
-            layer = {
-                "id": entry.id,
-                "title": entry.title,
-                "kind": entry.kind,
-                "epsg": entry.epsg,
-                "bounds_wgs84": entry.bounds_wgs84,
-                "footprint_wgs84": entry.footprint_wgs84,
-                "registered": True,
-                "source": "db",
-            }
-            summary = dict(self._project_params or {})
-            if "domain" not in summary and entry.bounds_wgs84 and not summary.get("center_lon"):
-                b = entry.bounds_wgs84
-                summary["center_lon"] = (b[0] + b[2]) / 2.0
-                summary["center_lat"] = (b[1] + b[3]) / 2.0
-                summary["radius_km"] = summary.get("radius_km") or 10.0
-            epsg = int(summary.get("epsg") or entry.epsg or 4326)
-            model = _wev.build_environment_view(summary, {nature_key: [layer]}, epsg=epsg)
-            _wev_qt.open_environment_view_qt(self, model, theme=self.theme, focus=entry.title)
+                logger.exception("LibraryCatalogWidget._on_open_geo_2d_view failed")
+                self._status_lbl.setText(f"打开二维视图异常: {exc}")
 
         def _on_check_ref_clicked(self) -> None:
-            entry = self._selected_entry()
-            if entry is None:
-                QMessageBox.information(self, "提示", "请先在左侧选择一条记录。")
-                return
-            db = str(self._db_getter() or "").strip()
-            name = getattr(entry, "name", None) or getattr(entry, "title", "")
-            refs = self._backend.check_references(db, self._active_domain, entry.id, item_name=name)
-            self._populate_refs(refs)
-            hard = [r for r in refs if r.hard]
-            soft = [r for r in refs if not r.hard]
-            msg = f"对象「{name}」共发现 {len(hard)} 条硬引用、{len(soft)} 条软匹配。"
-            self._status_lbl.setText(msg)
+            try:
+                if self._closing:
+                    return
+                entry = self._selected_entry()
+                if entry is None:
+                    QMessageBox.information(self, "提示", "请先在左侧选择一条记录。")
+                    return
+                db = str(self._db_getter() or "").strip()
+                domain = self._active_domain
+                eid = entry.id
+                name = getattr(entry, "name", None) or getattr(entry, "title", "")
+                self._action_seq += 1
+                token = self._action_seq
+                self._action_busy = True
+                self._action_is_write = False
+                self._sync_selection_buttons(True)
+                self._status_lbl.setText(f"正在查询「{name}」引用关系…")
+                self._pending_action_tokens.add(token)
+
+                def _ref_worker() -> None:
+                    try:
+                        refs = self._backend.check_references(db, domain, eid, item_name=name)
+                        self._q.put(("action_check_refs", (token, domain, eid, name, refs)))
+                    except Exception as exc:  # noqa: BLE001
+                        self._q.put(("action_error", (token, "查引用", str(exc))))
+
+                threading.Thread(target=_ref_worker, daemon=True).start()
+                if not self._timer.isActive():
+                    self._timer.start(50)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("LibraryCatalogWidget._on_check_ref_clicked failed")
+                self._action_busy = False
+                self._sync_selection_buttons(self._selected_entry() is not None)
+                self._status_lbl.setText(f"查引用异常: {exc}")
 
         def _on_edit_clicked(self) -> None:
-            entry = self._selected_entry()
-            if entry is None:
-                QMessageBox.information(self, "提示", "请先在左侧选择一条要编辑的记录。")
-                return
-            if entry.is_builtin:
-                QMessageBox.warning(self, "内置只读", "系统内置样本（AccessLevel=0）禁止修改。")
-                return
-            db = str(self._db_getter() or "").strip()
-            apply_mode = bool(self._apply_getter())
-            dlg = CatalogMetadataDialogQt(
-                self._active_domain, entry, apply_mode=apply_mode, theme=self.theme, parent=self,
-            )
-            if dlg.exec() != QDialog.DialogCode.Accepted:
-                return
-            if not self._confirm_write_gate(db):
-                return
-            updates = dlg.collect_updates()
-            res = self._backend.rename_or_update_metadata(
-                db, self._active_domain, entry.id, updates,
-                apply=apply_mode,
-                allow_prod=bool(self._allow_prod_getter()),
-                out_dir=self._out_dir_getter(),
-            )
-            if res.ok:
-                QMessageBox.information(self, "编辑完成", f"{res.message}\n审计目录：{res.plan_dir}")
-                if apply_mode:
-                    self.refresh_catalog(force_refresh=True)
-            else:
-                QMessageBox.warning(self, "编辑未执行", res.message)
+            try:
+                if self._closing:
+                    return
+                entry = self._selected_entry()
+                if entry is None:
+                    QMessageBox.information(self, "提示", "请先在左侧选择一条要编辑的记录。")
+                    return
+                if entry.is_builtin:
+                    QMessageBox.warning(self, "内置只读", "系统内置样本（AccessLevel=0）禁止修改。")
+                    return
+                db = str(self._db_getter() or "").strip()
+                domain = self._active_domain
+                eid = entry.id
+                name = getattr(entry, "name", None) or getattr(entry, "title", eid)
+                apply_mode = bool(self._apply_getter())
+                dlg = CatalogMetadataDialogQt(
+                    domain, entry, apply_mode=apply_mode, theme=self.theme, parent=self,
+                )
+                if dlg.exec() != QDialog.DialogCode.Accepted:
+                    return
+                if not self._confirm_write_gate(db):
+                    return
+                updates = dlg.collect_updates()
+                allow_prod = bool(self._allow_prod_getter())
+                out_dir = self._out_dir_getter()
 
-        def _on_delete_clicked(self) -> None:
-            entry = self._selected_entry()
-            if entry is None:
-                QMessageBox.information(self, "提示", "请先选择要删除的记录。")
-                return
-            name = getattr(entry, "name", None) or getattr(entry, "title", entry.id)
-            if entry.is_builtin:
-                QMessageBox.warning(self, "禁止删除", f"「{name}」是系统内置公共样本（AccessLevel=0），禁止删除。")
-                return
-            db = str(self._db_getter() or "").strip()
-            refs = self._backend.check_references(db, self._active_domain, entry.id, item_name=name)
+                self._action_seq += 1
+                token = self._action_seq
+                self._action_busy = True
+                self._action_is_write = True
+                self._sync_selection_buttons(True)
+                self._status_lbl.setText(f"正在提交「{name}」元数据编辑…")
+                self._pending_action_tokens.add(token)
+
+                def _edit_worker() -> None:
+                    try:
+                        res = self._backend.rename_or_update_metadata(
+                            db, domain, eid, updates,
+                            apply=apply_mode,
+                            allow_prod=allow_prod,
+                            out_dir=out_dir,
+                        )
+                        self._q.put(("edit_write_done", (token, name, apply_mode, res)))
+                    except Exception as exc:  # noqa: BLE001
+                        self._q.put(("action_error", (token, "编辑元数据", str(exc))))
+
+                threading.Thread(target=_edit_worker, daemon=True).start()
+                if not self._timer.isActive():
+                    self._timer.start(50)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("LibraryCatalogWidget._on_edit_clicked failed")
+                self._action_busy = False
+                self._action_is_write = False
+                self._sync_selection_buttons(self._selected_entry() is not None)
+                self._status_lbl.setText(f"编辑元数据异常: {exc}")
+
+        def _finish_delete_after_refs(
+            self,
+            domain: str,
+            eid: str,
+            name: str,
+            db: str,
+            apply_mode: bool,
+            refs: list[mlc.ReferenceItem],
+        ) -> None:
             self._populate_refs(refs)
             hard = [r for r in refs if r.hard]
             if hard:
                 lines = "\n".join(f"- {r.table}: {r.label}" for r in hard[:8])
+                self._status_lbl.setText(f"对象「{name}」存在 {len(hard)} 处硬引用，已拦截删除。")
                 QMessageBox.warning(
                     self, "存在引用 · 拒绝删除",
                     f"「{name}」仍被以下 {len(hard)} 处计算/站点硬引用，为防止破坏工程已强制拦截：\n\n{lines}",
                 )
                 return
 
-            apply_mode = bool(self._apply_getter())
             mode_note = "真正执行数据库 DELETE（保留 Vault 磁盘文件）" if apply_mode else "试运行 Dry-Run（仅生成删除计划与 SQL）"
             ans = QMessageBox.question(
                 self, "确认安全删除",
@@ -1589,35 +1741,95 @@ if QT_AVAILABLE:
             if not self._confirm_write_gate(db):
                 return
 
-            res = self._backend.safe_delete_item(
-                db, self._active_domain, entry.id,
-                apply=apply_mode,
-                allow_prod=bool(self._allow_prod_getter()),
-                out_dir=self._out_dir_getter(),
-            )
-            if res.ok:
-                QMessageBox.information(self, "删除处理完成", f"{res.message}\n审计目录：{res.plan_dir}")
-                if apply_mode:
-                    self.refresh_catalog(force_refresh=True)
-            else:
-                QMessageBox.warning(self, "删除被拦截", res.message)
+            allow_prod = bool(self._allow_prod_getter())
+            out_dir = self._out_dir_getter()
+            self._action_seq += 1
+            wtoken = self._action_seq
+            self._action_busy = True
+            self._action_is_write = True
+            self._sync_selection_buttons(True)
+            self._status_lbl.setText(f"正在执行安全删除「{name}」…")
+            self._pending_action_tokens.add(wtoken)
+
+            def _del_write_worker() -> None:
+                try:
+                    res = self._backend.safe_delete_item(
+                        db, domain, eid,
+                        apply=apply_mode,
+                        allow_prod=allow_prod,
+                        out_dir=out_dir,
+                    )
+                    self._q.put(("delete_write_done", (wtoken, name, apply_mode, res)))
+                except Exception as exc:  # noqa: BLE001
+                    self._q.put(("action_error", (wtoken, "安全删除", str(exc))))
+
+            threading.Thread(target=_del_write_worker, daemon=True).start()
+            if not self._timer.isActive():
+                self._timer.start(50)
+
+        def _on_delete_clicked(self) -> None:
+            try:
+                if self._closing:
+                    return
+                entry = self._selected_entry()
+                if entry is None:
+                    QMessageBox.information(self, "提示", "请先选择要删除的记录。")
+                    return
+                name = getattr(entry, "name", None) or getattr(entry, "title", entry.id)
+                if entry.is_builtin:
+                    QMessageBox.warning(self, "禁止删除", f"「{name}」是系统内置公共样本（AccessLevel=0），禁止删除。")
+                    return
+                db = str(self._db_getter() or "").strip()
+                domain = self._active_domain
+                eid = entry.id
+                apply_mode = bool(self._apply_getter())
+
+                self._action_seq += 1
+                token = self._action_seq
+                self._action_busy = True
+                self._action_is_write = False
+                self._sync_selection_buttons(True)
+                self._status_lbl.setText(f"正在查询「{name}」引用关系以确认安全删除…")
+                self._pending_action_tokens.add(token)
+
+                def _del_ref_worker() -> None:
+                    try:
+                        refs = self._backend.check_references(db, domain, eid, item_name=name)
+                        self._q.put(("delete_refs_ready", (token, domain, eid, name, db, apply_mode, refs)))
+                    except Exception as exc:  # noqa: BLE001
+                        self._q.put(("action_error", (token, "安全删除", str(exc))))
+
+                threading.Thread(target=_del_ref_worker, daemon=True).start()
+                if not self._timer.isActive():
+                    self._timer.start(50)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("LibraryCatalogWidget._on_delete_clicked failed")
+                self._action_busy = False
+                self._action_is_write = False
+                self._sync_selection_buttons(self._selected_entry() is not None)
+                self._status_lbl.setText(f"安全删除异常: {exc}")
 
         def _on_export_csv(self) -> None:
-            if self._stats is None:
-                QMessageBox.information(self, "提示", "请先点击「刷新库目录」获取统计后再导出。")
-                return
-            default_path = os.path.join(str(self._out_dir_getter() or "."), f"mup_catalog_{self._stats.db}.csv")
-            chosen, _ = QFileDialog.getSaveFileName(self, "导出资料库统计与台账 CSV", default_path, "CSV 文件 (*.csv)")
-            if not chosen:
-                return
-            saved = self._backend.export_catalog_csv(
-                chosen,
-                statistics=self._stats,
-                weather=self._weather,
-                geodata=self._geodata,
-                turbines=self._turbines,
-            )
-            QMessageBox.information(self, "导出成功", f"统计报表已保存至：\n{saved}")
+            try:
+                if self._stats is None:
+                    QMessageBox.information(self, "提示", "请先点击「刷新库目录」获取统计后再导出。")
+                    return
+                default_path = os.path.join(str(self._out_dir_getter() or "."), f"mup_catalog_{self._stats.db}.csv")
+                chosen, _ = QFileDialog.getSaveFileName(self, "导出资料库统计与台账 CSV", default_path, "CSV 文件 (*.csv)")
+                if not chosen:
+                    return
+                saved = self._backend.export_catalog_csv(
+                    chosen,
+                    statistics=self._stats,
+                    weather=self._weather,
+                    geodata=self._geodata,
+                    turbines=self._turbines,
+                )
+                self._status_lbl.setText(f"统计报表已导出至：{saved}")
+                QMessageBox.information(self, "导出成功", f"统计报表已保存至：\n{saved}")
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("LibraryCatalogWidget._on_export_csv failed")
+                self._status_lbl.setText(f"导出 CSV 异常: {exc}")
 
     class LibraryCatalogDialogQt(QDialog):
         """独立的 MUP 三大资料库管理与统计专用窗口。"""
@@ -1728,6 +1940,13 @@ if QT_AVAILABLE:
         def _sync_write_mode_controls(self) -> None:
             is_apply = bool(self._write_mode_combo.currentData())
             self._allow_prod_cb.setEnabled(is_apply)
+
+        def done(self, result: int) -> None:
+            try:
+                self.catalog._stop_background_tasks()
+            except Exception:  # noqa: BLE001
+                pass
+            super().done(result)
 
         def closeEvent(self, event) -> None:
             try:

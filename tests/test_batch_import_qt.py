@@ -853,25 +853,27 @@ class BatchWorkbenchQtTests(unittest.TestCase):
     def test_simple_panel_independent_window_buttons_and_mode_names(self):
         from _tk_support import shared_tk_root
         _tk, root = shared_tk_root()
-        app = LauncherApp(root)
-        app._switch_ui_mode("simple")
-        self.assertIn("分步与批量", app.btn_simple_mode.cget("text"))
-        self.assertIn("高级模式", app.btn_advanced_mode.cget("text"))
-        self.assertTrue(hasattr(app, "btn_simple_library_catalog"))
-        self.assertTrue(hasattr(app, "btn_simple_project_tree"))
-        with mock.patch.object(app, "open_library_catalog") as m_cat, \
-             mock.patch.object(app, "open_project_tree_inspector") as m_proj:
-            app.btn_simple_library_catalog.invoke()
-            m_cat.assert_called_once_with()
-            app.btn_simple_project_tree.invoke()
-            m_proj.assert_called_once_with()
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch("WT_Launcher.LAUNCHER_STATE_FILE", os.path.join(tmp, "launcher_state.json")):
+                app = LauncherApp(root)
+                app._switch_ui_mode("simple")
+                self.assertIn("分步与批量", app.btn_simple_mode.cget("text"))
+                self.assertIn("高级模式", app.btn_advanced_mode.cget("text"))
+                self.assertTrue(hasattr(app, "btn_simple_library_catalog"))
+                self.assertTrue(hasattr(app, "btn_simple_project_tree"))
+                with mock.patch.object(app, "open_library_catalog") as m_cat, \
+                     mock.patch.object(app, "open_project_tree_inspector") as m_proj:
+                    app.btn_simple_library_catalog.invoke()
+                    m_cat.assert_called_once_with()
+                    app.btn_simple_project_tree.invoke()
+                    m_proj.assert_called_once_with()
 
-        with mock.patch("wt_library_catalog_qt.open_library_catalog_qt") as m_qt_cat:
-            app.open_library_catalog()
-            m_qt_cat.assert_called_once()
-        with mock.patch("wt_project_tree_qt.open_project_tree_qt") as m_qt_proj:
-            app.open_project_tree_inspector()
-            m_qt_proj.assert_called_once()
+                with mock.patch("wt_library_catalog_qt.open_library_catalog_qt") as m_qt_cat:
+                    app.open_library_catalog()
+                    m_qt_cat.assert_called_once()
+                with mock.patch("wt_project_tree_qt.open_project_tree_qt") as m_qt_proj:
+                    app.open_project_tree_inspector()
+                    m_qt_proj.assert_called_once()
 
     def test_export_tab_has_overwrite_checkbox_default_off(self):
         dlg = bqt.BatchToolsWorkbenchQt(None)
@@ -940,6 +942,16 @@ class SimpleContextBarIntegrationTests(unittest.TestCase):
     def setUpClass(cls):
         from _tk_support import shared_tk_root
         cls.tk, cls.root = shared_tk_root()
+
+    def setUp(self):
+        self._tmp_state_dir = tempfile.TemporaryDirectory(prefix="wt_batch_ctx_")
+        self.addCleanup(self._tmp_state_dir.cleanup)
+        patcher = mock.patch(
+            "WT_Launcher.LAUNCHER_STATE_FILE",
+            os.path.join(self._tmp_state_dir.name, "launcher_state.json"),
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def test_simple_db_context_feeds_default_db_and_fallback_handles_no_qt(self):
         app = LauncherApp(self.root)

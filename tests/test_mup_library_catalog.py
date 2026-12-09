@@ -721,9 +721,10 @@ class TestMupLibraryCatalog(unittest.TestCase):
             self.assertEqual(len(snap2.turbines), 300)
             self.assertEqual(snap2.geodata[0].bounds_wgs84, (110.0, 30.0, 111.0, 31.0))
 
-            # 3) 库内新增一行 -> 指纹变更 -> 缓存失效并重算
+            # 3) 库内新增一行 -> 模拟超过 30s TTL 后指纹变更 -> 缓存失效并重算
             state["geo_n"] = 501
             state["max_geo_id"] = "g-500"
+            wlc.clear_fingerprint_cache()
             snap3 = mlc.load_catalog_snapshot("MUPLocalDb_verify")
             self.assertFalse(snap3.from_cache)
             self.assertEqual(state["full_scan_calls"], 2)
@@ -789,6 +790,7 @@ class TestMupLibraryCatalog(unittest.TestCase):
             self.assertEqual(state["read_calls"], 1)
 
             state["cases"] = 11
+            wlc.clear_fingerprint_cache()
             r3, hit3 = wlc.read_project_tree_cached("MUPLocalDb_verify")
             self.assertTrue(r3.ok)
             self.assertFalse(hit3)

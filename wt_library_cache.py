@@ -649,39 +649,22 @@ def invalidate_project_tree_cache(db: str) -> bool:
     return _invalidate_file(project_tree_cache_path(db_name))
 
 
-def read_project_tree_cached_ex(
+def read_project_tree_cached(
     db: str,
     *,
     use_cache: bool = True,
     force_refresh: bool = False,
-    stale_ok: bool = False,
-) -> tuple[mw.ImportResult, bool, bool]:
-    """带本地缓存与 stale-while-revalidate 语义的 ``mpr.read_project_tree`` 包装。
+) -> tuple[mw.ImportResult, bool]:
+    """带本地缓存层的 ``mpr.read_project_tree`` 包装（不改原解析语义）。
 
-    返回 ``(ImportResult, from_cache, stale)``。
+    返回 ``(ImportResult, from_cache)``；正常读取复用 30s TTL，仅显式 ``force_refresh=True`` 时绕过。
     """
     import mup_project_readback as mpr
 
     db_name = _text(db)
-    if stale_ok and use_cache and not force_refresh and db_name:
-        any_cached = load_project_tree_cache_any(db_name)
-        if any_cached is not None:
-            fp = probe_project_tree_fingerprint(db_name)
-            is_stale = (fp is None) or (any_cached.get("tables") != fp)
-            return (
-                mw.ImportResult(
-                    True,
-                    mw.ImportCode.OK,
-                    "工程站点树已命中本地缓存" + ("（待校验/需更新）" if is_stale else ""),
-                    data=any_cached["tree"],
-                ),
-                True,
-                is_stale,
-            )
-
     fp = (
-        probe_project_tree_fingerprint(db_name, ttl_seconds=0.0, force_refresh=force_refresh)
-        if (use_cache and db_name)
+        probe_project_tree_fingerprint(db_name)
+        if (use_cache and not force_refresh and db_name)
         else None
     )
     if use_cache and not force_refresh and fp is not None:
@@ -695,31 +678,11 @@ def read_project_tree_cached_ex(
                     data=cached,
                 ),
                 True,
-                False,
             )
     res = mpr.read_project_tree(db_name)
     if use_cache and res.ok and isinstance(res.data, dict) and not res.data.get("partial"):
         if fp is None or force_refresh:
-            fp = probe_project_tree_fingerprint(db_name, ttl_seconds=0.0, force_refresh=True)
+            fp = probe_project_tree_fingerprint(db_name, force_refresh=True)
         if fp is not None:
             save_project_tree_cache(db_name, fingerprint=fp, tree_data=res.data)
-    return res, False, False
-
-
-def read_project_tree_cached(
-    db: str,
-    *,
-    use_cache: bool = True,
-    force_refresh: bool = False,
-) -> tuple[mw.ImportResult, bool]:
-    """带本地缓存层的 ``mpr.read_project_tree`` 包装（不改原解析语义）。
-
-    返回 ``(ImportResult, from_cache)``。
-    """
-    res, from_cache, _stale = read_project_tree_cached_ex(
-        db,
-        use_cache=use_cache,
-        force_refresh=force_refresh,
-        stale_ok=False,
-    )
-    return res, from_cache
+    return res, False

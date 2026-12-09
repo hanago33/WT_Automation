@@ -687,25 +687,19 @@ class BatchToolsWorkbenchQt(QDialog):
                  initial_tab: int = 0,
                  initial_gis_nature: str = "terrain",
                  default_db: str = "",
-                 db_candidates: Optional[list[str]] = None,
                  default_vault: str = "",
-                 vault_candidates: Optional[list[str]] = None,
                  work_dir: str = "",
                  project_params: Optional[dict] = None,
-                 db_checker: Optional[Callable[[str, bool], dict]] = None,
                  prod_checker: Optional[Callable[[str], bool]] = None,
                  prod_confirmer: Optional[Callable[[str], bool]] = None,
-                 vault_suggester: Optional[Callable[[str], str]] = None,
                  theme: Optional[dict] = None) -> None:
         _qt_theme.ensure_qapplication()
         super().__init__(_qt_theme.qt_parent_or_none(parent))
         self.theme = dict(theme or {})
         self.work_dir = str(work_dir or "").strip()
         self.project_params = dict(project_params or {})
-        self._db_checker = db_checker
         self._prod_checker = prod_checker
         self._prod_confirmer = prod_confirmer
-        self._vault_suggester = vault_suggester
         self._initial_gis_nature = initial_gis_nature
 
         self._target_db = str(default_db or "").strip()
@@ -737,8 +731,7 @@ class BatchToolsWorkbenchQt(QDialog):
         root.setSpacing(10)
 
         # 顶部标题与共享目标上下文卡
-        root.addWidget(self._build_context_card(
-            default_db, db_candidates or [], default_vault, vault_candidates))
+        root.addWidget(self._build_context_card())
 
         # 4 个专注批处理页签
         self._tabs = QTabWidget(self)
@@ -755,13 +748,7 @@ class BatchToolsWorkbenchQt(QDialog):
         QShortcut(QKeySequence(Qt.Key.Key_Escape), self, activated=self._on_close_clicked)
 
     # ── 上下文卡片 ──
-    def _build_context_card(
-        self,
-        default_db: str,
-        candidates: list[str],
-        default_vault: str,
-        vault_candidates: Optional[list[str]] = None,
-    ) -> QFrame:
+    def _build_context_card(self) -> QFrame:
         card = QFrame(self)
         card.setProperty("role", "card")
         lay = QVBoxLayout(card)
@@ -1347,7 +1334,7 @@ class BatchToolsWorkbenchQt(QDialog):
 
         if tab_idx != self.TAB_EXPORT:
             if not db:
-                QMessageBox.warning(self, "缺少目标库", "请先在顶部填写目标库名。")
+                QMessageBox.warning(self, "缺少目标库", "请先在「分步与批量」或「项目构建」顶部切换目标库。")
                 return
             is_prod = bool(self._prod_checker(db)) if self._prod_checker else False
             if apply_flag and is_prod:

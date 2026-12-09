@@ -210,7 +210,7 @@ class CatalogStatistics:
 
 @dataclasses.dataclass
 class CatalogSnapshot:
-    """三大资料库目录与统计概览快照（支持本地缓存与 stale 标记）。"""
+    """三大资料库目录与统计概览快照（支持本地缓存标记）。"""
 
     db: str
     weather: list[WeatherCatalogEntry] = dataclasses.field(default_factory=list)
@@ -218,7 +218,6 @@ class CatalogSnapshot:
     turbines: list[TurbineCatalogEntry] = dataclasses.field(default_factory=list)
     statistics: CatalogStatistics = dataclasses.field(default_factory=lambda: CatalogStatistics(db=""))
     from_cache: bool = False
-    stale: bool = False
 
 
 @dataclasses.dataclass
@@ -1000,43 +999,22 @@ def load_catalog_snapshot(
     include_orphan_files: bool = False,
     include_refs: bool = True,
     force_refresh: bool = False,
-    stale_ok: bool = False,
 ) -> CatalogSnapshot:
-    """加载三大资料库目录与统计快照（支持本地缓存校验 / stale-while-revalidate + 3 路并发扫描）。
+    """加载三大资料库目录与统计快照（支持本地缓存校验 + 3 路并发扫描）。
 
-    - ``stale_ok=True`` 且存在本地缓存时可先行返回 ``CatalogSnapshot(..., from_cache=True, stale=...)``；
-    - ``use_cache=True`` 且指纹匹配时直接返回缓存，跳过全量聚合；
-    - 缓存未命中或 ``force_refresh=True`` 时在 ``ThreadPoolExecutor(max_workers=3)``
-      中并行执行气象 / 地理 / 机型目录扫描（``mup_sql.run_sql`` 每次独立子进程连接）；
+    - ``use_cache=True`` 且指纹匹配时直接返回缓存（复用 30s TTL），跳过全量聚合；
+    - 缓存未命中或 ``force_refresh=True`` 时绕过指纹 TTL，在
+      ``ThreadPoolExecutor(max_workers=3)`` 中并行执行气象 / 地理 / 机型目录扫描
+      （``mup_sql.run_sql`` 每次独立子进程连接）；
     - ``include_orphan_files`` 默认 ``False``，不阻塞首屏。
     """
     db_name = _text(db)
     if not db_name:
         raise ValueError("目标库不能为空")
 
-    if stale_ok and use_cache and include_refs and not force_refresh:
-        any_cached = wlc.load_catalog_cache_any(db_name)
-        if any_cached is not None:
-            fp_ttl = wlc.probe_catalog_fingerprint(db_name)
-            is_stale = (fp_ttl is None) or (any_cached.get("tables") != fp_ttl)
-            stats = any_cached["statistics"]
-            if not is_stale and include_orphan_files and stats.orphan_file_count is None:
-                stats.orphan_file_count = _count_orphan_files(db_name)
-                if stats.orphan_file_count is not None:
-                    wlc.update_catalog_cache_orphan_count(db_name, stats.orphan_file_count)
-            return CatalogSnapshot(
-                db=db_name,
-                weather=any_cached["weather"],
-                geodata=any_cached["geodata"],
-                turbines=any_cached["turbines"],
-                statistics=stats,
-                from_cache=True,
-                stale=is_stale,
-            )
-
     fp = (
-        wlc.probe_catalog_fingerprint(db_name, ttl_seconds=0.0, force_refresh=force_refresh)
-        if (use_cache and include_refs)
+        wlc.probe_catalog_fingerprint(db_name)
+        if (use_cache and include_refs and not force_refresh)
         else None
     )
     if use_cache and include_refs and not force_refresh and fp is not None:
@@ -1054,7 +1032,6 @@ def load_catalog_snapshot(
                 turbines=cached["turbines"],
                 statistics=stats,
                 from_cache=True,
-                stale=False,
             )
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
@@ -1075,7 +1052,7 @@ def load_catalog_snapshot(
 
     if use_cache and include_refs:
         if fp is None or force_refresh:
-            fp = wlc.probe_catalog_fingerprint(db_name, ttl_seconds=0.0, force_refresh=True)
+            fp = wlc.probe_catalog_fingerprint(db_name, force_refresh=True)
         if fp is not None:
             wlc.save_catalog_cache(
                 db_name,
@@ -1093,7 +1070,6 @@ def load_catalog_snapshot(
         turbines=turbines,
         statistics=stats,
         from_cache=False,
-        stale=False,
     )
 
 

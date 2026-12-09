@@ -4199,8 +4199,9 @@ class LauncherApp:
         # 段间完成门（cfd/comprehensive）的停止信号：背景门线程轮询它提前退出
         self._simple_gate_cancel = False
         self._simple_remote_outcomes = {}
-        # 单步修复最近一次的目标库（进程内记忆）：全链/单步修过主库后，下一个
-        # 单步入口默认仍指向同一个库；不落盘（库名可能含内网机器信息）。
+        # 单步最近目标库（进程内跟随 target_db_var 同步）：当前 W63 已将全局上下文
+        # targetDb / targetVault 持久化到 launcher_state.json 以便两视图跨重启恢复；
+        # 清空 target_db_var 时同步清零本字段。
         self._datalayer_last_db = ""
         self._simple_remote_total = 0
         # 市场项目工作文件夹（自动解析键入值，仅在选择后对 Simple 环节运行生效；未指定不影响现有流程）
@@ -4219,7 +4220,6 @@ class LauncherApp:
         self._project_layer_notice = self._project_layer_notice_text(
             self._drop_invalid_project_layers(self.project_params))
         # 全局统一目标库 / Vault 上下文（「项目构建」与「分步与批量」共享同一份真相，随 state 持久化）
-        _has_saved_target_db = "targetDb" in launcher_state and bool(str(launcher_state.get("targetDb") or "").strip())
         _saved_target_db = str(launcher_state.get("targetDb") or "").strip()
         if not _saved_target_db:
             try:
@@ -4230,11 +4230,11 @@ class LauncherApp:
                 self._wizard_db_auto_value = _saved_target_db
         _saved_target_vault = str(launcher_state.get("targetVault") or "").strip()
         self._target_vault_syncing = False
+        self._target_vault_pending_reconcile = False
         self.target_db_var = tk.StringVar(value=_saved_target_db)
         self.target_vault_var = tk.StringVar(value=_saved_target_vault)
         if _saved_target_db:
             self._datalayer_last_db = _saved_target_db
-        if _saved_target_db:
             try:
                 _hint_vault = str(self._datalayer_vault_for_db(_saved_target_db) or "").strip()
             except Exception:  # noqa: BLE001
@@ -4245,11 +4245,15 @@ class LauncherApp:
                 self._wizard_vault_auto_value = _hint_vault
                 self._simple_vault_auto_active = True
                 self._simple_vault_auto_value = _hint_vault
-            elif _saved_target_vault and _hint_vault and _saved_target_vault == _hint_vault:
-                self._wizard_vault_auto_active = True
-                self._wizard_vault_auto_value = _saved_target_vault
-                self._simple_vault_auto_active = True
-                self._simple_vault_auto_value = _saved_target_vault
+            elif _saved_target_vault and _hint_vault:
+                _is_auto = _saved_target_vault == _hint_vault
+                self._wizard_vault_auto_active = _is_auto
+                self._wizard_vault_auto_value = _saved_target_vault if _is_auto else ""
+                self._simple_vault_auto_active = _is_auto
+                self._simple_vault_auto_value = _saved_target_vault if _is_auto else ""
+            elif _saved_target_vault and not _hint_vault:
+                # 若启动时 profile 尚未可用，待候选加载完成后再判定一次自动/手选归属
+                self._target_vault_pending_reconcile = True
         self.target_db_var.trace_add("write", self._target_context_changed)
         self.target_vault_var.trace_add("write", self._target_context_changed)
         # 下拉选项列表（Cp 版本 / 风机类型型号）：固定种子 + 用户自行新建/删除，持久化到 launcher_state。
@@ -9796,14 +9800,34 @@ class LauncherApp:
         except Exception:  # noqa: BLE001 —— 非模态也可用
             pass
 
+    def _reconcile_saved_vault_auto_state(self):
+        """profile 装载完成后，核定已恢复的 targetVault 是否属于当前库的自动配对值。"""
+        if not getattr(self, "_target_vault_pending_reconcile", False):
+            return
+        if not getattr(self, "_wizard_profiles_cache", None):
+            return
+        self._target_vault_pending_reconcile = False
+        db_var = getattr(self, "target_db_var", None)
+        v_var = getattr(self, "target_vault_var", None)
+        if db_var is None or v_var is None:
+            return
+        db = str(db_var.get() or "").strip()
+        cur_vault = str(v_var.get() or "").strip()
+        if not db or not cur_vault:
+            return
+        hint = self._datalayer_vault_for_db(db)
+        is_auto = bool(hint) and (cur_vault == hint)
+        self._wizard_vault_auto_active = is_auto
+        self._wizard_vault_auto_value = cur_vault if is_auto else ""
+        self._simple_vault_auto_active = is_auto
+        self._simple_vault_auto_value = cur_vault if is_auto else ""
+
     def _target_context_changed(self, *_args):
         """统一目标库/Vault 上下文变更：更新内存状态并安排防抖保存（不发起 SQL 体检）。"""
         db_var = getattr(self, "target_db_var", None)
         if db_var is not None:
             try:
-                db = str(db_var.get() or "").strip()
-                if db:
-                    self._datalayer_last_db = db
+                self._datalayer_last_db = str(db_var.get() or "").strip()
             except Exception:  # noqa: BLE001
                 pass
         save = getattr(self, "_schedule_launcher_state_save", None)
@@ -9923,6 +9947,7 @@ class LauncherApp:
         except Exception:  # noqa: BLE001
             rows = []
         self._wizard_vault_rows_cache = rows
+        self._reconcile_saved_vault_auto_state()
         try:
             self.wizard_vault_combo.config(
                 values=[row["value"] for row in rows])
@@ -9967,6 +9992,7 @@ class LauncherApp:
             or getattr(self, "_simple_vault_setting", False)
         ):
             return
+        self._target_vault_pending_reconcile = False
         self._wizard_vault_auto_active = False
         self._wizard_vault_auto_value = ""
         self._simple_vault_auto_active = False
@@ -16859,6 +16885,7 @@ class LauncherApp:
         except Exception:  # noqa: BLE001
             rows = []
         self._simple_vault_rows_cache = list(rows or [])
+        self._reconcile_saved_vault_auto_state()
         values = [row["value"] for row in self._simple_vault_rows_cache if (row or {}).get("value")]
         try:
             combo.config(values=values if values else ())
@@ -16895,6 +16922,7 @@ class LauncherApp:
             or getattr(self, "_wizard_vault_setting", False)
         ):
             return
+        self._target_vault_pending_reconcile = False
         self._simple_vault_auto_active = False
         self._simple_vault_auto_value = ""
         self._wizard_vault_auto_active = False
@@ -16902,6 +16930,7 @@ class LauncherApp:
 
     def _simple_on_vault_selected(self):
         """用户从单步 Vault 下拉选中一项：只保留选中值，不反向刷新。"""
+        self._target_vault_pending_reconcile = False
         self._simple_vault_auto_active = False
         self._simple_vault_auto_value = ""
         self._wizard_vault_auto_active = False
@@ -17013,30 +17042,22 @@ class LauncherApp:
                 "showinfo", "批量工具台",
                 "批量入库/导出工作台需要 PySide6 支持（{}）；单步操作仍可继续使用。".format(exc))
             return
-        default_db, default_vault, has_var = self._resolve_canonical_target_context()
-        if has_var and not default_db:
+        default_db, default_vault, _has_var = self._resolve_canonical_target_context()
+        if not default_db:
             self._datalayer_dlg(
                 "showinfo", "批量工具台",
                 "请先在「分步与批量」或「项目构建」顶部选择目标库。")
             return
-        vault_candidates = [
-            row["value"] for row in self._simple_vault_rows()
-            if (row or {}).get("value")
-        ]
         _bqt.open_batch_tools_workbench_qt(
             getattr(self, "root", None),
             initial_tab=tab,
             initial_gis_nature=gis_nature,
             default_db=default_db,
-            db_candidates=self._simple_db_candidates(),
             default_vault=default_vault,
-            vault_candidates=vault_candidates,
             work_dir=str(getattr(self, "project_work_dir", "") or "").strip(),
             project_params=dict(getattr(self, "project_params", {}) or {}),
-            db_checker=lambda db, allow: self._wizard_db_health(db, allow_prod=allow),
             prod_checker=lambda db: self._wizard_db_is_prod(db),
             prod_confirmer=lambda db: self._datalayer_prod_prepare("批量操作", db),
-            vault_suggester=lambda db: self._datalayer_vault_for_db(db),
             theme=getattr(self, "theme", None),
         )
 
@@ -17051,15 +17072,12 @@ class LauncherApp:
                 "showinfo", "资料库管理",
                 "资料库管理界面需要 PySide6 支持（{}）。".format(exc))
             return
-        default_db, default_vault, has_var = self._resolve_canonical_target_context()
+        default_db, default_vault, _has_var = self._resolve_canonical_target_context()
         if not default_db:
-            if not has_var:
-                default_db = self._wizard_default_db(getattr(self, "project_work_dir", ""))
-            if not default_db:
-                self._datalayer_dlg(
-                    "showinfo", "资料库管理",
-                    "请先在「分步与批量」或「项目构建」顶部选择目标库。")
-                return
+            self._datalayer_dlg(
+                "showinfo", "资料库管理",
+                "请先在「分步与批量」或「项目构建」顶部选择目标库。")
+            return
         _cqt.open_library_catalog_qt(
             getattr(self, "root", None),
             default_db=default_db,
@@ -17084,8 +17102,8 @@ class LauncherApp:
                 "showinfo", "工程体检",
                 "工程体检窗口需要 PySide6 支持（{}）。".format(exc))
             return
-        default_db, default_vault, has_var = self._resolve_canonical_target_context()
-        if has_var and not default_db:
+        default_db, default_vault, _has_var = self._resolve_canonical_target_context()
+        if not default_db:
             self._datalayer_dlg(
                 "showinfo", "工程体检",
                 "请先在「分步与批量」或「项目构建」顶部选择目标库。")
@@ -17711,16 +17729,14 @@ class LauncherApp:
         return self._copy_db_default_name(kind)
 
     def _datalayer_note_target_db(self, db):
-        """记下本次目标库，供后续单步入口默认沿用（进程内，不落盘）。"""
+        """记下本次单步修复实际使用的目标库（仅更新进程内 _datalayer_last_db）。
+
+        不回填全局 canonical `target_db_var` / `simple_db_var`，避免单步动作
+        静默修改「项目构建」目标库或触发主库会话授权清理。
+        """
         text = str(db or "").strip()
         if text:
             self._datalayer_last_db = text
-            ctx_var = getattr(self, "simple_db_var", None)
-            if ctx_var is not None and not str(ctx_var.get() or "").strip():
-                try:
-                    ctx_var.set(text)
-                except Exception:  # noqa: BLE001
-                    pass
 
     def _datalayer_prod_prepare(self, label, db):
         """单步写主库的前置门：库可用性（只读探测）+ 逐次逐字输入库名确认。
@@ -17743,19 +17759,33 @@ class LauncherApp:
     def _datalayer_vault_for_db(self, db):
         """目标库 → 配对 vault（与全链「目标库→vault 自动配对」同一个裁决）。
 
-        只给建议值，不替用户决定：主库必须落进它的配对 vault（本地目录或 FTP
-        地址）；副本库拿不到建议值时沿用旧行为（用户自己选本地目录）。
+        先确保 profile 已加载后再匹配；profile 加载失败或为空时不落入无 profile 的
+        `is_main` 兜底，直接返回空建议值，避免把生产 Vault 根错配为具体 Vault。
         """
         try:
+            if not hasattr(self, "_wizard_profiles_cache") or self._wizard_profiles_cache is None:
+                import mup_profiles
+                self._wizard_profiles_cache = list(mup_profiles.effective_profiles() or [])
+            profiles = list(getattr(self, "_wizard_profiles_cache", []) or [])
+            if not profiles:
+                return ""
             prod_root = str(getattr(self, "_wizard_prod_vault_root", "") or "").strip()
             if not prod_root:
                 import mup_paths
                 prod_root = str(mup_paths.production_vault_root() or "").strip()
-            profiles = list(getattr(self, "_wizard_profiles_cache", []) or [])
+                self._wizard_prod_vault_root = prod_root
+            active_profile = self._wizard_active_profile()
+            profiles_ordered = list(profiles)
+            if active_profile:
+                name = str(active_profile.get("name") or "").strip().lower()
+                profiles_ordered = [active_profile] + [
+                    item for item in profiles_ordered
+                    if str((item or {}).get("name") or "").strip().lower() != name
+                ]
             value = wwd.vault_for_target_db(
-                db, profiles, prod_root=prod_root,
+                db, profiles_ordered, prod_root=prod_root,
                 is_main=self._wizard_db_is_prod(db),
-                active_profile=self._wizard_active_profile())
+                active_profile=active_profile)
         except Exception:  # noqa: BLE001 —— 建议值只影响输入框预填，解析失败退回手选
             return ""
         return str(value or "").strip()

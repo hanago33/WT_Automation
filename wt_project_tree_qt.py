@@ -319,6 +319,13 @@ if QT_AVAILABLE:
                 except queue.Empty:
                     break
 
+        def done(self, result: int) -> None:
+            try:
+                self.project_tree._stop_background_tasks()
+            except Exception:  # noqa: BLE001
+                pass
+            super().done(result)
+
         def closeEvent(self, event) -> None:
             self._stop_background_tasks()
             super().closeEvent(event)
@@ -826,6 +833,13 @@ if QT_AVAILABLE:
             if auto_refresh and self._target_db:
                 self.project_tree.refresh_tree()
 
+        def done(self, result: int) -> None:
+            try:
+                self.project_tree._stop_background_tasks()
+            except Exception:  # noqa: BLE001
+                pass
+            super().done(result)
+
         def closeEvent(self, event) -> None:
             try:
                 self.project_tree._stop_background_tasks()
@@ -849,12 +863,10 @@ if QT_AVAILABLE:
 
         def _on_open_export(self) -> None:
             import wt_batch_import_qt as _bqt
-            cands = [self._target_db] if self._target_db else []
             _bqt.open_batch_tools_workbench_qt(
                 self,
                 initial_tab=_bqt.BatchToolsWorkbenchQt.TAB_EXPORT,
                 default_db=self._target_db,
-                db_candidates=cands,
                 default_vault=self._default_vault,
                 work_dir=self._work_dir,
                 project_params=self._project_params,

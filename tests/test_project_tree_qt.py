@@ -148,8 +148,13 @@ class TestProjectTreeQt(unittest.TestCase):
                 "environments": [], "elements": {},
             }
 
+        import time
         with patch("wt_project_tree_qt.fetch_case_health_detail", side_effect=fake_detail):
+            t0 = time.monotonic()
             widget._tree.setCurrentItem(case1)
+            sel_elapsed = time.monotonic() - t0
+            self.assertLess(sel_elapsed, 0.05)
+            self.assertIn("读取中", widget._cfd_badge.text())
             widget._tree.setCurrentItem(case2)
             gate_c1.set()
             self._drain_widget(widget)
