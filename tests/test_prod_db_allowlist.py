@@ -156,7 +156,7 @@ def test_launch_chain_refuses_unrecognized_prod_grant(monkeypatch):
     app._wizard_set_busy.assert_called_once_with(False)
     app._datalayer_dlg.assert_called_once()
     kind, title, message = app._datalayer_dlg.call_args.args[:3]
-    assert (kind, title) == ("showerror", "全链构建")
+    assert (kind, title) == ("showerror", "项目构建")
     assert "SOME_UNKNOWN_DB" in message
     assert "未被识别为主库" in message
     assert "prodDbNames" in message

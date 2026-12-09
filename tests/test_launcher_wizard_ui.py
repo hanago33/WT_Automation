@@ -331,7 +331,7 @@ class WizardPanelHarness(unittest.TestCase):
             "rollback_summary": None,
         }
         text = self.app._wizard_plain_summary(0, report)
-        self.assertIn("全链构建完成", text)
+        self.assertIn("项目构建完成", text)
         self.assertIn("MUPLocalDb_demo_verify", text)
         self.assertIn("DEMO", text)
         self.assertIn("MUP", text)
@@ -354,7 +354,7 @@ class WizardPanelHarness(unittest.TestCase):
             "stopped": None,
         }
         text = self.app._wizard_plain_summary(3, report)
-        self.assertIn("全链构建没有完成", text)
+        self.assertIn("项目构建没有完成", text)
         self.assertIn("元素", text)
         self.assertIn("找不到站点 DEMO", text)
         self.assertIn("自动回滚", text)
@@ -442,7 +442,7 @@ class WizardPanelHarness(unittest.TestCase):
             "warnings": [],
         }
         text = self.app._wizard_plain_summary(0, report)
-        self.assertIn("全链构建完成", text)
+        self.assertIn("项目构建完成", text)
         self.assertIn("不会出现新站点", text)
         self.assertNotIn("现在在 MUP 里可见", text)
 
@@ -4189,7 +4189,7 @@ class TestWizardP0Enhancements(unittest.TestCase):
         self.assertEqual(self.app.wizard_fail_reason_card.winfo_manager(), "pack")
         self.assertIn("CFD 对象", self.app.wizard_fail_stage_label.cget("text"))
         self.assertIn("CFD 错误", self.app.wizard_fail_reason_label.cget("text"))
-        self.assertIn("单步与批处理修复", self.app.wizard_fail_next_label.cget("text"))
+        self.assertIn("分步修复", self.app.wizard_fail_next_label.cget("text"))
 
         # 点击「到分步执行修复」
         self.app._wizard_goto_fix()
@@ -4249,9 +4249,11 @@ class TestWizardP0Enhancements(unittest.TestCase):
                          tk.NORMAL)
 
     def test_wizard_mat_card_and_sub_actions_structure(self):
-        # 验证次级操作行存在并包含三个按钮
+        # 验证主操作行与抽屉次级操作行结构
+        self.assertIsInstance(self.app.wizard_action_row, tk.Frame)
+        self.assertIn(self.app.btn_wizard_preview, self.app.wizard_action_row.winfo_children())
+        self.assertIn(self.app.btn_wizard_env, self.app.wizard_action_row.winfo_children())
         self.assertIsInstance(self.app.wizard_sub_actions_frame, tk.Frame)
-        self.assertIn(self.app.btn_wizard_preview, self.app.wizard_sub_actions_frame.winfo_children())
         self.assertIn(self.app.btn_wizard_reparse, self.app.wizard_sub_actions_frame.winfo_children())
         self.assertIn(self.app.btn_wizard_clear, self.app.wizard_sub_actions_frame.winfo_children())
 
@@ -4280,7 +4282,7 @@ class TestWizardP0Enhancements(unittest.TestCase):
         self.assertIn("DEM_test.tif", self.app.wizard_mat_terrain_var.get())
         self.assertIn("3 台", self.app.wizard_mat_turbines_var.get())
         self.assertIn("2 座", self.app.wizard_mat_masts_var.get())
-        self.assertIn("在“项目参数预览”里查看", self.app.wizard_mat_coverage_var.get())
+        self.assertIn("在“项目参数设置”里查看", self.app.wizard_mat_coverage_var.get())
 
     def test_danger_confirm_dialog_input_validation(self):
         from wt_wizard_dialogs import DangerConfirmDialog

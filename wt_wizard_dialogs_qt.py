@@ -256,7 +256,7 @@ class ExcelChainAskDialogQt(QDialog):
         self._validator = validator
         self.result_values: Optional[dict] = None
 
-        self.setWindowTitle("⚡ 全链构建（高级参数：项目文件夹 → 工作簿 → 全链）")
+        self.setWindowTitle("⚡ 项目构建（详细参数：项目文件夹 → 工作簿 → 全链）")
         self.resize(820, 520)
         self.setMinimumSize(700, 460)
         self.setStyleSheet(_qt_theme.build_light_dialog_stylesheet(theme))
@@ -339,7 +339,7 @@ class ExcelChainAskDialogQt(QDialog):
         self._row += 1
 
         self._allow_prod_cb = QCheckBox(
-            "允许写入主库（与「全链构建」同一门禁：开始前逐字输入库名确认；副本库不需要勾选）",
+            "允许写入主库（与「项目构建」同一门禁：开始前逐字输入库名确认；副本库不需要勾选）",
             card)
         self._allow_prod_cb.setChecked(bool(self._defaults.get("allow_prod", False)))
         grid.addWidget(self._allow_prod_cb, self._row, 1, 1, 2)
@@ -359,7 +359,7 @@ class ExcelChainAskDialogQt(QDialog):
         btn_cancel.clicked.connect(self.reject)
         btn_row.addWidget(btn_cancel)
 
-        btn_ok = QPushButton("开始全链构建", self)
+        btn_ok = QPushButton("开始构建", self)
         btn_ok.setProperty("role", "primary")
         btn_ok.clicked.connect(self._on_confirm)
         btn_row.addWidget(btn_ok)
@@ -420,7 +420,7 @@ class ExcelChainAskDialogQt(QDialog):
         if self._validator is not None:
             err = self._validator(raw)
             if err:
-                QMessageBox.critical(self, "全链构建（高级参数）", str(err))
+                QMessageBox.critical(self, "项目构建（详细参数）", str(err))
                 return
         self.result_values = raw
         self.accept()
