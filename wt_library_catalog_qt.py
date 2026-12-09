@@ -816,13 +816,6 @@ if QT_AVAILABLE:
                 except queue.Empty:
                     break
 
-        def done(self, result: int) -> None:
-            try:
-                self.catalog._stop_background_tasks()
-            except Exception:  # noqa: BLE001
-                pass
-            super().done(result)
-
         def closeEvent(self, event) -> None:
             self._stop_background_tasks()
             super().closeEvent(event)
