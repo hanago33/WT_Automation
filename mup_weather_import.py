@@ -427,17 +427,39 @@ def _decode_console(data: bytes) -> str:
     return mup_sql.decode_console(data)
 
 
+def _parse_query_rows(out: str) -> list[list[str]]:
+    """按 sqlcmd 管道输出口径解析文本行：去空行、按 `|` 切分并去除首尾空白。"""
+    rows: list[list[str]] = []
+    for line in (out or "").splitlines():
+        if line.strip():
+            rows.append([p.strip() for p in line.split("|")])
+    return rows
+
+
 def _query_rows(db: str, sql: str, timeout: int = 120,
                 var_width: Optional[int] = None) -> list[list[str]]:
     ok, out, err = _run_sql(db, "SET NOCOUNT ON;\n" + sql, timeout=timeout,
                             var_width=var_width, read_only=True)
     if not ok:
         raise RuntimeError(err or out or "sqlcmd failed")
-    rows = []
-    for line in out.splitlines():
-        if line.strip():
-            rows.append([p.strip() for p in line.split("|")])
-    return rows
+    return _parse_query_rows(out)
+
+
+def _query_rows_many(
+    db: str,
+    statements: list[str],
+    timeout: int = 120,
+    var_width: Optional[int] = None,
+) -> list[list[list[str]]]:
+    """一次子进程执行多条只读 SQL 并逐条解析为行列表；失败沿用 `_query_rows` 口径抛 RuntimeError。"""
+    stmts = [str(s) for s in statements]
+    if not stmts:
+        return []
+    ok, outs, err = mup_sql.run_sql_many(db, stmts, timeout=timeout, var_width=var_width)
+    if not ok:
+        detail = err or next((o for o in reversed(outs) if str(o or "").strip()), "") or "sqlcmd failed"
+        raise RuntimeError(detail)
+    return [_parse_query_rows(o) for o in outs]
 
 
 def read_sized_rows(db: str, sql: str, var_width: int, timeout: int = 600) -> list[list[str]]:

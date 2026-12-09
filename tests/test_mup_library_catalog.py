@@ -14,9 +14,14 @@ from unittest.mock import patch
 import mup_dataset as mds
 import mup_environment_library as mel
 import mup_library_catalog as mlc
+import mup_sql
 import mup_turbine_library as mtl
 import mup_weather_import as mw
 import wt_library_cache as wlc
+
+
+def _rows_to_pipe(rows: list[list[str]]) -> str:
+    return "\n".join("|".join(r) for r in rows)
 
 
 class TestMupLibraryCatalog(unittest.TestCase):
@@ -26,27 +31,38 @@ class TestMupLibraryCatalog(unittest.TestCase):
 
     def test_weather_catalog_and_detail(self) -> None:
         seen_sqls: list[str] = []
+        batch_calls: list[list[str]] = []
+
+        def fake_run_sql_many(db, statements, timeout=120, var_width=None):
+            batch_calls.append(list(statements))
+            outs = []
+            for sql in statements:
+                if "FROM dbo.Climatologies c LEFT JOIN dbo.Identities" in sql:
+                    outs.append(_rows_to_pipe([
+                        ["c1", "Mast_A", "MTDClimatologyMast", "测风塔A", "31.2", "121.4", "150.0",
+                         "2024-01-01 00:00:00", "2024-12-31 00:00:00", "2025-01-01 10:00:00", "u1", "2", "1", "20251080"],
+                        ["c0", "Builtin_W", "MTDClimatologyMast", "", "0", "0", "", "", "", "", "", "0", "0", ""],
+                    ]))
+                elif "FROM dbo.ClimatologyHeights h LEFT JOIN freq_h" in sql:
+                    outs.append(_rows_to_pipe([
+                        ["c1", "100.0", "1", "1", "1", "1"],
+                        ["c1", "125.0", "1", "1", "0", "0"],
+                        ["c0", "80.0", "1", "1", "0", "0"],
+                    ]))
+                elif "WITH refs AS (" in sql and "WRAAnalysisClimatologyConfiguration" in sql:
+                    outs.append(_rows_to_pipe([["hard", "c1", "2"], ["soft", "c1", "1"]]))
+                else:
+                    outs.append("")
+            return True, outs, ""
 
         def fake_query(db, sql, timeout=120, var_width=None):
             seen_sqls.append(sql)
-            if "FROM dbo.Climatologies c LEFT JOIN dbo.Identities" in sql:
-                return [
-                    ["c1", "Mast_A", "MTDClimatologyMast", "测风塔A", "31.2", "121.4", "150.0",
-                     "2024-01-01 00:00:00", "2024-12-31 00:00:00", "2025-01-01 10:00:00", "u1", "2", "1", "20251080"],
-                    ["c0", "Builtin_W", "MTDClimatologyMast", "", "0", "0", "", "", "", "", "", "0", "0", ""],
-                ]
-            if "FROM dbo.ClimatologyHeights h LEFT JOIN freq_h" in sql:
-                return [
-                    ["c1", "100.0", "1", "1", "1", "1"],
-                    ["c1", "125.0", "1", "1", "0", "0"],
-                    ["c0", "80.0", "1", "1", "0", "0"],
-                ]
-            if "WITH refs AS (" in sql and "WRAAnalysisClimatologyConfiguration" in sql:
-                return [["hard", "c1", "2"], ["soft", "c1", "1"]]
-            if "WHERE h.Climatology_Id =" in sql:
-                return [["h1", "100.0", "MTDClimatologyHeight", "1", "1", "1", "1", "1", "0"]]
+            if "JOIN dbo.Climatologies c ON c.Id = h.Climatology_Id" in sql:
+                if "N'c_empty'" in sql:
+                    return []
+                return [["h1", "100.0", "MTDClimatologyHeight", "1", "1", "1", "1", "1", "0", "Mast_A"]]
             if "SELECT TOP 1" in sql and "FROM dbo.Climatologies" in sql:
-                return [["Mast_A"]]
+                return [["Mast_Empty"]]
             if "LEFT JOIN dbo.WRAAnalysis_ClimatologyConfiguration" in sql:
                 return [["wra1", "综合1", "SiteA"]]
             if "ReferenceClimatology_Id" in sql:
@@ -55,10 +71,13 @@ class TestMupLibraryCatalog(unittest.TestCase):
                 return [["e1", "Mast_A", "SiteA"]]
             return []
 
-        with patch("mup_weather_import._query_rows", side_effect=fake_query):
+        with patch("mup_sql.run_sql_many", side_effect=fake_run_sql_many), \
+             patch("mup_weather_import._query_rows", side_effect=fake_query):
             items = mlc.list_weather_catalog("MUPLocalDb_verify")
-            # 主查询(含Identities) + 高度CTE + 引用CTE：仅 3 次往返
-            self.assertEqual(len(seen_sqls), 3)
+            # 正常路径：1 次 run_sql_many 批量（3 条语句），不走逐条 _query_rows
+            self.assertEqual(len(batch_calls), 1)
+            self.assertEqual(len(batch_calls[0]), 3)
+            self.assertEqual(len(seen_sqls), 0)
             self.assertEqual(len(items), 2)
             c1 = items[0]
             self.assertEqual(c1.name, "Mast_A")
@@ -69,38 +88,64 @@ class TestMupLibraryCatalog(unittest.TestCase):
             self.assertEqual(c1.owner_login, "20251080")
             self.assertTrue(items[1].is_builtin)
 
+            # get_weather_detail 有高度行时：1 次集合化 CTE + JOIN Climatologies 拿名称，不再额外查 TOP 1 Name
             detail = mlc.get_weather_detail("MUPLocalDb_verify", "c1")
+            self.assertEqual(detail["name"], "Mast_A")
             self.assertEqual(len(detail["heights"]), 1)
             self.assertEqual(len(detail["references"]), 2)
             self.assertTrue(detail["references"][0].hard)
             self.assertFalse(detail["references"][1].hard)
+            self.assertFalse(any("SELECT TOP 1" in s and "FROM dbo.Climatologies" in s for s in seen_sqls))
+            detail_sql = seen_sqls[0]
+            self.assertIn("WITH stab_h AS", detail_sql)
+            self.assertIn("GROUP BY", detail_sql)
+            self.assertIn("JOIN dbo.Climatologies c ON c.Id = h.Climatology_Id", detail_sql)
+
+            # 无高度行时才补一条名称查询
+            seen_sqls.clear()
+            detail_empty = mlc.get_weather_detail("MUPLocalDb_verify", "c_empty")
+            self.assertEqual(detail_empty["heights"], [])
+            self.assertEqual(detail_empty["name"], "Mast_Empty")
+            self.assertTrue(any("SELECT TOP 1" in s and "FROM dbo.Climatologies" in s for s in seen_sqls))
 
     def test_geodata_catalog_and_statistics(self) -> None:
         fp_json = '{"type":"Polygon","coordinates":[[[110.0,30.0],[111.0,30.0],[111.0,31.0],[110.0,31.0],[110.0,30.0]]]}'
         seen_sqls: list[str] = []
+        batch_calls: list[list[str]] = []
+
+        def fake_run_sql_many(db, statements, timeout=120, var_width=None):
+            batch_calls.append(list(statements))
+            outs = []
+            for sql in statements:
+                if "FROM dbo.GeoData g LEFT JOIN dbo.Files f" in sql:
+                    outs.append(_rows_to_pipe([
+                        ["g1", "DEM_1", "1", "a.tif", "0", "4527", "MTDGeoDataFile", "f1", "",
+                         "DATAFILES\\OROGRAPHY\\a.tif", "a.tif", "MUPFile", "", "",
+                         str(2048 * 1024), fp_json, "u1", "2", "2026-01-01 00:00:00", "地形A", "20251080"],
+                        ["g2", "Rough_Builtin", "2", "", "0", "4326", "MTDGeoDataOGC", "", "s1",
+                         "", "", "", "GlobCover", "GlobCover",
+                         "0", "", "", "0", "", "全球粗糙度", ""],
+                    ]))
+                elif "WITH refs AS (" in sql and "TopographyStream_Id" in sql:
+                    outs.append(_rows_to_pipe([["stream", "s1", "1"]]))
+                else:
+                    outs.append("")
+            return True, outs, ""
 
         def fake_query(db, sql, timeout=120, var_width=None):
             seen_sqls.append(sql)
-            if "FROM dbo.GeoData g LEFT JOIN dbo.Files f" in sql:
-                return [
-                    ["g1", "DEM_1", "1", "a.tif", "0", "4527", "MTDGeoDataFile", "f1", "",
-                     "DATAFILES\\OROGRAPHY\\a.tif", "a.tif", "MUPFile", "", "",
-                     str(2048 * 1024), fp_json, "u1", "2", "2026-01-01 00:00:00", "地形A", "20251080"],
-                    ["g2", "Rough_Builtin", "2", "", "0", "4326", "MTDGeoDataOGC", "", "s1",
-                     "", "", "", "GlobCover", "GlobCover",
-                     "0", "", "", "0", "", "全球粗糙度", ""],
-                ]
-            if "WITH refs AS (" in sql and "TopographyStream_Id" in sql:
-                return [["stream", "s1", "1"]]
             if "FROM dbo.Files f" in sql:
                 return [["4"]]
             return []
 
         with patch("mup_environment_library.scan_db", side_effect=AssertionError("不应按 nature 循环调 scan_db")), \
+             patch("mup_sql.run_sql_many", side_effect=fake_run_sql_many), \
              patch("mup_weather_import._query_rows", side_effect=fake_query):
             geo = mlc.list_geodata_catalog("MUPLocalDb_verify")
-            # 单次全量 GeoData SQL + 单次合并 CTE 引用查询：仅 2 次往返
-            self.assertEqual(len(seen_sqls), 2)
+            # 正常路径：1 次 run_sql_many 批量（GeoData 主查询 + 引用 CTE）
+            self.assertEqual(len(batch_calls), 1)
+            self.assertEqual(len(batch_calls[0]), 2)
+            self.assertEqual(len(seen_sqls), 0)
             self.assertEqual(len(geo), 2)
             self.assertEqual(geo[0].ref_count, 0)
             self.assertEqual(geo[0].owner_login, "20251080")
@@ -795,6 +840,130 @@ class TestMupLibraryCatalog(unittest.TestCase):
             self.assertTrue(r3.ok)
             self.assertFalse(hit3)
             self.assertEqual(state["read_calls"], 2)
+
+    def test_query_rows_many_parsing_and_error(self) -> None:
+        with patch("mup_sql.run_sql_many", return_value=(True, [" a | b \n\n c | d ", "  1 | 2  "], "")):
+            res = mw._query_rows_many("MUPLocalDb_verify", ["SELECT 1;", "SELECT 2;"])
+        self.assertEqual(res, [[["a", "b"], ["c", "d"]], [["1", "2"]]])
+
+        with patch("mup_sql.run_sql_many", return_value=(False, ["", ""], "Msg 208 Invalid object")):
+            with self.assertRaises(RuntimeError) as ctx:
+                mw._query_rows_many("MUPLocalDb_verify", ["SELECT 1;", "SELECT 2;"])
+            self.assertIn("Msg 208", str(ctx.exception))
+
+    def test_cold_scan_batch_paths_and_fallback(self) -> None:
+        batch_calls: list[tuple[str, int]] = []
+
+        def fake_run_sql_many(db, statements, timeout=120, var_width=None):
+            outs = []
+            domain_tag = "unknown"
+            for sql in statements:
+                if "FROM dbo.Climatologies c LEFT JOIN dbo.Identities" in sql:
+                    domain_tag = "weather"
+                    outs.append(_rows_to_pipe([
+                        ["c1", "Mast_1", "MTDClimatologyMast", "", "31.0", "121.0", "100.0",
+                         "2025-01-01", "2025-06-01", "2025-06-02", "u1", "2", "0", "user1"],
+                    ]))
+                elif "FROM dbo.ClimatologyHeights h" in sql:
+                    outs.append(_rows_to_pipe([["c1", "100.0", "1", "1", "0", "0"]]))
+                elif "WRAAnalysisClimatologyConfiguration" in sql:
+                    outs.append(_rows_to_pipe([["hard", "c1", "3"]]))
+                elif "FROM dbo.GeoData g" in sql:
+                    domain_tag = "geodata"
+                    outs.append(_rows_to_pipe([
+                        ["g1", "DEM_1", "1", "a.tif", "0", "4527", "MTDGeoDataFile", "f1", "",
+                         "a.tif", "a.tif", "MUPFile", "", "", "1024", "", "u1", "2", "", "", "user1"],
+                    ]))
+                elif "TopographyStream_Id" in sql:
+                    outs.append(_rows_to_pipe([["file", "f1", "2"]]))
+                elif "FROM dbo.WTType t" in sql:
+                    domain_tag = "turbine"
+                    outs.append(_rows_to_pipe([
+                        ["t1", "CN", "u1", "2", "2025-01-01", "hc1", "3.0", "25.0", "11.0", "user1"],
+                    ]))
+                elif "FROM dbo.WTTypeHub" in sql:
+                    outs.append(_rows_to_pipe([["hc1", "120.0"]]))
+                elif "FROM dbo.WRAWTType" in sql:
+                    outs.append(_rows_to_pipe([["t1", "4"]]))
+                else:
+                    outs.append("")
+            batch_calls.append((domain_tag, len(statements)))
+            return True, outs, ""
+
+        fake_turb_scan = mw.ImportResult(
+            True, mw.ImportCode.OK, "ok",
+            data={"entries": [mtl.TurbineEntry(id="t1", name="WT5000", turbine_model="M5")]},
+        )
+
+        # 1) 正常路径：每个域恰好 1 次 run_sql_many 批量（weather 3 条、geodata 2 条、turbine 3 条）
+        with patch("mup_sql.run_sql_many", side_effect=fake_run_sql_many), \
+             patch("mup_turbine_library.scan", return_value=fake_turb_scan):
+            snap = mlc.load_catalog_snapshot("MUPLocalDb_verify", use_cache=False)
+        self.assertEqual(sorted(batch_calls), [("geodata", 2), ("turbine", 3), ("weather", 3)])
+        self.assertEqual(snap.weather[0].ref_count, 3)
+        self.assertEqual(snap.geodata[0].ref_count, 2)
+        self.assertEqual(snap.turbines[0].ref_count, 4)
+        self.assertEqual(snap.turbines[0].hub_heights, [120.0])
+
+        # 2) 批量失败回退逐条，且引用计数失败时容忍为空映射（不炸掉目录）
+        def fallback_query(db, sql, timeout=120, var_width=None):
+            if "FROM dbo.Climatologies c LEFT JOIN dbo.Identities" in sql:
+                return [["c1", "Mast_1", "MTDClimatologyMast", "", "31.0", "121.0", "100.0",
+                         "", "", "", "u1", "2", "0", "user1"]]
+            if "FROM dbo.ClimatologyHeights h LEFT JOIN freq_h" in sql:
+                return [["c1", "100.0", "1", "1", "0", "0"]]
+            if "FROM dbo.GeoData g LEFT JOIN dbo.Files f" in sql:
+                return [["g1", "DEM_1", "1", "a.tif", "0", "4527", "MTDGeoDataFile", "f1", "",
+                         "a.tif", "a.tif", "MUPFile", "", "", "1024", "", "u1", "2", "", "", "user1"]]
+            if "FROM dbo.WTType t" in sql:
+                return [["t1", "CN", "u1", "2", "2025-01-01", "hc1", "3.0", "25.0", "11.0", "user1"]]
+            if "FROM dbo.WTTypeHub" in sql:
+                return [["hc1", "140.0"]]
+            if "WITH refs AS (" in sql:
+                raise RuntimeError("refs query failed")
+            return []
+
+        with patch("mup_sql.run_sql_many", return_value=(False, [], "batch down")), \
+             patch("mup_weather_import._query_rows", side_effect=fallback_query), \
+             patch("mup_turbine_library.scan", return_value=fake_turb_scan):
+            w = mlc.list_weather_catalog("MUPLocalDb_verify")
+            g = mlc.list_geodata_catalog("MUPLocalDb_verify")
+            t = mlc.list_turbine_catalog("MUPLocalDb_verify")
+        self.assertEqual(len(w), 1)
+        self.assertEqual(w[0].ref_count, 0)
+        self.assertEqual(w[0].soft_ref_count, 0)
+        self.assertEqual(len(g), 1)
+        self.assertEqual(g[0].ref_count, 0)
+        self.assertEqual(len(t), 1)
+        self.assertEqual(t[0].ref_count, 0)
+        self.assertEqual(t[0].hub_heights, [140.0])
+
+        # 3) 批量失败回退后，气象/地理主查询失败仍致命抛异常
+        with patch("mup_sql.run_sql_many", return_value=(False, [], "batch down")), \
+             patch("mup_weather_import._query_rows", side_effect=RuntimeError("main down")):
+            with self.assertRaises(RuntimeError):
+                mlc.list_weather_catalog("MUPLocalDb_verify")
+            with self.assertRaises(mel.LibraryError):
+                mlc.list_geodata_catalog("MUPLocalDb_verify")
+
+    def test_load_catalog_snapshot_progress_callback(self) -> None:
+        events: list[str] = []
+        with patch("mup_library_catalog.list_weather_catalog", return_value=[]), \
+             patch("mup_library_catalog.list_geodata_catalog", return_value=[]), \
+             patch("mup_library_catalog.list_turbine_catalog", return_value=[]):
+            snap = mlc.load_catalog_snapshot(
+                "MUPLocalDb_verify",
+                use_cache=False,
+                progress=events.append,
+            )
+        self.assertFalse(snap.from_cache)
+        self.assertEqual(len(events), 3)
+        joined = "\n".join(events)
+        self.assertIn("气象", joined)
+        self.assertIn("地理信息", joined)
+        self.assertIn("风机机型", joined)
+        self.assertIn("(1/3)".replace("(", "（").replace(")", "）"), joined)
+        self.assertIn("3/3", joined)
 
 
 if __name__ == "__main__":

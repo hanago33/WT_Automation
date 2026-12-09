@@ -46,8 +46,30 @@ class TestLibraryCachePerformanceAndStale(unittest.TestCase):
         self.assertIn("sys.partitions", tree_sql)
         self.assertNotIn("COUNT(*)", tree_sql.upper())
 
+    def test_default_ttl_is_at_least_300s_and_expires_after_ttl(self) -> None:
+        self.assertGreaterEqual(wlc.FINGERPRINT_TTL_SECONDS, 300.0)
+        seen_calls = []
+        state = {"tag": "1"}
+        now_box = [2000.0]
+
+        def fake_query(db, sql, timeout=999):
+            seen_calls.append((db, timeout))
+            return _fp_rows(wlc.CATALOG_FINGERPRINT_TABLES, version_tag=state["tag"])
+
+        with mock.patch.object(wlc.time, "monotonic", side_effect=lambda: now_box[0]):
+            fp1 = wlc.probe_catalog_fingerprint("MUPLocalDb_DefaultTTL", query_rows=fake_query)
+            now_box[0] += 120.0  # 120s < 300s 默认 TTL -> 命中缓存
+            state["tag"] = "2"
+            fp2 = wlc.probe_catalog_fingerprint("MUPLocalDb_DefaultTTL", query_rows=fake_query)
+            self.assertEqual(fp1, fp2)
+            self.assertEqual(len(seen_calls), 1)
+            now_box[0] += 200.0  # 累计 320s > 300s 默认 TTL -> 重新探测
+            fp3 = wlc.probe_catalog_fingerprint("MUPLocalDb_DefaultTTL", query_rows=fake_query)
+            self.assertEqual(len(seen_calls), 2)
+            self.assertEqual(fp3["Climatologies"]["max_id"], "id-2")
+
     def test_t4_probe_passes_bounded_timeout_coalesces_within_ttl_and_reprobes_after_expiry(self) -> None:
-        """T4: 30s TTL 内合并重复探测；超过 30s 过期后重新打库探测；invalidate 清空 TTL。"""
+        """T4: 显式 30s TTL 内合并重复探测；超过 30s 过期后重新打库探测；invalidate 清空 TTL。"""
         seen_calls = []
         state = {"tag": "1"}
         now_box = [1000.0]
@@ -57,10 +79,10 @@ class TestLibraryCachePerformanceAndStale(unittest.TestCase):
             return _fp_rows(wlc.CATALOG_FINGERPRINT_TABLES, version_tag=state["tag"])
 
         with mock.patch.object(wlc.time, "monotonic", side_effect=lambda: now_box[0]):
-            fp1 = wlc.probe_catalog_fingerprint("MUPLocalDb_TTL", query_rows=fake_query)
+            fp1 = wlc.probe_catalog_fingerprint("MUPLocalDb_TTL", query_rows=fake_query, ttl_seconds=30.0)
             now_box[0] += 10.0  # 10s < 30s TTL
             state["tag"] = "2"
-            fp2 = wlc.probe_catalog_fingerprint("MUPLocalDb_TTL", query_rows=fake_query)
+            fp2 = wlc.probe_catalog_fingerprint("MUPLocalDb_TTL", query_rows=fake_query, ttl_seconds=30.0)
             self.assertIsNotNone(fp1)
             self.assertEqual(fp1, fp2)
             self.assertEqual(len(seen_calls), 1)
@@ -68,13 +90,13 @@ class TestLibraryCachePerformanceAndStale(unittest.TestCase):
 
             # 超过 30s 后过期 -> 重新打库并拿到 tag="2" 的最新指纹
             now_box[0] += 25.0  # 累计 35s > 30s TTL
-            fp3 = wlc.probe_catalog_fingerprint("MUPLocalDb_TTL", query_rows=fake_query)
+            fp3 = wlc.probe_catalog_fingerprint("MUPLocalDb_TTL", query_rows=fake_query, ttl_seconds=30.0)
             self.assertEqual(len(seen_calls), 2)
             self.assertEqual(fp3["Climatologies"]["max_id"], "id-2")
 
             # invalidate_catalog_cache 即使在 TTL 内也强制清空缓存
             wlc.invalidate_catalog_cache("MUPLocalDb_TTL")
-            fp4 = wlc.probe_catalog_fingerprint("MUPLocalDb_TTL", query_rows=fake_query)
+            fp4 = wlc.probe_catalog_fingerprint("MUPLocalDb_TTL", query_rows=fake_query, ttl_seconds=30.0)
             self.assertEqual(len(seen_calls), 3)
             self.assertIsNotNone(fp4)
 

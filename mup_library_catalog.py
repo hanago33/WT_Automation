@@ -17,7 +17,7 @@ import dataclasses
 import datetime as dt
 import json
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import mup_dataset as mds
 import mup_environment_library as mel
@@ -328,50 +328,59 @@ def _owner_login_map(db: str) -> dict[str, str]:
 # ── 气象目录与详情（只读） ───────────────────────────────────────────────────
 
 
-def _weather_ref_counts(db: str) -> tuple[dict[str, int], dict[str, int]]:
-    """一次 CTE 聚合查询每条 Climatology 的硬引用次数与同名测风塔软引用次数。"""
+def _weather_refs_sql() -> str:
+    """生成气象硬/软引用一次聚合 CTE SQL。"""
+    return (
+        "WITH refs AS ("
+        "  SELECT 'hard' AS rkind, Climatology_Id AS cid, COUNT(*) AS cnt "
+        "  FROM dbo.WRAAnalysisClimatologyConfiguration "
+        "  WHERE Climatology_Id IS NOT NULL GROUP BY Climatology_Id "
+        "  UNION ALL "
+        "  SELECT 'hard' AS rkind, ReferenceClimatology_Id AS cid, COUNT(*) AS cnt "
+        "  FROM dbo.WRAAnalysis "
+        "  WHERE ReferenceClimatology_Id IS NOT NULL GROUP BY ReferenceClimatology_Id "
+        "  UNION ALL "
+        "  SELECT 'hard' AS rkind, ExtremeWindReference_Id AS cid, COUNT(*) AS cnt "
+        "  FROM dbo.WRAAnalysis "
+        "  WHERE ExtremeWindReference_Id IS NOT NULL GROUP BY ExtremeWindReference_Id "
+        "  UNION ALL "
+        "  SELECT 'soft' AS rkind, c.Id AS cid, COUNT(e.Id) AS cnt "
+        "  FROM dbo.Climatologies c "
+        "  JOIN dbo.Elements e ON e.Label = c.Name "
+        "  WHERE e.Discriminator LIKE '%Mast%' OR e.Discriminator LIKE '%Lidar%' "
+        "  GROUP BY c.Id"
+        ") "
+        "SELECT rkind, cid, SUM(cnt) FROM refs GROUP BY rkind, cid;"
+    )
+
+
+def _parse_weather_refs(rows: list[list[str]]) -> tuple[dict[str, int], dict[str, int]]:
+    """解析气象硬/软引用计数行。"""
     hard_counts: dict[str, int] = {}
     soft_counts: dict[str, int] = {}
-    try:
-        rows = mw._query_rows(
-            db,
-            "WITH refs AS ("
-            "  SELECT 'hard' AS rkind, Climatology_Id AS cid, COUNT(*) AS cnt "
-            "  FROM dbo.WRAAnalysisClimatologyConfiguration "
-            "  WHERE Climatology_Id IS NOT NULL GROUP BY Climatology_Id "
-            "  UNION ALL "
-            "  SELECT 'hard' AS rkind, ReferenceClimatology_Id AS cid, COUNT(*) AS cnt "
-            "  FROM dbo.WRAAnalysis "
-            "  WHERE ReferenceClimatology_Id IS NOT NULL GROUP BY ReferenceClimatology_Id "
-            "  UNION ALL "
-            "  SELECT 'hard' AS rkind, ExtremeWindReference_Id AS cid, COUNT(*) AS cnt "
-            "  FROM dbo.WRAAnalysis "
-            "  WHERE ExtremeWindReference_Id IS NOT NULL GROUP BY ExtremeWindReference_Id "
-            "  UNION ALL "
-            "  SELECT 'soft' AS rkind, c.Id AS cid, COUNT(e.Id) AS cnt "
-            "  FROM dbo.Climatologies c "
-            "  JOIN dbo.Elements e ON e.Label = c.Name "
-            "  WHERE e.Discriminator LIKE '%Mast%' OR e.Discriminator LIKE '%Lidar%' "
-            "  GROUP BY c.Id"
-            ") "
-            "SELECT rkind, cid, SUM(cnt) FROM refs GROUP BY rkind, cid;",
-        )
-        for row in rows or []:
-            if len(row) >= 3 and _text(row[1]):
-                rk = _text(row[0]).lower()
-                cid = _text(row[1])
-                cnt = _int_or(row[2], 0)
-                if rk == "soft":
-                    soft_counts[cid] = cnt
-                else:
-                    hard_counts[cid] = cnt
-    except Exception:  # noqa: BLE001
-        pass
+    for row in rows or []:
+        if len(row) >= 3 and _text(row[1]):
+            rk = _text(row[0]).lower()
+            cid = _text(row[1])
+            cnt = _int_or(row[2], 0)
+            if rk == "soft":
+                soft_counts[cid] = cnt
+            else:
+                hard_counts[cid] = cnt
     return hard_counts, soft_counts
 
 
+def _weather_ref_counts(db: str) -> tuple[dict[str, int], dict[str, int]]:
+    """一次 CTE 聚合查询每条 Climatology 的硬引用次数与同名测风塔软引用次数。"""
+    try:
+        rows = mw._query_rows(db, _weather_refs_sql())
+        return _parse_weather_refs(rows)
+    except Exception:  # noqa: BLE001
+        return {}, {}
+
+
 def list_weather_catalog(db: str, *, include_refs: bool = True) -> list[WeatherCatalogEntry]:
-    """扫描 `dbo.Climatologies` 目录并聚合高度层与矩阵完整率（只读，无 N+1）。"""
+    """扫描 `dbo.Climatologies` 目录并聚合高度层与矩阵完整率（只读，无 N+1，合批单子进程）。"""
     db_name = _text(db)
     if not db_name:
         raise ValueError("目标库不能为空")
@@ -395,7 +404,6 @@ def list_weather_catalog(db: str, *, include_refs: bool = True) -> list[WeatherC
         desc=mel.sql_text_expr("c.Summary_Description"),
         owner_login=mel.sql_text_expr("i.Login"),
     )
-    rows = mw._query_rows(db_name, sql_main) or []
     sql_heights = (
         "WITH freq_h AS ("
         "  SELECT s.ClimatologyHeight_Id AS hid, COUNT(*) AS cnt "
@@ -430,8 +438,18 @@ def list_weather_catalog(db: str, *, include_refs: bool = True) -> list[WeatherC
         "LEFT JOIN ts_h ts ON ts.hid = h.Id "
         "ORDER BY h.Climatology_Id, h.Meter;"
     )
-    h_rows = mw._query_rows(db_name, sql_heights) or []
-    hard_refs, soft_refs = _weather_ref_counts(db_name) if include_refs else ({}, {})
+    stmts = [sql_main, sql_heights] + ([_weather_refs_sql()] if include_refs else [])
+    try:
+        batch_rows = mw._query_rows_many(db_name, stmts)
+        if len(batch_rows) != len(stmts):
+            raise RuntimeError("批量返回结果集数量不符")
+        rows = batch_rows[0] or []
+        h_rows = batch_rows[1] or []
+        hard_refs, soft_refs = _parse_weather_refs(batch_rows[2]) if include_refs else ({}, {})
+    except Exception:  # noqa: BLE001 —— 批量失败回退逐条：主/高度致命，引用计数容忍为空
+        rows = mw._query_rows(db_name, sql_main) or []
+        h_rows = mw._query_rows(db_name, sql_heights) or []
+        hard_refs, soft_refs = _weather_ref_counts(db_name) if include_refs else ({}, {})
 
     h_map: dict[str, dict[str, Any]] = {}
     for row in h_rows:
@@ -492,27 +510,77 @@ def list_weather_catalog(db: str, *, include_refs: bool = True) -> list[WeatherC
 
 
 def get_weather_detail(db: str, climatology_id: str) -> dict[str, Any]:
-    """查询单个气象对象逐高度层的数据完备性矩阵及引用明细（只读）。"""
+    """查询单个气象对象逐高度层的数据完备性矩阵及引用明细（只读，集合化 CTE）。"""
     cid = _text(climatology_id)
     if not cid:
         raise ValueError("climatology_id 不能为空")
+    lit = mw._sql_literal(cid)
     sql = (
+        "WITH stab_h AS ("
+        "  SELECT s.ClimatologyHeight_Id AS hid, COUNT(*) AS cnt "
+        "  FROM dbo.ClimatologyStabilities s "
+        "  JOIN dbo.ClimatologyHeights h0 ON h0.Id = s.ClimatologyHeight_Id "
+        f"  WHERE h0.Climatology_Id = {lit} "
+        "  GROUP BY s.ClimatologyHeight_Id"
+        "), "
+        "freq_h AS ("
+        "  SELECT s.ClimatologyHeight_Id AS hid, COUNT(*) AS cnt "
+        "  FROM dbo.ClimatologyStabilities s "
+        "  JOIN dbo.ClimatologyHeights h0 ON h0.Id = s.ClimatologyHeight_Id "
+        "  JOIN dbo.ClimatologyFrequenciesContainers fc ON fc.ClimatologyStability_Id = s.Id "
+        f"  WHERE h0.Climatology_Id = {lit} AND fc.PersistedOccurrencyMatrix IS NOT NULL "
+        "  GROUP BY s.ClimatologyHeight_Id"
+        "), "
+        "ti_h AS ("
+        "  SELECT t.ClimatologyHeight_Id AS hid, COUNT(*) AS cnt "
+        "  FROM dbo.ClimatologyTurbulences t "
+        "  JOIN dbo.ClimatologyHeights h0 ON h0.Id = t.ClimatologyHeight_Id "
+        f"  WHERE h0.Climatology_Id = {lit} "
+        "  GROUP BY t.ClimatologyHeight_Id"
+        "), "
+        "tisd_h AS ("
+        "  SELECT td.ClimatologyHeight_Id AS hid, COUNT(*) AS cnt "
+        "  FROM dbo.ClimatologyTurbulenceStandardDeviations td "
+        "  JOIN dbo.ClimatologyHeights h0 ON h0.Id = td.ClimatologyHeight_Id "
+        f"  WHERE h0.Climatology_Id = {lit} "
+        "  GROUP BY td.ClimatologyHeight_Id"
+        "), "
+        "ts_h AS ("
+        "  SELECT ts.ClimatologyHeight_TimeSeries_Id AS hid, COUNT(*) AS cnt "
+        "  FROM dbo.ClimatologyTimeSeries ts "
+        "  JOIN dbo.ClimatologyHeights h0 ON h0.Id = ts.ClimatologyHeight_TimeSeries_Id "
+        f"  WHERE h0.Climatology_Id = {lit} "
+        "  GROUP BY ts.ClimatologyHeight_TimeSeries_Id"
+        "), "
+        "cts_h AS ("
+        "  SELECT ts.ClimatologyHeight_CorrectedTimeSeries_Id AS hid, COUNT(*) AS cnt "
+        "  FROM dbo.ClimatologyTimeSeries ts "
+        "  JOIN dbo.ClimatologyHeights h0 ON h0.Id = ts.ClimatologyHeight_CorrectedTimeSeries_Id "
+        f"  WHERE h0.Climatology_Id = {lit} "
+        "  GROUP BY ts.ClimatologyHeight_CorrectedTimeSeries_Id"
+        ") "
         "SELECT h.Id, h.Meter, ISNULL(h.Discriminator,''), "
-        "(SELECT COUNT(*) FROM dbo.ClimatologyStabilities s WHERE s.ClimatologyHeight_Id = h.Id), "
-        "(SELECT COUNT(*) FROM dbo.ClimatologyStabilities s "
-        " JOIN dbo.ClimatologyFrequenciesContainers fc ON fc.ClimatologyStability_Id = s.Id "
-        " WHERE s.ClimatologyHeight_Id = h.Id AND fc.PersistedOccurrencyMatrix IS NOT NULL), "
-        "(SELECT COUNT(*) FROM dbo.ClimatologyTurbulences t WHERE t.ClimatologyHeight_Id = h.Id), "
-        "(SELECT COUNT(*) FROM dbo.ClimatologyTurbulenceStandardDeviations td WHERE td.ClimatologyHeight_Id = h.Id), "
-        "(SELECT COUNT(*) FROM dbo.ClimatologyTimeSeries ts WHERE ts.ClimatologyHeight_TimeSeries_Id = h.Id), "
-        "(SELECT COUNT(*) FROM dbo.ClimatologyTimeSeries ts WHERE ts.ClimatologyHeight_CorrectedTimeSeries_Id = h.Id) "
-        f"FROM dbo.ClimatologyHeights h WHERE h.Climatology_Id = {mw._sql_literal(cid)} "
+        "ISNULL(st.cnt, 0), ISNULL(fq.cnt, 0), ISNULL(ti.cnt, 0), "
+        "ISNULL(td.cnt, 0), ISNULL(ts.cnt, 0), ISNULL(cts.cnt, 0), "
+        "{cname} "
+        "FROM dbo.ClimatologyHeights h "
+        "JOIN dbo.Climatologies c ON c.Id = h.Climatology_Id "
+        "LEFT JOIN stab_h st ON st.hid = h.Id "
+        "LEFT JOIN freq_h fq ON fq.hid = h.Id "
+        "LEFT JOIN ti_h ti ON ti.hid = h.Id "
+        "LEFT JOIN tisd_h td ON td.hid = h.Id "
+        "LEFT JOIN ts_h ts ON ts.hid = h.Id "
+        "LEFT JOIN cts_h cts ON cts.hid = h.Id "
+        f"WHERE h.Climatology_Id = {lit} "
         "ORDER BY h.Meter;"
-    )
+    ).format(cname=mel.sql_text_expr("c.Name"))
     rows = mw._query_rows(db, sql) or []
     heights: list[dict[str, Any]] = []
+    cname = ""
     for row in rows:
-        row = list(row) + [""] * (9 - len(row))
+        row = list(row) + [""] * (10 - len(row))
+        if not cname and _text(row[9]):
+            cname = _text(row[9])
         heights.append(
             {
                 "id": _text(row[0]),
@@ -526,11 +594,12 @@ def get_weather_detail(db: str, climatology_id: str) -> dict[str, Any]:
                 "corrected_ts_count": _int_or(row[8]),
             }
         )
-    name_rows = mw._query_rows(
-        db,
-        f"SELECT TOP 1 {mel.sql_text_expr('Name')} FROM dbo.Climatologies WHERE Id={mw._sql_literal(cid)};",
-    )
-    cname = _text(name_rows[0][0]) if name_rows and name_rows[0] else ""
+    if not heights:
+        name_rows = mw._query_rows(
+            db,
+            f"SELECT TOP 1 {mel.sql_text_expr('Name')} FROM dbo.Climatologies WHERE Id={lit};",
+        )
+        cname = _text(name_rows[0][0]) if name_rows and name_rows[0] else ""
     refs = check_weather_references(db, cid, climatology_name=cname)
     return {"id": cid, "name": cname, "heights": heights, "references": refs}
 
@@ -538,48 +607,57 @@ def get_weather_detail(db: str, climatology_id: str) -> dict[str, Any]:
 # ── 地理信息目录（只读，复用 mup_environment_library） ───────────────────────
 
 
-def _geodata_ref_counts(db: str) -> tuple[dict[str, int], dict[str, int]]:
-    """一次 CTE 汇总 File_Id 与 OGCStream_Id 被站点/计算表引用的次数（不含当前 GeoData 行本身）。"""
+def _geodata_refs_sql() -> str:
+    """生成地理 File_Id / OGCStream_Id 一次聚合 CTE SQL。"""
+    return (
+        "WITH refs AS ("
+        "  SELECT 'file' AS rkind, File_Id AS rid, COUNT(*) AS cnt FROM dbo.DataSource WHERE File_Id IS NOT NULL GROUP BY File_Id "
+        "  UNION ALL "
+        "  SELECT 'file' AS rkind, CorrespondenceFile_Id AS rid, COUNT(*) AS cnt FROM dbo.EnvironmentData WHERE CorrespondenceFile_Id IS NOT NULL GROUP BY CorrespondenceFile_Id "
+        "  UNION ALL "
+        "  SELECT 'file' AS rkind, FileId AS rid, COUNT(*) AS cnt FROM dbo.CFDInputFiles GROUP BY FileId "
+        "  UNION ALL "
+        "  SELECT 'file' AS rkind, FileId AS rid, COUNT(*) AS cnt FROM dbo.CFDResultFiles GROUP BY FileId "
+        "  UNION ALL "
+        "  SELECT 'file' AS rkind, FileId AS rid, COUNT(*) AS cnt FROM dbo.WRAnalysisInputFiles GROUP BY FileId "
+        "  UNION ALL "
+        "  SELECT 'file' AS rkind, FileId AS rid, COUNT(*) AS cnt FROM dbo.WRAnalysisResultFiles GROUP BY FileId "
+        "  UNION ALL "
+        "  SELECT 'file' AS rkind, File_Id AS rid, COUNT(*) AS cnt FROM dbo.OPTWTLInputFiles GROUP BY File_Id "
+        "  UNION ALL "
+        "  SELECT 'file' AS rkind, File_Id AS rid, COUNT(*) AS cnt FROM dbo.OPTWTLResultFiles GROUP BY File_Id "
+        "  UNION ALL "
+        "  SELECT 'file' AS rkind, ParentFile_Id AS rid, COUNT(*) AS cnt FROM dbo.Files WHERE ParentFile_Id IS NOT NULL GROUP BY ParentFile_Id "
+        "  UNION ALL "
+        "  SELECT 'stream' AS rkind, TopographyStream_Id AS rid, COUNT(*) AS cnt FROM dbo.DataSource WHERE TopographyStream_Id IS NOT NULL GROUP BY TopographyStream_Id"
+        ") "
+        "SELECT rkind, rid, SUM(cnt) FROM refs GROUP BY rkind, rid;"
+    )
+
+
+def _parse_geodata_refs(rows: list[list[str]]) -> tuple[dict[str, int], dict[str, int]]:
+    """解析地理引用计数行。"""
     file_refs: dict[str, int] = {}
     stream_refs: dict[str, int] = {}
-    try:
-        rows = mw._query_rows(
-            db,
-            "WITH refs AS ("
-            "  SELECT 'file' AS rkind, File_Id AS rid, COUNT(*) AS cnt FROM dbo.DataSource WHERE File_Id IS NOT NULL GROUP BY File_Id "
-            "  UNION ALL "
-            "  SELECT 'file' AS rkind, CorrespondenceFile_Id AS rid, COUNT(*) AS cnt FROM dbo.EnvironmentData WHERE CorrespondenceFile_Id IS NOT NULL GROUP BY CorrespondenceFile_Id "
-            "  UNION ALL "
-            "  SELECT 'file' AS rkind, FileId AS rid, COUNT(*) AS cnt FROM dbo.CFDInputFiles GROUP BY FileId "
-            "  UNION ALL "
-            "  SELECT 'file' AS rkind, FileId AS rid, COUNT(*) AS cnt FROM dbo.CFDResultFiles GROUP BY FileId "
-            "  UNION ALL "
-            "  SELECT 'file' AS rkind, FileId AS rid, COUNT(*) AS cnt FROM dbo.WRAnalysisInputFiles GROUP BY FileId "
-            "  UNION ALL "
-            "  SELECT 'file' AS rkind, FileId AS rid, COUNT(*) AS cnt FROM dbo.WRAnalysisResultFiles GROUP BY FileId "
-            "  UNION ALL "
-            "  SELECT 'file' AS rkind, File_Id AS rid, COUNT(*) AS cnt FROM dbo.OPTWTLInputFiles GROUP BY File_Id "
-            "  UNION ALL "
-            "  SELECT 'file' AS rkind, File_Id AS rid, COUNT(*) AS cnt FROM dbo.OPTWTLResultFiles GROUP BY File_Id "
-            "  UNION ALL "
-            "  SELECT 'file' AS rkind, ParentFile_Id AS rid, COUNT(*) AS cnt FROM dbo.Files WHERE ParentFile_Id IS NOT NULL GROUP BY ParentFile_Id "
-            "  UNION ALL "
-            "  SELECT 'stream' AS rkind, TopographyStream_Id AS rid, COUNT(*) AS cnt FROM dbo.DataSource WHERE TopographyStream_Id IS NOT NULL GROUP BY TopographyStream_Id"
-            ") "
-            "SELECT rkind, rid, SUM(cnt) FROM refs GROUP BY rkind, rid;",
-        )
-        for row in rows or []:
-            if len(row) >= 3 and _text(row[1]):
-                rk = _text(row[0]).lower()
-                rid = _text(row[1])
-                cnt = _int_or(row[2], 0)
-                if rk == "stream":
-                    stream_refs[rid] = cnt
-                else:
-                    file_refs[rid] = cnt
-    except Exception:  # noqa: BLE001
-        pass
+    for row in rows or []:
+        if len(row) >= 3 and _text(row[1]):
+            rk = _text(row[0]).lower()
+            rid = _text(row[1])
+            cnt = _int_or(row[2], 0)
+            if rk == "stream":
+                stream_refs[rid] = cnt
+            else:
+                file_refs[rid] = cnt
     return file_refs, stream_refs
+
+
+def _geodata_ref_counts(db: str) -> tuple[dict[str, int], dict[str, int]]:
+    """一次 CTE 汇总 File_Id 与 OGCStream_Id 被站点/计算表引用的次数（不含当前 GeoData 行本身）。"""
+    try:
+        rows = mw._query_rows(db, _geodata_refs_sql())
+        return _parse_geodata_refs(rows)
+    except Exception:  # noqa: BLE001
+        return {}, {}
 
 
 def list_geodata_catalog(
@@ -624,12 +702,25 @@ def list_geodata_catalog(
         desc=mel.sql_text_expr("g.Description"),
         owner_login=mel.sql_text_expr("i.Login"),
     )
-    try:
-        rows = mw._query_rows(db_name, sql) or []
-    except Exception as exc:  # noqa: BLE001
-        raise mel.LibraryError(mw.ImportCode.DB_GUARD, f"无法读取 {db_name}.dbo.GeoData: {exc}") from exc
-
-    file_refs, stream_refs = _geodata_ref_counts(db_name) if include_refs else ({}, {})
+    if include_refs:
+        try:
+            batch_rows = mw._query_rows_many(db_name, [sql, _geodata_refs_sql()])
+            if len(batch_rows) != 2:
+                raise RuntimeError("批量返回结果集数量不符")
+            rows = batch_rows[0] or []
+            file_refs, stream_refs = _parse_geodata_refs(batch_rows[1])
+        except Exception:  # noqa: BLE001 —— 批量失败回退逐条：主查询致命，引用计数容忍
+            try:
+                rows = mw._query_rows(db_name, sql) or []
+            except Exception as exc:  # noqa: BLE001
+                raise mel.LibraryError(mw.ImportCode.DB_GUARD, f"无法读取 {db_name}.dbo.GeoData: {exc}") from exc
+            file_refs, stream_refs = _geodata_ref_counts(db_name)
+    else:
+        try:
+            rows = mw._query_rows(db_name, sql) or []
+        except Exception as exc:  # noqa: BLE001
+            raise mel.LibraryError(mw.ImportCode.DB_GUARD, f"无法读取 {db_name}.dbo.GeoData: {exc}") from exc
+        file_refs, stream_refs = {}, {}
 
     grouped: dict[int, list[GeoCatalogEntry]] = {nat: [] for nat in natures}
     for row in rows:
@@ -686,8 +777,47 @@ def list_geodata_catalog(
 # ── 风机机型目录与曲线解码（只读，复用 mup_turbine_library） ────────────────
 
 
+def _parse_turbine_meta(rows: list[list[str]]) -> dict[str, dict[str, Any]]:
+    meta_map: dict[str, dict[str, Any]] = {}
+    for row in rows or []:
+        row = list(row) + [""] * (10 - len(row))
+        if _text(row[0]):
+            meta_map[_text(row[0])] = {
+                "country": _text(row[1]),
+                "owner_id": _text(row[2]),
+                "access_level": _int_or(row[3], -1),
+                "creation_date": _text(row[4]),
+                "hub_coll_id": _text(row[5]),
+                "cut_in": _float_or(row[6]),
+                "cut_out": _float_or(row[7]),
+                "rated_ws": _float_or(row[8]),
+                "owner_login": _text(row[9]),
+            }
+    return meta_map
+
+
+def _parse_turbine_hubs(rows: list[list[str]]) -> dict[str, list[float]]:
+    hubs_by_coll: dict[str, list[float]] = {}
+    for row in rows or []:
+        if len(row) >= 2 and _text(row[0]):
+            val = _float_or(row[1])
+            if val is not None:
+                lst = hubs_by_coll.setdefault(_text(row[0]), [])
+                if val not in lst:
+                    lst.append(val)
+    return hubs_by_coll
+
+
+def _parse_turbine_refs(rows: list[list[str]]) -> dict[str, int]:
+    ref_counts: dict[str, int] = {}
+    for row in rows or []:
+        if len(row) >= 2 and _text(row[0]):
+            ref_counts[_text(row[0])] = _int_or(row[1], 0)
+    return ref_counts
+
+
 def list_turbine_catalog(db: str, *, include_refs: bool = True) -> list[TurbineCatalogEntry]:
-    """扫描 `dbo.WTType` 机型库（复用 `mup_turbine_library.scan` 并补充设计/轮毂/引用统计）。"""
+    """扫描 `dbo.WTType` 机型库（复用 `mup_turbine_library.scan` 并合批补充设计/轮毂/引用统计）。"""
     db_name = _text(db)
     if not db_name:
         raise ValueError("目标库不能为空")
@@ -696,76 +826,68 @@ def list_turbine_catalog(db: str, *, include_refs: bool = True) -> list[TurbineC
         raise RuntimeError(res.message)
     base_entries: list[mtl.TurbineEntry] = list((res.data or {}).get("entries") or [])
 
+    sql_meta = (
+        "SELECT t.Id, {country}, ISNULL(t.OwnerId,''), "
+        "ISNULL(CAST(t.AccessLevel AS varchar(10)),'-1'), "
+        "ISNULL(CONVERT(varchar(19), t.CreationDate, 120),''), "
+        "ISNULL(t.WTTypeHubCollection_Id,''), d.CutInSpeed, d.CutOutSpeed, d.RatedWindSpeed, "
+        "{owner_login} "
+        "FROM dbo.WTType t "
+        "LEFT JOIN dbo.WTTypeDesign d ON d.Id = t.Design_Id "
+        "LEFT JOIN dbo.Identities i ON i.Id = t.OwnerId AND i.Discriminator = 'MUPUserObject';"
+    ).format(
+        country=mel.sql_text_expr("t.Country"),
+        owner_login=mel.sql_text_expr("i.Login"),
+    )
+    sql_hubs = (
+        "SELECT COALESCE(WTTypeHubCollection_Id, DefaultWTTypeHubCollection_Id, ''), Height "
+        "FROM dbo.WTTypeHub WHERE WTTypeHubCollection_Id IS NOT NULL "
+        "OR DefaultWTTypeHubCollection_Id IS NOT NULL ORDER BY Height;"
+    )
+    sql_refs = (
+        "WITH refs AS ("
+        "  SELECT WindTurbineTypeId AS wt_id, COUNT(*) AS cnt FROM dbo.WRAWTType "
+        "  WHERE WindTurbineTypeId IS NOT NULL GROUP BY WindTurbineTypeId "
+        "  UNION ALL "
+        "  SELECT WindTurbineTypeId AS wt_id, COUNT(*) AS cnt FROM dbo.OPTWTLWTType "
+        "  WHERE WindTurbineTypeId IS NOT NULL GROUP BY WindTurbineTypeId"
+        ") "
+        "SELECT wt_id, SUM(cnt) FROM refs GROUP BY wt_id;"
+    )
+
     meta_map: dict[str, dict[str, Any]] = {}
-    try:
-        rows = mw._query_rows(
-            db_name,
-            "SELECT t.Id, {country}, ISNULL(t.OwnerId,''), "
-            "ISNULL(CAST(t.AccessLevel AS varchar(10)),'-1'), "
-            "ISNULL(CONVERT(varchar(19), t.CreationDate, 120),''), "
-            "ISNULL(t.WTTypeHubCollection_Id,''), d.CutInSpeed, d.CutOutSpeed, d.RatedWindSpeed, "
-            "{owner_login} "
-            "FROM dbo.WTType t "
-            "LEFT JOIN dbo.WTTypeDesign d ON d.Id = t.Design_Id "
-            "LEFT JOIN dbo.Identities i ON i.Id = t.OwnerId AND i.Discriminator = 'MUPUserObject';".format(
-                country=mel.sql_text_expr("t.Country"),
-                owner_login=mel.sql_text_expr("i.Login"),
-            ),
-        )
-        for row in rows or []:
-            row = list(row) + [""] * (10 - len(row))
-            if _text(row[0]):
-                meta_map[_text(row[0])] = {
-                    "country": _text(row[1]),
-                    "owner_id": _text(row[2]),
-                    "access_level": _int_or(row[3], -1),
-                    "creation_date": _text(row[4]),
-                    "hub_coll_id": _text(row[5]),
-                    "cut_in": _float_or(row[6]),
-                    "cut_out": _float_or(row[7]),
-                    "rated_ws": _float_or(row[8]),
-                    "owner_login": _text(row[9]),
-                }
-    except Exception:  # noqa: BLE001
-        pass
-
     hubs_by_coll: dict[str, list[float]] = {}
+    ref_counts: dict[str, int] = {}
+
+    stmts = [sql_meta, sql_hubs] + ([sql_refs] if include_refs else [])
+    batch_ok = False
     try:
-        h_rows = mw._query_rows(
-            db_name,
-            "SELECT COALESCE(WTTypeHubCollection_Id, DefaultWTTypeHubCollection_Id, ''), Height "
-            "FROM dbo.WTTypeHub WHERE WTTypeHubCollection_Id IS NOT NULL "
-            "OR DefaultWTTypeHubCollection_Id IS NOT NULL ORDER BY Height;",
-        )
-        for row in h_rows or []:
-            if len(row) >= 2 and _text(row[0]):
-                val = _float_or(row[1])
-                if val is not None:
-                    lst = hubs_by_coll.setdefault(_text(row[0]), [])
-                    if val not in lst:
-                        lst.append(val)
-    except Exception:  # noqa: BLE001
+        batch_rows = mw._query_rows_many(db_name, stmts)
+        if len(batch_rows) == len(stmts):
+            meta_map = _parse_turbine_meta(batch_rows[0])
+            hubs_by_coll = _parse_turbine_hubs(batch_rows[1])
+            if include_refs:
+                ref_counts = _parse_turbine_refs(batch_rows[2])
+            batch_ok = True
+    except Exception:  # noqa: BLE001 —— 批量失败回退三个独立容忍查询
         pass
 
-    ref_counts: dict[str, int] = {}
-    if include_refs:
+    if not batch_ok:
         try:
-            r_rows = mw._query_rows(
-                db_name,
-                "WITH refs AS ("
-                "  SELECT WindTurbineTypeId AS wt_id, COUNT(*) AS cnt FROM dbo.WRAWTType "
-                "  WHERE WindTurbineTypeId IS NOT NULL GROUP BY WindTurbineTypeId "
-                "  UNION ALL "
-                "  SELECT WindTurbineTypeId AS wt_id, COUNT(*) AS cnt FROM dbo.OPTWTLWTType "
-                "  WHERE WindTurbineTypeId IS NOT NULL GROUP BY WindTurbineTypeId"
-                ") "
-                "SELECT wt_id, SUM(cnt) FROM refs GROUP BY wt_id;",
-            )
-            for row in r_rows or []:
-                if len(row) >= 2 and _text(row[0]):
-                    ref_counts[_text(row[0])] = _int_or(row[1], 0)
+            meta_map = _parse_turbine_meta(mw._query_rows(db_name, sql_meta))
         except Exception:  # noqa: BLE001
             pass
+
+        try:
+            hubs_by_coll = _parse_turbine_hubs(mw._query_rows(db_name, sql_hubs))
+        except Exception:  # noqa: BLE001
+            pass
+
+        if include_refs:
+            try:
+                ref_counts = _parse_turbine_refs(mw._query_rows(db_name, sql_refs))
+            except Exception:  # noqa: BLE001
+                pass
 
     out: list[TurbineCatalogEntry] = []
     for item in base_entries:
@@ -999,14 +1121,16 @@ def load_catalog_snapshot(
     include_orphan_files: bool = False,
     include_refs: bool = True,
     force_refresh: bool = False,
+    progress: Optional[Callable[[str], None]] = None,
 ) -> CatalogSnapshot:
     """加载三大资料库目录与统计快照（支持本地缓存校验 + 3 路并发扫描）。
 
-    - ``use_cache=True`` 且指纹匹配时直接返回缓存（30s TTL 内复用指纹，过期则实时探测最新），跳过全量聚合；
+    - ``use_cache=True`` 且指纹匹配时直接返回缓存（默认 300s TTL 内复用指纹，过期则实时探测最新），跳过全量聚合；
     - 缓存未命中或 ``force_refresh=True`` 时绕过指纹 TTL，在
       ``ThreadPoolExecutor(max_workers=3)`` 中并行执行气象 / 地理 / 机型目录扫描
-      （``mup_sql.run_sql`` 每次独立子进程连接）；
-    - ``include_orphan_files`` 默认 ``False``，不阻塞首屏。
+      （``mup_sql.run_sql_many`` 合批减少子进程数）；
+    - ``include_orphan_files`` 默认 ``False``，不阻塞首屏；
+    - ``progress`` 可选回调：每完成一路目录扫描时触发一次状态文本通知。
     """
     db_name = _text(db)
     if not db_name:
@@ -1034,13 +1158,31 @@ def load_catalog_snapshot(
                 from_cache=True,
             )
 
+    def _emit(msg: str) -> None:
+        if progress is not None:
+            try:
+                progress(msg)
+            except Exception:  # noqa: BLE001
+                pass
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
         fut_w = pool.submit(list_weather_catalog, db_name, include_refs=include_refs)
         fut_g = pool.submit(list_geodata_catalog, db_name, include_refs=include_refs)
         fut_t = pool.submit(list_turbine_catalog, db_name, include_refs=include_refs)
-        weather = fut_w.result()
-        geodata = fut_g.result()
-        turbines = fut_t.result()
+        labels = {
+            fut_w: "气象",
+            fut_g: "地理信息",
+            fut_t: "风机机型",
+        }
+        results: dict[concurrent.futures.Future, Any] = {}
+        done_count = 0
+        for fut in concurrent.futures.as_completed((fut_w, fut_g, fut_t)):
+            results[fut] = fut.result()
+            done_count += 1
+            _emit(f"正在读取 {db_name} 资料库：已完成{labels[fut]}目录（{done_count}/3）…")
+        weather = results[fut_w]
+        geodata = results[fut_g]
+        turbines = results[fut_t]
 
     stats = compute_catalog_statistics(
         db_name,
