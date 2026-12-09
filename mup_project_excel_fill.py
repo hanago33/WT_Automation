@@ -1461,17 +1461,26 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
     height_source = "预览⑤人工指定"
     if mapping_height is None:
         # 绘图高度 = 想要的资源图谱高度；业务口径是风机轮毂高（美迪问答第12期）。
-        # .wtg 的 SuggestedHeights 优先于 CFT信息.txt 的测风塔测量高度——两者可能
-        # 不同（内网实测：塔 125 m、风机轮毂 140 m，旧链按 125 出图）。
-        turbine_hub = next((_num(item.get("hub_height")) for item in turbine_entries
-                            if _num(item.get("hub_height")) is not None), None)
-        if turbine_hub is not None:
-            mapping_height, height_source = turbine_hub, ".wtg SuggestedHeights"
-        elif reference_hub is not None:
-            mapping_height, height_source = reference_hub, "CFT信息.txt 测风塔高度（无轮毂高，兜底）"
+        # 优先用解析摘要里的「机位多数轮毂高」（JWD 混排时按机位数量取多数；
+        # JWD 缺失时由 .wtg SuggestedHeights 多数值兜底），再退 CFT 测风塔高度。
+        # ⑤ 人工值始终最优先（上面的 overrides）。
+        majority_hub = _num(summary.get("drawing_hub_height"))
+        if majority_hub is not None:
+            source = _text(summary.get("drawing_hub_height_source"))
+            height_source = ("JWD 机位多数轮毂高" if source == "JWD"
+                             else ".wtg SuggestedHeights 多数轮毂高"
+                             if source == ".wtg" else "解析的多数轮毂高")
+            mapping_height = majority_hub
         else:
-            mapping_height = _num(summary.get("turbine_hub_height"))
-            height_source = "CFT信息.txt 轮毂高"
+            turbine_hub = next((_num(item.get("hub_height")) for item in turbine_entries
+                                if _num(item.get("hub_height")) is not None), None)
+            if turbine_hub is not None:
+                mapping_height, height_source = turbine_hub, ".wtg SuggestedHeights"
+            elif reference_hub is not None:
+                mapping_height, height_source = reference_hub, "CFT信息.txt 测风塔高度（无轮毂高，兜底）"
+            else:
+                mapping_height = _num(summary.get("turbine_hub_height"))
+                height_source = "CFT信息.txt 轮毂高"
     if mapping_height is not None:
         mapping_row["height"] = float(mapping_height)
         warnings.append(

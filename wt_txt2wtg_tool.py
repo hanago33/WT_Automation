@@ -33,6 +33,20 @@ def _core():
     return _CORE
 
 
+def generate_wtg_text(points, rotor_diameter, rated_power, cut_in, cut_out,
+                      air_density=1.225, hub_height=120.0, manufacturer="User"):
+    """纯生成入口：供其他模块复用 txt2wtg 的 XML 规则（不落盘）。
+
+    ``points`` 为 ``[(风速, 功率, 推力系数), …]``。生成规则仍由
+    ``txt2wtg/txt2wtg_core.generate_wtg`` 唯一负责，这里只做参数类型转换。
+    """
+    return _core().generate_wtg(
+        list(points or []), float(rotor_diameter), float(rated_power),
+        float(cut_in), float(cut_out), air_density=float(air_density),
+        hub_height=float(hub_height),
+        manufacturer=str(manufacturer or "").strip() or "User")
+
+
 def default_output_path(input_path):
     """输入 TXT → 同目录同名 `.wtg`；输入为空时返回空串。"""
     text = str(input_path or "").strip().strip('"')

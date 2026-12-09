@@ -459,6 +459,44 @@ def tim_measurement_height(tim_path):
     return timc.parse_measure_height(text)
 
 
+STANDARD_AIR_DENSITY = 1.225
+
+
+def _wtg_air_density(wtg_path):
+    """.wtg 的空气密度：优先 XML AirDensity，其次文件名 ``_1.225.wtg`` 后缀。"""
+    meta = _parse_wtg_meta(wtg_path)
+    text = str(meta.get("airDensity", "")).strip()
+    if text:
+        try:
+            return float(text)
+        except ValueError:
+            pass
+    base = os.path.basename(str(wtg_path or ""))
+    match = re.search(r"_(\d+(?:\.\d+)?)\.wtg$", base, re.IGNORECASE)
+    if match:
+        try:
+            return float(match.group(1))
+        except ValueError:
+            pass
+    return None
+
+
+def _pick_default_wtg(wtg_files):
+    """默认 .wtg：优先标准空气密度 1.225，没有则取排序后的第一份。
+
+    生成器同时输出 ``_1.225`` / ``_1.215`` 两份时，按文件名排序 ``_1.215``
+    会排在前面；项目默认必须是 1.225 标准曲线，所以这里按密度显式挑。
+    """
+    files = list(wtg_files or [])
+    if not files:
+        return ""
+    for path in files:
+        density = _wtg_air_density(path)
+        if density is not None and abs(density - STANDARD_AIR_DENSITY) < 1e-6:
+            return path
+    return files[0]
+
+
 def _parse_wtg_height(wtg_path):
     """从 wtg xml 解析 SuggestedHeights/Height，返回字符串高度。"""
     if not wtg_path or not os.path.isfile(wtg_path):
@@ -469,6 +507,28 @@ def _parse_wtg_height(wtg_path):
         if m:
             return m.group(1)
     return ""
+
+
+def _majority_number(values):
+    """出现次数最多的数值（并列取先出现），用于机位轮毂高混排时取多数。"""
+    counts = {}
+    order = []
+    for value in values or []:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            continue
+        if number <= 0:
+            continue
+        key = round(number, 3)
+        if key not in counts:
+            counts[key] = 0
+            order.append(key)
+        counts[key] += 1
+    if not order:
+        return ""
+    best = max(order, key=lambda key: (counts[key], -order.index(key)))
+    return "{:g}".format(best)
 
 
 # 功率曲线文件名：`WT6250D220_A.4（华润Ⅰ类-0.429）.wtg` → 机型 / 性能曲线版本
@@ -1112,13 +1172,16 @@ def _parse_work_dir(work_dir, project_params=None):
         rc["turbinePosFilePath"] = turbine_coords[0]
 
     # ── 空间计算域与边界自动推导（用于 导入并配置元素 与 创建一个新建模）──
+    _jwd_points = []
     try:
         from wt_spatial_domain_calc import parse_coordinate_file as _sp_parse_file, calculate_spatial_domain as _sp_calc_domain
         _all_spatial_pts = []
         for _mf in (mast_coords or []):
             _all_spatial_pts.extend(_sp_parse_file(_mf, category="CFT"))
         for _tf in (turbine_coords or []):
-            _all_spatial_pts.extend(_sp_parse_file(_tf, category="JWD"))
+            _points = _sp_parse_file(_tf, category="JWD")
+            _all_spatial_pts.extend(_points)
+            _jwd_points.extend(_points)
         if _all_spatial_pts:
             _sp_res = _sp_calc_domain(_all_spatial_pts, buffer_m=2500.0)
             rc["spatialDomain"] = _sp_res
@@ -1134,6 +1197,13 @@ def _parse_work_dir(work_dir, project_params=None):
             rc["domainSeY"] = f"{_sq['se_corner']['y']:.1f}"
     except Exception:
         pass
+
+    # 绘图高度默认值：机位点（JWD）轮毂高混排时取机位数量最多的高度
+    # （用户口径 2026-12-09：180 有 3 个、160 有 1 个 → 取 180）。⑤ 可人工覆盖。
+    jwd_hub = _majority_number([getattr(point, "z", None) for point in _jwd_points])
+    if jwd_hub:
+        rc["drawingHubHeight"] = jwd_hub
+        rc["drawingHubHeightSource"] = "JWD"
 
     # ── CFT信息.txt 单源（01-测风塔及机位点坐标/CFT信息.txt）──
     # 文件缺失时不再只给选中塔补三个标量：用每座塔的 TIM 表头合成完整 mastEntries，
@@ -1242,7 +1312,7 @@ def _parse_work_dir(work_dir, project_params=None):
                 if _hub:
                     break
             if not _hub and wtg_files:
-                _hub = _parse_wtg_height(wtg_files[0])
+                _hub = _parse_wtg_height(_pick_default_wtg(wtg_files))
             if _hub:
                 rc["hubHeight"] = _hub
         # utmX/Y 若仍空，保留前面坐标文件解析的 utmX/Y
@@ -1260,7 +1330,7 @@ def _parse_work_dir(work_dir, project_params=None):
             if not str(rc.get(k, "")).strip() and hdr.get(k):
                 rc[k] = hdr[k]
         if not str(rc.get("hubHeight", "")).strip() and wtg_files:
-            _hub = _parse_wtg_height(wtg_files[0])
+            _hub = _parse_wtg_height(_pick_default_wtg(wtg_files))
             if _hub:
                 rc["hubHeight"] = _hub
     # ── 测风塔编号列表（供「测风塔对象编号」下拉选项）──
@@ -1277,7 +1347,7 @@ def _parse_work_dir(work_dir, project_params=None):
     # ── 功率曲线 → turbineImportFilePath / 机型 / 性能曲线版本 ──
     # A4：功率曲线与推力曲线是两套槽位，禁止用 .wtg 顶替推力曲线。
     if wtg_files:
-        wtg_path = wtg_files[0]
+        wtg_path = _pick_default_wtg(wtg_files)
         rc["turbineImportFilePath"] = wtg_path
         model, version = _parse_wtg_filename(wtg_path)
         if model:
@@ -1301,6 +1371,13 @@ def _parse_work_dir(work_dir, project_params=None):
         # 多份同机型 = 同机型多性能曲线版本（excel_fill 按它生成多行）。
         turbine_curves = [_wtg_curve_entry(path) for path in wtg_files]
         rc["turbineCurves"] = turbine_curves
+        # JWD 没给轮毂高时，退回 .wtg SuggestedHeights 的多数值（同样供绘图高度）。
+        if not str(rc.get("drawingHubHeight", "")).strip():
+            wtg_hub = _majority_number(
+                [item.get("hub_height") for item in turbine_curves])
+            if wtg_hub:
+                rc["drawingHubHeight"] = wtg_hub
+                rc["drawingHubHeightSource"] = ".wtg"
         # 任一 .wtg 含 ThrustCoEfficient 时，数据层写者就能从它解析推力曲线。
         # 必须按**全部** .wtg 聚合，不能只看排第一的那份：项目里同时放旧功率
         # 曲线（无 Ct）和新曲线（有 Ct）时，首份无 Ct 会把整个项目误报「缺推力」。
@@ -1608,6 +1685,10 @@ def summarize_project_work_dir(work_dir, project_params=None):
         # 机型建链必需值：轮毂高与曲线空气密度。来自 CFT信息.txt / .wtg，缺则留空
         # （由 build_rows 决定是否回落默认并进 missing）。
         "turbine_hub_height": rc.get("hubHeight", ""),
+        # 绘图高度默认值：机位点（JWD）轮毂高多数值，缺失退回 .wtg 多数值。
+        # ⑤ 预览里仍可人工覆盖。
+        "drawing_hub_height": rc.get("drawingHubHeight", ""),
+        "drawing_hub_height_source": rc.get("drawingHubHeightSource", ""),
         "turbine_air_density": rc.get("airDensity", ""),
         "output_dir": rc.get("outputDir", ""),
         "output_masts": list(rc.get("outputMasts") or []),

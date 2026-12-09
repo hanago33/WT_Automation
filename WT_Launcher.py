@@ -8424,6 +8424,10 @@ class LauncherApp:
             if library_state.get("scanning"):
                 return
             library_state["scanning"] = True
+            # 重新扫描 = 旧列表作废：清掉瞬时的机型/版本选择，避免换库后
+            # 「应用选择」把上一个库的 Id 写进当前库的参数里。
+            library_state["entry"] = None
+            library_state["version"] = None
             library_source_var.set("库 {}：扫描中…".format(db_name))
             query = str(library_query_var.get() or "").strip()
 
@@ -8439,6 +8443,7 @@ class LauncherApp:
                         library_state["entries"] = []
                         library_state["all_entries"] = []
                         library_state["scanned"] = False
+                        library_state["db"] = ""
                         library_state["error"] = str(result.message or "")
                         library_source_var.set("库 {}：扫描失败（{}）；{}".format(
                             db_name, result.message, "可手输机型名或改用 .wtg"))
@@ -13300,14 +13305,154 @@ class LauncherApp:
             theme=self.theme)
 
     def _simple_select_work_dir(self):
-        """选择市场项目工作文件夹（含 03-WT输入 / 04-WT输出）。"""
+        """选择市场项目工作文件夹（含 03-WT输入 / 04-WT输出）。
+
+        选中「原始输入」或含 ``00-原始输入`` 的项目目录时，先自动生成标准文件
+        （写回同级 ``03-WT输入``，保留地形图/粗糙度），再把项目目录设为当前。
+        """
         path = self._simple_pick_directory()
         if not path:
+            return
+        try:
+            import wt_input_package_builder as _ipb
+            resolved = _ipb.resolve_project_target(path)
+        except Exception:  # noqa: BLE001 —— 生成器不可用时保持原选择行为
+            resolved = {}
+        if resolved:
+            self._simple_generate_from_raw_input(
+                resolved["raw_input"], resolved["project_root"],
+                resolved.get("mode", "create"))
             return
         # 选择/解析/参数读取/全部派生状态刷新都收敛到 _apply_project_selection；
         # 任何入口（工具栏、向导、启动恢复）都不再各写一套。
         self._apply_project_selection(path)
         self._simple_set_status("已选择项目文件夹：{}".format(path), "idle")
+
+    def _simple_generate_from_raw_input(self, raw_dir, target=None, mode="create"):
+        """原始输入 → 标准工作包；生成成功后自动切换项目文件夹。
+
+        · ``mode="merge"``：目标就是现有项目根，生成/更新到其 ``03-WT输入``；
+          原有生成目录先备份，地形图/粗糙度/04-WT输出保留。
+        · ``mode="create"``：目标为同级 ``自动化工作包``（旧用法）。
+        生成在后台线程执行，UI 只轮询结果。
+        """
+        import queue
+        import threading
+        from datetime import datetime
+
+        raw_dir = str(raw_dir or "").strip().rstrip("\\/")
+        if not raw_dir or not os.path.isdir(raw_dir):
+            messagebox.showwarning("原始输入", "原始输入目录不存在：\n{}".format(raw_dir),
+                                   parent=self.root)
+            return
+        overwrite = False
+        if target:
+            target = os.path.abspath(str(target).strip().rstrip("\\/"))
+        if mode == "merge" and target:
+            choice = messagebox.askyesnocancel(
+                "生成到现有项目",
+                "检测到原始输入：\n{}\n\n"
+                "是：生成/更新标准文件到\n{}\n"
+                "　　（原有「测风塔及机位点坐标 / 测风数据 / 功率曲线」先备份到 "
+                "{}，地形图、粗糙度、04-WT输出及其他文件保留）\n\n"
+                "否：不生成，直接使用现有项目文件夹\n"
+                "取消：不选择".format(
+                    raw_dir, os.path.join(target, "03-WT输入"),
+                    os.path.join(target, "_生成备份_<时间戳>")),
+                parent=self.root,
+            )
+            if choice is None:
+                return
+            if not choice:
+                self._apply_project_selection(target)
+                self._simple_set_status(
+                    "已选择项目文件夹：{}（未重新生成）".format(target), "idle")
+                return
+            overwrite = True
+        else:
+            parent = os.path.dirname(os.path.abspath(raw_dir)) or "."
+            if not target:
+                target = os.path.join(parent, "自动化工作包")
+            if os.path.exists(target) and os.listdir(target):
+                stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                fallback = os.path.join(
+                    os.path.dirname(target), "自动化工作包_生成_{}".format(stamp))
+                choice = messagebox.askyesnocancel(
+                    "标准工作包已存在",
+                    "目标目录已存在：\n{}\n\n"
+                    "是：更新（原有生成目录先备份，其他文件保留）\n"
+                    "否：生成到新目录：\n{}\n"
+                    "取消：不生成".format(target, fallback),
+                    parent=self.root)
+                if choice is None:
+                    return
+                if choice:
+                    overwrite = True
+                else:
+                    target = fallback
+        try:
+            import wt_input_package_builder as _ipb
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("原始输入", "生成器不可用：\n{}".format(exc),
+                                 parent=self.root)
+            return
+
+        results = queue.Queue()
+
+        def _worker():
+            try:
+                report = _ipb.build_package(raw_dir, target, overwrite=overwrite)
+            except Exception as exc:  # noqa: BLE001 —— 后台线程绝不静默
+                report = {"ok": False, "errors": ["生成异常：{}".format(exc)],
+                          "warnings": [], "files": []}
+            results.put(report)
+
+        self._simple_set_status("正在从原始输入生成标准工作包…", "running")
+        self._append_log("原始输入 → 标准工作包：{} → {}".format(raw_dir, target),
+                         tag="system")
+        threading.Thread(target=_worker, daemon=True).start()
+        self._poll_raw_input_generation(results, target)
+
+    def _poll_raw_input_generation(self, results, target):
+        """轮询后台生成结果（Tk 主线程只做展示与切换，不碰文件 IO）。"""
+        import queue
+
+        try:
+            report = results.get_nowait()
+        except queue.Empty:
+            self.root.after(200, lambda: self._poll_raw_input_generation(results, target))
+            return
+        if report.get("ok"):
+            self._apply_project_selection(target)
+            self._simple_set_status("已生成标准工作包：{}".format(target), "success")
+            self._append_log(
+                "标准工作包生成完成：{}（{} 个文件）".format(
+                    target, len(report.get("files") or [])), tag="success")
+            for warning in (report.get("warnings") or [])[:20]:
+                self._append_log("生成警告：{}".format(warning), tag="warning")
+            summary = "测风塔 {} 座，功率曲线 {} 条，文件 {} 个".format(
+                len(report.get("masts") or []),
+                len(report.get("power_curves") or []),
+                len(report.get("files") or []))
+            extra = ""
+            warnings = report.get("warnings") or []
+            if warnings:
+                extra = "\n\n警告：\n" + "\n".join(warnings[:6])
+                if len(warnings) > 6:
+                    extra += "\n…（其余 {} 条见运行日志）".format(len(warnings) - 6)
+            messagebox.showinfo(
+                "生成完成",
+                "标准工作包已生成并设为当前项目文件夹：\n{}\n\n{}{}".format(
+                    target, summary, extra), parent=self.root)
+            return
+        errors = report.get("errors") or ["未知错误"]
+        self._simple_set_status("原始输入生成失败，未改变项目文件夹", "error")
+        self._append_log("原始输入生成失败：{}".format("；".join(errors[:20])),
+                         tag="error")
+        messagebox.showerror(
+            "生成失败",
+            "未能生成标准工作包（当前项目文件夹保持不变）：\n\n{}".format(
+                "\n".join(errors[:12])), parent=self.root)
 
     def _simple_pick_directory(self, initial_dir="", title="",
                                *, require_project_dir=None, state_key=None, parent=None):
@@ -13482,8 +13627,25 @@ class LauncherApp:
                     badge_icon.config(fg="#b45309")
                     badge_text.config(text="{}⚠️ 包含 04-WT输出（缺少 03-WT输入）".format(prefix), fg="#b45309")
                 else:
-                    badge_icon.config(fg=theme["muted"])
-                    badge_text.config(text="{}普通文件夹（未检测到 03-WT输入 / 04-WT输出）".format(prefix), fg=theme["muted"])
+                    try:
+                        import wt_input_package_builder as _ipb
+                        resolved = _ipb.resolve_project_target(target_dir)
+                    except Exception:  # noqa: BLE001
+                        resolved = {}
+                    if resolved:
+                        is_00 = os.path.basename(
+                            resolved.get("raw_input", "")) == "00-原始输入"
+                        badge_icon.config(fg="#059669")
+                        badge_text.config(
+                            text=("{}✓ 含 00-原始输入（选择后自动生成到 03-WT输入）"
+                                  if is_00 else
+                                  "{}✓ 原始输入（选择后自动生成标准工作包）").format(prefix),
+                            fg="#059669")
+                    else:
+                        badge_icon.config(fg=theme["muted"])
+                        badge_text.config(
+                            text="{}普通文件夹（未检测到 03-WT输入 / 04-WT输出）".format(prefix),
+                            fg=theme["muted"])
             except Exception as exc:
                 badge_icon.config(fg=theme["muted"])
                 badge_text.config(text="{}检测异常: {}".format(prefix, exc), fg=theme["muted"])
@@ -13573,7 +13735,22 @@ class LauncherApp:
                 input_root = os.path.join(path, "03-WT输入")
                 output_root = os.path.join(path, "04-WT输出")
                 if not os.path.isdir(input_root) and not os.path.isdir(output_root):
-                    if not messagebox.askyesno(
+                    try:
+                        import wt_input_package_builder as _ipb
+                        is_raw = _ipb.looks_like_raw_input(path)
+                    except Exception:  # noqa: BLE001
+                        is_raw = False
+                    if is_raw:
+                        if not messagebox.askyesno(
+                            "原始输入",
+                            "检测到原始输入：\n{}\n\n"
+                            "选择后将自动生成标准文件到同级的 03-WT输入 / 04-WT输出"
+                            "（含 00-原始输入 时写回本目录，保留地形图/粗糙度），"
+                            "并设为当前项目文件夹。继续吗？".format(path),
+                            parent=dialog,
+                        ):
+                            return
+                    elif not messagebox.askyesno(
                         "目录结构提示",
                         "所选目录下未找到 03-WT输入 / 04-WT输出 子目录：\n{}\n\n"
                         "确定要将此目录作为「项目工作文件夹」吗？\n"
