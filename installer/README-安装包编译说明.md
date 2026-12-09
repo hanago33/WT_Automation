@@ -26,8 +26,14 @@ sqlcmd-v1.10.0\MsSqlCmdLnUtils-17.0.4055.5-amd64.msi
 
 ### 可选
 
-- **安装包图标**：一个 `.ico` 文件，在 `wt_setup.iss` 的 `[Setup]` 里加 `SetupIconFile=your.ico`
+- **安装包图标**：已内置 `installer\assets\wt.ico`。要替换时保持同名同路径即可，或改 `wt_setup.iss` 里的 `SetupIconFile`
 - **中文安装界面**：Inno Setup 官方不内置简体中文。下载 `ChineseSimplified.isl` 放到 Inno 的 `Languages\` 目录，然后在 `[Languages]` 加一行 `Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"`
+
+### 编辑 `.iss` 的硬性要求
+
+`wt_setup.iss` 含中文提示文本，**必须保存为 UTF-8 with BOM**。
+Inno Setup 6 对无 BOM 的 UTF-8 会按 ANSI 解析，导致中文乱码甚至编译报错。
+仓库里当前版本已带 BOM；用编辑器另存时注意不要丢掉。
 
 ### 不需要
 
@@ -118,6 +124,15 @@ python installer\准备payload.py --with-recordings
 
 ```
 D:\WT_Automation\
+├── python\                     便携 Python 3.11 + PySide6
+│   ├── pythonw.exe             原始解释器
+│   └── WTOutput.exe            安装时复制改名，桌面/开始菜单入口
+├── assets\
+│   └── wt.ico                  程序图标（安装包、快捷方式、卸载项共用）
+├── Password\                   三端密码（仅当安装时填写）
+│   ├── db_CRRC_SQL_Server.txt
+│   ├── ftp_CRRC_SQL_Server.txt
+│   └── hpc_CRRC_SQL_Server.txt
 ├── WT_Launcher.py              项目源码直接在根，与内网仓库结构一致
 ├── wt_*.py / mup_*.py / *.bat
 ├── control_maps\
@@ -125,11 +140,47 @@ D:\WT_Automation\
 ├── flow_packages\
 ├── tools\ORC\                  Tesseract
 ├── logs\                       运行时日志（卸载时清理）
-├── python\                     便携 Python 3.11 + PySide6
-├── WT Console.bat              启动（自动 UAC 提权）
+├── WT Console.bat              备用启动（含 UAC 提权逻辑）
 ├── post_install_selftest.bat   环境自检
 └── unins000.exe                卸载
 ```
+
+### 2026-12-09 新增：exe 入口、图标、三端密码
+
+**1. `WTOutput.exe`（满足内网加密软件白名单）**
+
+安装时由 `CreateRenamedExe()` 把 `python\pythonw.exe` **复制**一份改名而来，不修改原文件：
+
+```pascal
+FileCopy('{app}\python\pythonw.exe', '{app}\python\WTOutput.exe', False)
+```
+
+实测结论：解释器改名后 `sys.executable` 正确指向新名，`sys.prefix` 按 exe 所在完整目录解析，项目内部所有子进程都用 `sys.executable` 启动，因此改名不影响调用链。
+
+**已知取舍**：`WTOutput.exe` 没有 `requireAdministrator` 清单，**不会自动提权**。
+需要管理员权限的操作，用开始菜单里的 `WT Console (elevated)` 或 `WT Console.bat`（后者保留了 `--elevated` UAC 逻辑）。
+如果加密软件要求"所有子进程都必须叫 WTOutput.exe"，请告知，需要改用别的打包形态。
+
+**2. 图标**
+
+`installer\assets\wt.ico`（256/128/64/48/32/16 多尺寸），已接入：
+
+- `[Setup]` 的 `SetupIconFile`（安装包自身）
+- `[Icons]` 的 `IconFilename`（桌面与开始菜单快捷方式）
+- `UninstallDisplayIcon`（控制面板卸载项）
+
+**3. 三端密码向导页**
+
+安装过程中新增一页，收集 sa / FTP / HPC 三个密码（密码框掩码显示）：
+
+- 写入 `{app}\Password\db|ftp|hpc_CRRC_SQL_Server.txt`（首行即密码）
+- 同时生成 `%LOCALAPPDATA%\WT_Automation\mup_profiles.json`，`active` 指向「安装向导」配置，`db.sqlPasswordFile` / `vault.passwordFile` / `hpc.passwordFile` 分别指向上述文件
+- **已有 `mup_profiles.json` 时不覆盖**（保护现场既存配置）
+- 三项全留空则跳过，不写任何文件
+
+**4. `payload\app\manifest.sha256`**
+
+`准备payload.py` 生成逐文件哈希清单（相对路径 + SHA256），交付时可与源码仓库比对。
 
 **故意不装到 Program Files**：项目把 `logs/`、`launcher_state.json` 写在源码根，装到只读目录会直接报错。`D:\WT_Automation` 可写，规避这个问题。
 

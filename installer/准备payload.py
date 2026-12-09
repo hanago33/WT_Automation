@@ -126,6 +126,26 @@ def should_include(rel: str, with_recordings: bool = False) -> bool:
     return parts[0] in COPY_DIRS             # 只带白名单一级目录
 
 
+def write_manifest(dest: str) -> int:
+    """在 payload/app 生成 manifest.sha256（相对路径 + SHA256），供交付/安装后比对。"""
+    import hashlib
+
+    lines = []
+    for root, _, names in os.walk(dest):
+        for n in sorted(names):
+            if n == "manifest.sha256":
+                continue
+            p = os.path.join(root, n)
+            rel = os.path.relpath(p, dest).replace("\\", "/")
+            with open(p, "rb") as fh:
+                h = hashlib.sha256(fh.read()).hexdigest()
+            lines.append(f"{h}  {rel}")
+    out = os.path.join(dest, "manifest.sha256")
+    with open(out, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write("\n".join(lines) + "\n")
+    return len(lines)
+
+
 def main() -> int:
     if not os.path.isdir(REPO):
         print(f"repo root not found: {REPO}")
@@ -201,8 +221,11 @@ def main() -> int:
     for top, (cnt, size) in sorted(per_top.items(), key=lambda x: -x[1][1]):
         print(f"  {top:<28} {cnt:>5} files  {size / 1024 / 1024:>8.1f} MB")
 
+    entries = write_manifest(DEST)
+
     print("\n" + "=" * 60)
     print(f"payload/app ready: {total_files} files, {total_bytes / 1024 / 1024:.1f} MB")
+    print(f"manifest.sha256: {entries} entries")
     print("=" * 60)
     print("\nNext steps (manual):")
     print("  1) copy D:\\wt_python311  ->  installer\\payload\\python311\\")

@@ -1,4 +1,4 @@
-; ============================================================================
+﻿; ============================================================================
 ; WT Automation - Inno Setup 安装脚本 (L1)
 ;
 ; 编译前：把以下内容放到本文件同级 payload\ 目录（见 README-安装包编译说明.md）
@@ -15,7 +15,9 @@
 
 ; ---------------------------- 内网校准区 ----------------------------
 ; 只改这一段；其余逻辑不要动，便于内网 AI 校准后回流（diff 最小）。
-#define MyAppVersion "5.10.0"
+#ifndef MyAppVersion
+  #define MyAppVersion "5.10.0"
+#endif
 #define MyAppName "WT Automation"
 #define DefaultInstallDir "D:\WT_Automation"
 #define PayloadRoot "payload"
@@ -40,6 +42,8 @@ ArchitecturesInstallIn64BitMode=x64compatible
 ArchitecturesAllowed=x64compatible
 UninstallDisplayName={#MyAppName} {#MyAppVersion}
 SetupLogging=yes
+SetupIconFile=assets\wt.ico
+UninstallDisplayIcon={app}\assets\wt.ico
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -54,11 +58,17 @@ Source: "{#PayloadRoot}\python311\*"; DestDir: "{app}\python"; Flags: ignorevers
 Source: "{#PayloadRoot}\sqlcmd\*.msi"; DestDir: "{tmp}"; Flags: deleteafterinstall
 ; 自检脚本
 Source: "post_install_selftest.bat"; DestDir: "{app}"; Flags: ignoreversion
+; 程序图标（安装包、快捷方式、卸载项共用）
+Source: "assets\wt.ico"; DestDir: "{app}\assets"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\Start WT Console"; Filename: "{app}\WT Console.bat"; WorkingDir: "{app}"
-Name: "{group}\Environment Self-Check"; Filename: "{app}\post_install_selftest.bat"; WorkingDir: "{app}"
-Name: "{commondesktop}\WT Console"; Filename: "{app}\WT Console.bat"; WorkingDir: "{app}"
+; 主入口：WTOutput.exe（由 CurStepChanged 从 pythonw.exe 复制改名）
+; 图标取自独立 .ico，避免改名后的 python 解释器没有自身图标资源
+Name: "{group}\WT Automation"; Filename: "{app}\python\WTOutput.exe"; Parameters: "{app}\WT_Launcher.py"; WorkingDir: "{app}"; IconFilename: "{app}\assets\wt.ico"
+Name: "{group}\Environment Self-Check"; Filename: "{app}\post_install_selftest.bat"; WorkingDir: "{app}"; IconFilename: "{app}\assets\wt.ico"
+Name: "{commondesktop}\WT Automation"; Filename: "{app}\python\WTOutput.exe"; Parameters: "{app}\WT_Launcher.py"; WorkingDir: "{app}"; IconFilename: "{app}\assets\wt.ico"
+; 备用入口：保留 bat（含 UAC 提权逻辑），供需要管理员权限时使用
+Name: "{group}\WT Console (elevated)"; Filename: "{app}\WT Console.bat"; WorkingDir: "{app}"; IconFilename: "{app}\assets\wt.ico"
 
 [Run]
 Filename: "{app}\post_install_selftest.bat"; Description: "Run environment self-check now"; Flags: postinstall shellexec waituntilterminated
@@ -72,11 +82,18 @@ Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Control\Session Manager\Environmen
 Type: filesandordirs; Name: "{app}\logs"
 Type: files; Name: "{app}\launcher_state.json"
 Type: files; Name: "{app}\flow_editor_startup.signal"
+; 安装时生成、不在 [Files] 清单里的两项，必须显式清理
+Type: files; Name: "{app}\python\WTOutput.exe"
+Type: filesandordirs; Name: "{app}\Password"
 
 [Code]
 var
   MupDir: String;
   SqlcmdFound: String;
+  SecretPage: TInputQueryWizardPage;
+  ChkSa: Boolean;
+  ChkFtp: Boolean;
+  ChkHpc: Boolean;
 
 { --- MUP 安装探测：与 mup_profiles.py 的候选盘符保持一致 --- }
 function DetectMupDir(): String;
@@ -126,14 +143,20 @@ begin
   end;
 end;
 
-{ --- 按文件名前缀安装 sqlcmd 相关 MSI（先 ODBC 驱动，再命令行工具） --- }
-procedure InstallMsiByPrefix(const Prefix, ExtraParams: String);
+{ --- 按文件名前缀安装 sqlcmd 相关 MSI（先 ODBC 驱动，再命令行工具）
+      返回值：0=成功，非0=MSI 退出码，-1=未找到该 MSI，-2=Exec 本身失败
+      日志固定写到 {app}\logs\install\msi_<前缀>.log，失败可事后排查 --- }
+function InstallMsiByPrefix(const Prefix, ExtraParams: String): Integer;
 var
   FindRec: TFindRec;
-  TmpDir, Msi: String;
+  TmpDir, Msi, LogDir, LogPath: String;
   Code: Integer;
 begin
+  Result := -1;
   TmpDir := ExpandConstant('{tmp}');
+  LogDir := ExpandConstant('{app}\logs\install');
+  if not DirExists(LogDir) then
+    ForceDirectories(LogDir);
   if not FindFirst(TmpDir + '\*.msi', FindRec) then
     Exit;
   try
@@ -141,8 +164,13 @@ begin
       if Pos(Prefix, Lowercase(FindRec.Name)) = 1 then
       begin
         Msi := TmpDir + '\' + FindRec.Name;
-        Exec('msiexec.exe', '/i "' + Msi + '" /qn /norestart ' + ExtraParams,
-             '', SW_HIDE, ewWaitUntilTerminated, Code);
+        LogPath := LogDir + '\msi_' + Prefix + '.log';
+        if Exec('msiexec.exe',
+                '/i "' + Msi + '" /qn /norestart /l*v "' + LogPath + '" ' + ExtraParams,
+                '', SW_HIDE, ewWaitUntilTerminated, Code) then
+          Result := Code
+        else
+          Result := -2;
       end;
     until not FindNext(FindRec);
   finally
@@ -180,9 +208,103 @@ begin
   SaveStringToFile(ExpandConstant('{app}\WT Console.bat'), Bat, False);
 end;
 
+{ --- 生成 WTOutput.exe：复制 pythonw.exe 后改名，满足内网加密软件白名单 --- }
+procedure CreateRenamedExe();
+var
+  Src, Dst: String;
+begin
+  Src := ExpandConstant('{app}\python\pythonw.exe');
+  Dst := ExpandConstant('{app}\python\WTOutput.exe');
+  if FileExists(Src) and (not FileExists(Dst)) then
+    FileCopy(Src, Dst, False);
+end;
+
+{ --- 写三端密码文件与 MUP 配置；已有配置不覆盖 --- }
+procedure WriteSecrets();
+var
+  PwDir, SaPath, FtpPath, HpcPath: String;
+  ProfileDir, ProfilePath: String;
+  SaPw, FtpPw, HpcPw: String;
+  DbPathJ, FtpPathJ, HpcPathJ: String;
+  DbFields, VaultJson, HpcJson, Json: String;
+begin
+  PwDir := ExpandConstant('{app}\Password');
+  SaPath := PwDir + '\db_CRRC_SQL_Server.txt';
+  FtpPath := PwDir + '\ftp_CRRC_SQL_Server.txt';
+  HpcPath := PwDir + '\hpc_CRRC_SQL_Server.txt';
+
+  SaPw := Trim(SecretPage.Values[0]);
+  FtpPw := Trim(SecretPage.Values[1]);
+  HpcPw := Trim(SecretPage.Values[2]);
+
+  if (SaPw = '') and (FtpPw = '') and (HpcPw = '') then
+    Exit;
+
+  if not DirExists(PwDir) then
+    ForceDirectories(PwDir);
+  if SaPw <> '' then SaveStringToFile(SaPath, SaPw + #13#10, False);
+  if FtpPw <> '' then SaveStringToFile(FtpPath, FtpPw + #13#10, False);
+  if HpcPw <> '' then SaveStringToFile(HpcPath, HpcPw + #13#10, False);
+
+  { 已有配置优先：安装器不覆盖用户既存的 profile }
+  ProfileDir := ExpandConstant('{localappdata}\WT_Automation');
+  ProfilePath := ProfileDir + '\mup_profiles.json';
+  if FileExists(ProfilePath) then
+    Exit;
+
+  DbPathJ := SaPath;   StringChangeEx(DbPathJ, '\', '\\', True);
+  FtpPathJ := FtpPath; StringChangeEx(FtpPathJ, '\', '\\', True);
+  HpcPathJ := HpcPath; StringChangeEx(HpcPathJ, '\', '\\', True);
+
+  DbFields := '"supported": true, "backend": "dotnet"';
+  if SaPw <> '' then
+    DbFields := DbFields + ', "connectionMode": "userpassword", "login": "sa", ' +
+                '"sqlPasswordFile": "' + DbPathJ + '"';
+
+  VaultJson := '{}';
+  if FtpPw <> '' then
+    VaultJson := '{"kind": "ftp", "passwordFile": "' + FtpPathJ + '"}';
+
+  HpcJson := '{}';
+  if HpcPw <> '' then
+    HpcJson := '{"passwordFile": "' + HpcPathJ + '"}';
+
+  Json := '{' + #13#10 +
+          '  "version": 1,' + #13#10 +
+          '  "active": "安装向导",' + #13#10 +
+          '  "profiles": {' + #13#10 +
+          '    "安装向导": {' + #13#10 +
+          '      "name": "安装向导",' + #13#10 +
+          '      "db": {' + DbFields + '},' + #13#10 +
+          '      "vault": ' + VaultJson + ',' + #13#10 +
+          '      "hpc": ' + HpcJson + #13#10 +
+          '    }' + #13#10 +
+          '  },' + #13#10 +
+          '  "customProfiles": [],' + #13#10 +
+          '  "mupLogins": []' + #13#10 +
+          '}';
+
+  if not DirExists(ProfileDir) then
+    ForceDirectories(ProfileDir);
+  SaveStringToFile(ProfilePath, Json, False);
+end;
+
 function GetSqlcmdPath(Param: String): String;
 begin
   Result := SqlcmdFound;
+end;
+
+{ --- 自定义向导页：收集 sa / FTP / HPC 三端密码 --- }
+procedure InitializeWizard();
+begin
+  SecretPage := CreateInputQueryPage(wpSelectDir,
+    '服务器凭据（可选）',
+    '为 sa / FTP / HPC 三端分别设置密码',
+    '密码写入 <安装目录>\Password\ 下的三个 txt 文件（首行即密码），' +
+    '同时生成 MUP 配置指向这些文件。留空表示跳过，之后可在程序内配置。');
+  SecretPage.Add('SQL sa 密码：', True);
+  SecretPage.Add('FTP 密码：', True);
+  SecretPage.Add('HPC 密码：', True);
 end;
 
 { --- 安装前：探测 MUP；缺失只警告不中止（允许先装工具后装 MUP） --- }
@@ -199,18 +321,26 @@ begin
   end;
 end;
 
-{ --- 文件释放完成后：装 sqlcmd -> 探测路径 -> 生成启动脚本 --- }
+{ --- 文件释放完成后：装 sqlcmd -> 探测路径 -> 生成启动脚本与配置 --- }
 procedure CurStepChanged(CurStep: TSetupStep);
 var
-  Code: Integer;
+  Code, OdbcCode, SqlcmdCode: Integer;
 begin
   if CurStep <> ssPostInstall then
     Exit;
 
   { 1) ODBC Driver 18 必须先于命令行工具安装 }
-  InstallMsiByPrefix('msodbcsql', 'IACCEPTMSODBCSQLLICENSETERMS=YES');
+  OdbcCode := InstallMsiByPrefix('msodbcsql', 'IACCEPTMSODBCSQLLICENSETERMS=YES');
   { 2) 经典 ODBC sqlcmd + bcp }
-  InstallMsiByPrefix('mssqlcmdlnutils', 'IACCEPTMSSQLCMDLNUTILSLICENSETERMS=YES');
+  SqlcmdCode := InstallMsiByPrefix('mssqlcmdlnutils', 'IACCEPTMSSQLCMDLNUTILSLICENSETERMS=YES');
+
+  { 2.5) fail-closed：任一 MSI 未成功即弹错，并给出日志目录 }
+  if (OdbcCode <> 0) or (SqlcmdCode <> 0) then
+    MsgBox('sqlcmd 组件安装未成功（ODBC=' + IntToStr(OdbcCode) +
+           ', CmdLnUtils=' + IntToStr(SqlcmdCode) + '）。' + #13#10 +
+           '软件可以启动，但所有数据库相关功能将不可用。' + #13#10#13#10 +
+           'MSI 安装日志目录：' + ExpandConstant('{app}\logs\install') + #13#10 +
+           '请把日志内容回传给构建方排查。', mbError, MB_OK);
 
   { 3) Detect sqlcmd install path; HKLM value written by GetSqlcmdPath from [Registry] }
   SqlcmdFound := DetectSqlcmd();
@@ -221,8 +351,10 @@ begin
            mbInformation, MB_OK);
   end;
 
-  { 4) 生成启动脚本 }
+  { 4) 生成启动脚本、改名 exe、写入三端凭据 }
   CreateLauncher();
+  CreateRenamedExe();
+  WriteSecrets();
 
   { 5) 用 setx 补一份当前用户变量（setx 只影响新进程） }
   if SqlcmdFound <> '' then
