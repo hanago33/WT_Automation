@@ -180,7 +180,7 @@ class EnvironmentViewQtDialogTests(unittest.TestCase):
             dlg.show()
             dlg._app.processEvents()
             self.assertEqual(dlg._cursor_label.objectName(), "cursorHint")
-            self.assertEqual(dlg._cursor_label.text(), "经纬度：—")
+            self.assertEqual(dlg._cursor_label.text(), "鼠标位置：—")
 
             sx, sy = dlg._to_screen(500.0, 500.0)
             dlg._update_cursor_readout(sx, sy)
@@ -190,11 +190,11 @@ class EnvironmentViewQtDialogTests(unittest.TestCase):
             self.assertIn("纬度", text)
 
             dlg._clear_cursor_readout()
-            self.assertEqual(dlg._cursor_label.text(), "经纬度：—")
+            self.assertEqual(dlg._cursor_label.text(), "鼠标位置：—")
 
             dlg._update_cursor_readout(sx, sy)
             dlg.update_model(wev.build_environment_view({}, {}, points=[], epsg=0))
-            self.assertEqual(dlg._cursor_label.text(), "经纬度：—")
+            self.assertEqual(dlg._cursor_label.text(), "鼠标位置：—")
 
             dlg._update_cursor_readout(10.0, 10.0)
             self.assertEqual(dlg._cursor_label.text(), "经纬度未知")

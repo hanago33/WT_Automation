@@ -9129,6 +9129,10 @@ class LauncherApp:
         界面级粗校验（挡明显手误），真正的枚举/键集合/业务判据仍归写者
         （mup_cfd_import / mup_synthesis_import）。
         """
+        try:
+            work_key = os.path.normcase(os.path.abspath(os.fspath(work_dir)))
+        except (TypeError, ValueError):
+            work_key = str(work_dir)
         existing = getattr(self, "_wizard_advanced_dialog", None)
         if existing is not None:
             try:
@@ -9136,12 +9140,23 @@ class LauncherApp:
             except Exception:  # noqa: BLE001
                 exists = False
             if exists:
+                # 只复用同一项目的窗口：保存闭包绑定创建时的 work_dir/on_saved，
+                # 跨项目复用会把参数写进另一个工程的 project.params.json。
+                if getattr(self, "_wizard_advanced_dialog_work_dir", None) == work_key:
+                    try:
+                        # 标题行自带最小化按钮，先恢复再置顶，避免「点了页签却看不到」。
+                        existing.deiconify()
+                        existing.lift()
+                        existing.focus_force()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    return existing
                 try:
-                    existing.lift()
-                    existing.focus_force()
+                    existing.destroy()
                 except Exception:  # noqa: BLE001
                     pass
-                return existing
+                self._wizard_advanced_dialog = None
+                self._wizard_advanced_dialog_work_dir = None
 
         theme = self.theme
         summary = summary or {}
@@ -9205,6 +9220,16 @@ class LauncherApp:
 
         dialog = tk.Toplevel(self.root)
         self._wizard_advanced_dialog = dialog
+        self._wizard_advanced_dialog_work_dir = work_key
+
+        def _on_dialog_destroy(event=None):
+            if event is not None and event.widget is not dialog:
+                return
+            if getattr(self, "_wizard_advanced_dialog", None) is dialog:
+                self._wizard_advanced_dialog = None
+                self._wizard_advanced_dialog_work_dir = None
+
+        dialog.bind("<Destroy>", _on_dialog_destroy, add="+")
         dialog.title("详细设置 — CFD / 综合 / 极风")
         dialog.transient(self.root)
         try:

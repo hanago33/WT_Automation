@@ -193,7 +193,9 @@ def format_lonlat(lonlat: Any) -> str:
     lon, lat = _num(lonlat.get("lon")), _num(lonlat.get("lat"))
     if lon is None or lat is None:
         return "经纬度未知"
-    return "约 经度 {:.5f}°，纬度 {:.5f}°".format(lon, lat)
+    # 投影坐标系下这里只是等距圆柱近似，误差可达百米级；3 位小数与「约」的
+    # 语义一致，也足够判断落在哪一景地形/粗糙度分幅。
+    return "约 经度 {:.3f}°，纬度 {:.3f}°".format(lon, lat)
 
 
 def _bounds_corners(bounds: Any) -> Optional[list]:
@@ -708,7 +710,7 @@ class EnvironmentMapDialog:
                   bg="#1e293b", fg=fg, activebackground=COLOR_BORDER,
                   activeforeground=fg, relief=tk.FLAT, font=font,
                   bd=0).pack(side=tk.RIGHT, padx=(0, 2), pady=4)
-        self._cursor_var = tk.StringVar(master=self.window, value="经纬度：—")
+        self._cursor_var = tk.StringVar(master=self.window, value="鼠标位置：—")
         tk.Label(
             bar, textvariable=self._cursor_var, bg=bg, fg=COLOR_MUTED,
             font=(FONT_FAMILY, 8), anchor="e",
@@ -879,7 +881,7 @@ class EnvironmentMapDialog:
 
     def _clear_cursor_readout(self) -> None:
         if self._cursor_var is not None:
-            self._cursor_var.set("经纬度：—")
+            self._cursor_var.set("鼠标位置：—")
 
     def _update_cursor_readout(self, screen_x: float, screen_y: float) -> None:
         if self._cursor_var is None:
@@ -887,7 +889,7 @@ class EnvironmentMapDialog:
         mx, my = self._to_model(screen_x, screen_y)
         lonlat = model_to_lonlat(self.model, mx, my)
         text = format_lonlat(lonlat)
-        self._cursor_var.set(text if lonlat is None else "经纬度：{}".format(text))
+        self._cursor_var.set(text if lonlat is None else "鼠标位置：{}".format(text))
 
     def _on_motion(self, event) -> None:
         self._update_cursor_readout(event.x, event.y)

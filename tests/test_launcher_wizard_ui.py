@@ -1425,6 +1425,44 @@ class WizardPanelHarness(unittest.TestCase):
         reopened = _adv_dialogs()
         self.assertEqual(len(reopened), 1)
 
+    def test_advanced_dialog_rebuilds_when_project_changes(self):
+        """详细设置窗只复用同一项目；换项目必须重建，避免保存写进上一个工程。"""
+        first = tempfile.mkdtemp()
+        second = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, first, True)
+        self.addCleanup(shutil.rmtree, second, True)
+        summary = self._preview_summary(first)
+
+        def _adv_dialogs():
+            out = []
+            for w in self.root.winfo_children():
+                if isinstance(w, tk.Toplevel):
+                    try:
+                        if "详细设置 — CFD / 综合 / 极风" in str(w.title()):
+                            out.append(w)
+                    except Exception:
+                        pass
+            return out
+
+        first_dialog = self.app._wizard_open_advanced_settings(first, summary, {})
+        self.root.update()
+        self.assertEqual(len(_adv_dialogs()), 1)
+        self.assertIs(
+            self.app._wizard_open_advanced_settings(first, summary, {}),
+            first_dialog)
+
+        second_dialog = self.app._wizard_open_advanced_settings(second, summary, {})
+        self.root.update()
+        self.assertIsNot(second_dialog, first_dialog)
+        self.assertFalse(bool(first_dialog.winfo_exists()))
+        self.assertEqual(len(_adv_dialogs()), 1)
+
+        second_dialog.destroy()
+        self.root.update()
+        self.assertIsNone(getattr(self.app, "_wizard_advanced_dialog", None))
+        self.assertIsNone(
+            getattr(self.app, "_wizard_advanced_dialog_work_dir", None))
+
     def test_mixed_tab_hides_writer_contract_note_when_ui_notes_off(self):
         """uiNotesVisible=False（默认）时混排页签不出现「写者契约」小字；开启后出现。"""
         tmp = tempfile.mkdtemp()

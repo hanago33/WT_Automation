@@ -495,7 +495,7 @@ class EnvironmentMapDialogQt(QDialog):
             bar_layout.addWidget(cb)
         bar_layout.addStretch(1)
 
-        self._cursor_label = QLabel("经纬度：—", bar_widget)
+        self._cursor_label = QLabel("鼠标位置：—", bar_widget)
         self._cursor_label.setObjectName("cursorHint")
         bar_layout.addWidget(self._cursor_label)
 
@@ -687,7 +687,7 @@ class EnvironmentMapDialogQt(QDialog):
 
     def _clear_cursor_readout(self) -> None:
         if self._cursor_label is not None:
-            self._cursor_label.setText("经纬度：—")
+            self._cursor_label.setText("鼠标位置：—")
 
     def _update_cursor_readout(self, screen_x: float, screen_y: float) -> None:
         if self._cursor_label is None:
@@ -695,7 +695,7 @@ class EnvironmentMapDialogQt(QDialog):
         mx, my = self._to_model(screen_x, screen_y)
         lonlat = _wev.model_to_lonlat(self.model, mx, my)
         text = _wev.format_lonlat(lonlat)
-        self._cursor_label.setText(text if lonlat is None else f"经纬度：{text}")
+        self._cursor_label.setText(text if lonlat is None else f"鼠标位置：{text}")
 
     def _find_element(self, element_id: str) -> Optional[dict]:
         for elem in self._elements:

@@ -1,5 +1,6 @@
 # encoding: utf-8
 """wt_environment_view 测试：纯模型（本地米换算/覆盖结论/点）+ Tk 冒烟。"""
+import math
 import os
 import sys
 import unittest
@@ -169,17 +170,31 @@ class EnvironmentViewModelTests(unittest.TestCase):
         ll_offset = wev.model_to_lonlat(geo_model, 9600.0, 11054.0)
         self.assertIsNotNone(ll_offset)
         self.assertAlmostEqual(ll_offset["lat"], 30.6, delta=1e-4)
-        self.assertGreater(ll_offset["lon"], 114.5)
+        # 数值口径：经度按 M_PER_DEG_LON * cos(lat0) 折算，纬度按 M_PER_DEG_LAT。
+        self.assertAlmostEqual(
+            ll_offset["lon"],
+            114.5 + 9600.0 / (111320.0 * math.cos(math.radians(30.5))),
+            delta=1e-6)
 
-        # 投影模型 (EPSG:32650)：反算应接近 center_wgs84
+        # 投影模型 (EPSG:32650)：本地原点必须精确落在 center_wgs84 上
         proj_model = wev.build_environment_view(_summary(), {}, points=[], epsg=32650)
         center = proj_model["frame"]["center"]
         self.assertIsNotNone(center["lon"])
         self.assertIsNotNone(center["lat"])
+        ll_origin_proj = wev.model_to_lonlat(proj_model, 0.0, 0.0)
+        self.assertIsNotNone(ll_origin_proj)
+        self.assertAlmostEqual(ll_origin_proj["lon"], center["lon"], places=6)
+        self.assertAlmostEqual(ll_origin_proj["lat"], center["lat"], places=6)
         ll_proj = wev.model_to_lonlat(proj_model, 1000.0, -1000.0)
         self.assertIsNotNone(ll_proj)
-        self.assertGreater(ll_proj["lon"], center["lon"])
-        self.assertLess(ll_proj["lat"], center["lat"])
+        # 带容差的数值断言：常量写反（用纬度常量算经度）会立刻失败。
+        self.assertAlmostEqual(
+            ll_proj["lon"],
+            center["lon"] + 1000.0 / (
+                111320.0 * math.cos(math.radians(center["lat"]))),
+            delta=1e-6)
+        self.assertAlmostEqual(
+            ll_proj["lat"], center["lat"] - 1000.0 / 110540.0, delta=1e-6)
 
     def test_model_to_lonlat_missing_or_invalid_center_and_format(self):
         empty_model = wev.build_environment_view({}, {}, points=[], epsg=0)
@@ -191,7 +206,7 @@ class EnvironmentViewModelTests(unittest.TestCase):
         self.assertEqual(wev.format_lonlat(None), "经纬度未知")
         self.assertEqual(
             wev.format_lonlat({"lon": 114.512344, "lat": 30.512344}),
-            "约 经度 114.51234°，纬度 30.51234°")
+            "约 经度 114.512°，纬度 30.512°")
 
 
 class EnvironmentViewDialogTests(unittest.TestCase):
@@ -235,7 +250,7 @@ class EnvironmentViewDialogTests(unittest.TestCase):
         dialog = wev.EnvironmentMapDialog(root, model)
         try:
             root.update_idletasks()
-            self.assertEqual(dialog._cursor_var.get(), "经纬度：—")
+            self.assertEqual(dialog._cursor_var.get(), "鼠标位置：—")
             sx, sy = dialog._to_screen(500.0, 500.0)
             dialog._on_motion(SimpleNamespace(x=sx, y=sy))
             text = dialog._cursor_var.get()
@@ -243,10 +258,10 @@ class EnvironmentViewDialogTests(unittest.TestCase):
             self.assertIn("经度", text)
             self.assertIn("纬度", text)
             dialog._on_leave()
-            self.assertEqual(dialog._cursor_var.get(), "经纬度：—")
+            self.assertEqual(dialog._cursor_var.get(), "鼠标位置：—")
             dialog._on_motion(SimpleNamespace(x=sx, y=sy))
             dialog.update_model(wev.build_environment_view({}, {}, points=[], epsg=0))
-            self.assertEqual(dialog._cursor_var.get(), "经纬度：—")
+            self.assertEqual(dialog._cursor_var.get(), "鼠标位置：—")
             dialog._on_motion(SimpleNamespace(x=10, y=10))
             self.assertEqual(dialog._cursor_var.get(), "经纬度未知")
         finally:
