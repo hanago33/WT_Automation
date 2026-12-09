@@ -1361,6 +1361,102 @@ class WizardPanelHarness(unittest.TestCase):
                 for index in range(preview[0].index("end"))]
         self.assertEqual(tabs, ["参数与材料", "🛠 详细设置", "混排机型/版本"])
 
+    def test_detailed_tab_opens_advanced_dialog_once_and_reopens_via_button(self):
+        """选中「🛠 详细设置」页签直接弹出设置窗口；已打开时不重入；关闭后按钮可再开。"""
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.app.project_work_dir = tmp
+        self.app.project_params = {}
+        self.app._wizard_project_summary_or_none = MagicMock(
+            return_value=self._preview_summary(tmp))
+        self.app._wizard_open_project_preview()
+
+        notebooks = []
+
+        def walk(widget):
+            for child in widget.winfo_children():
+                if "Notebook" in child.winfo_class():
+                    notebooks.append(child)
+                walk(child)
+
+        for dialog in [w for w in self.root.winfo_children()
+                       if isinstance(w, tk.Toplevel)]:
+            walk(dialog)
+        preview = [nb for nb in notebooks if nb.tab(0, "text") == "参数与材料"][0]
+
+        def _adv_dialogs():
+            out = []
+            for w in self.root.winfo_children():
+                if isinstance(w, tk.Toplevel):
+                    try:
+                        if "详细设置 — CFD / 综合 / 极风" in str(w.title()):
+                            out.append(w)
+                    except Exception:
+                        pass
+            return out
+
+        self.assertEqual(_adv_dialogs(), [])
+        preview.select(1)
+        self.root.update()
+        opened = _adv_dialogs()
+        self.assertEqual(len(opened), 1)
+
+        # 窗口还开着时切走再切回，不建第二个
+        preview.select(0)
+        self.root.update()
+        preview.select(1)
+        self.root.update()
+        self.assertEqual(len(_adv_dialogs()), 1)
+
+        # 关闭后点「再次打开详细设置…」仍能打开
+        try:
+            opened[0].grab_release()
+        except Exception:
+            pass
+        getattr(opened[0], "destroy")()
+        self.root.update()
+        self.assertEqual(_adv_dialogs(), [])
+
+        reopen = [button for button in self._preview_buttons()
+                  if "再次打开详细设置" in str(button.cget("text"))]
+        self.assertEqual(len(reopen), 1)
+        reopen[0].invoke()
+        self.root.update()
+        reopened = _adv_dialogs()
+        self.assertEqual(len(reopened), 1)
+
+    def test_mixed_tab_hides_writer_contract_note_when_ui_notes_off(self):
+        """uiNotesVisible=False（默认）时混排页签不出现「写者契约」小字；开启后出现。"""
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.app.project_work_dir = tmp
+        self.app.project_params = {}
+        self.app._wizard_project_summary_or_none = MagicMock(
+            return_value=self._preview_summary(tmp))
+
+        def _find_contract_labels():
+            found = []
+
+            def walk(widget):
+                for child in widget.winfo_children():
+                    if isinstance(child, tk.Label) and "写者契约" in str(child.cget("text")):
+                        found.append(child)
+                    walk(child)
+
+            for dialog in [w for w in self.root.winfo_children()
+                           if isinstance(w, tk.Toplevel)]:
+                walk(dialog)
+            return found
+
+        self.app._ui_notes_visible = False
+        self.app._wizard_open_project_preview()
+        self.assertEqual(_find_contract_labels(), [])
+        self._destroy_preview_toplevels()
+
+        self.app._ui_notes_visible = True
+        self.app._wizard_open_project_preview()
+        self.assertEqual(len(_find_contract_labels()), 1)
+
     def test_advanced_settings_clears_stale_extreme_reference(self):
         """旧 params 里的极风参照塔不在本项目：打开弹窗即清除并显式告警，保存回落第一塔。"""
         import wt_project_workdir_parser as wp
