@@ -17,6 +17,7 @@ from typing import Any, Callable, Optional
 import mup_compute_wait as mcw
 import mup_project_readback as mpr
 import mup_weather_import as mw
+import wt_library_cache as wlc
 import wt_theme_qt as _qt_theme
 
 try:
@@ -177,8 +178,13 @@ if QT_AVAILABLE:
 
             self._btn_refresh = QPushButton("🔄 读取工程站点树", self)
             self._btn_refresh.setProperty("role", "primary")
-            self._btn_refresh.clicked.connect(self.refresh_tree)
+            self._btn_refresh.clicked.connect(lambda _=False: self.refresh_tree())
             bar.addWidget(self._btn_refresh)
+
+            self._btn_force_refresh = QPushButton("🩺 强制全量重扫", self)
+            self._btn_force_refresh.setToolTip("绕过本地缓存强制重新回读 Projects / Sites / Cases")
+            self._btn_force_refresh.clicked.connect(lambda _=False: self.refresh_tree(force_refresh=True))
+            bar.addWidget(self._btn_force_refresh)
             root.addLayout(bar)
 
             # 左右分栏：左树 / 右侧工况健康与快捷发算卡
@@ -268,7 +274,7 @@ if QT_AVAILABLE:
             lay.addWidget(s)
             return {"frame": card, "value": v, "sub": s}
 
-        def apply_loaded_tree(self, data: dict[str, Any], db_name: str = "") -> None:
+        def apply_loaded_tree(self, data: dict[str, Any], db_name: str = "", *, from_cache: bool = False) -> None:
             self._tree_data = dict(data or {})
             projects = self._tree_data.get("projects") or []
             sites = self._tree_data.get("sites") or []
@@ -279,24 +285,26 @@ if QT_AVAILABLE:
             self._kpi_sites["value"].setText(f"{len(sites)} 个")
             self._kpi_cases["value"].setText(f"{n_cases} 个")
             self._kpi_orphans["value"].setText(f"{len(orphans)} 个")
+            cache_note = "（本地缓存命中）" if from_cache else ""
             self._status_lbl.setText(
-                f"已加载 {db_name or '目标库'}：{len(projects)} 工程 · {len(sites)} 站点 · {n_cases} 工况"
+                f"已加载 {db_name or '目标库'}：{len(projects)} 工程 · {len(sites)} 站点 · {n_cases} 工况{cache_note}"
             )
             self._rebuild_tree()
 
-        def refresh_tree(self) -> None:
+        def refresh_tree(self, *, force_refresh: bool = False) -> None:
             db = str(self._db_getter() or "").strip()
             if not db or self._loading:
                 return
             self._loading = True
             self._btn_refresh.setEnabled(False)
+            self._btn_force_refresh.setEnabled(False)
             self._status_lbl.setText(f"正在回读 {db} 工程站点结构…")
 
             def _worker() -> None:
                 try:
-                    res = mpr.read_project_tree(db)
+                    res, from_cache = wlc.read_project_tree_cached(db, force_refresh=force_refresh)
                     if res.ok or (res.data or {}).get("sites"):
-                        self._q.put(("tree", (res.data or {}, db)))
+                        self._q.put(("tree", (res.data or {}, db, from_cache)))
                     else:
                         self._q.put(("error", res.message))
                 except Exception as exc:  # noqa: BLE001
@@ -315,71 +323,81 @@ if QT_AVAILABLE:
                 if kind == "tree":
                     self._loading = False
                     self._btn_refresh.setEnabled(True)
-                    data, db = payload
-                    self.apply_loaded_tree(data, db)
+                    self._btn_force_refresh.setEnabled(True)
+                    if len(payload) == 3:
+                        data, db, from_cache = payload
+                    else:
+                        data, db = payload
+                        from_cache = False
+                    self.apply_loaded_tree(data, db, from_cache=from_cache)
                 elif kind == "detail":
                     self._apply_case_health(payload)
                 elif kind == "error":
                     self._loading = False
                     self._btn_refresh.setEnabled(True)
+                    self._btn_force_refresh.setEnabled(True)
                     self._status_lbl.setText(f"读取工程树失败: {payload}")
             if not self._loading and self._timer.isActive():
                 self._timer.stop()
 
         def _rebuild_tree(self) -> None:
-            self._tree.clear()
-            needle = self._search_edit.text().strip().casefold()
-            projects = self._tree_data.get("projects") or []
-            sites = self._tree_data.get("sites") or []
-            orphans = self._tree_data.get("orphan_cases") or []
+            self._tree.setUpdatesEnabled(False)
+            try:
+                self._tree.clear()
+                needle = self._search_edit.text().strip().casefold()
+                projects = self._tree_data.get("projects") or []
+                sites = self._tree_data.get("sites") or []
+                orphans = self._tree_data.get("orphan_cases") or []
 
-            if projects:
-                p_root = QTreeWidgetItem(["📁 工程项目清单", f"{len(projects)} 项"])
-                for p in projects:
-                    pname = str(p.get("name") or p.get("id") or "")
-                    if needle and needle not in pname.casefold():
-                        continue
-                    it = QTreeWidgetItem([f"📋 {pname}", str(p.get("description") or "")])
-                    it.setData(0, Qt.ItemDataRole.UserRole, {"kind": "project", "obj": p})
-                    p_root.addChild(it)
-                if p_root.childCount() > 0 or not needle:
-                    self._tree.addTopLevelItem(p_root)
-                    p_root.setExpanded(True)
+                if projects:
+                    p_root = QTreeWidgetItem(["📁 工程项目清单", f"{len(projects)} 项"])
+                    for p in projects:
+                        pname = str(p.get("name") or p.get("id") or "")
+                        if needle and needle not in pname.casefold():
+                            continue
+                        it = QTreeWidgetItem([f"📋 {pname}", str(p.get("description") or "")])
+                        it.setData(0, Qt.ItemDataRole.UserRole, {"kind": "project", "obj": p})
+                        p_root.addChild(it)
+                    if p_root.childCount() > 0 or not needle:
+                        self._tree.addTopLevelItem(p_root)
+                        p_root.setExpanded(True)
 
-            s_root = QTreeWidgetItem(["📍 站点与模拟工况树", f"{len(sites)} 站点"])
-            for s in sites:
-                sname = str(s.get("name") or s.get("id") or "")
-                cases = s.get("cases") or []
-                rad = s.get("radius")
-                rad_txt = f"R={rad:g}m" if isinstance(rad, (int, float)) else ""
-                s_hit = not needle or needle in sname.casefold()
-                child_items = []
-                for c in cases:
-                    cname = str(c.get("name") or c.get("id") or "")
-                    if s_hit or (needle in cname.casefold()):
-                        crad = c.get("radius")
-                        crad_txt = f"R={crad:g}m" if isinstance(crad, (int, float)) else ""
-                        ci = QTreeWidgetItem([f"🧭 {cname}", f"EPSG/中心 {c.get('center_x')},{c.get('center_y')} {crad_txt}"])
-                        ci.setData(0, Qt.ItemDataRole.UserRole, {"kind": "case", "site": s, "obj": c})
-                        child_items.append(ci)
-                if s_hit or child_items:
-                    si = QTreeWidgetItem([f"🏔 {sname}", f"{len(cases)} 工况 {rad_txt}"])
-                    si.setData(0, Qt.ItemDataRole.UserRole, {"kind": "site", "obj": s})
-                    for ci in child_items:
-                        si.addChild(ci)
-                    si.setExpanded(True)
-                    s_root.addChild(si)
-            if s_root.childCount() > 0 or not needle:
-                self._tree.addTopLevelItem(s_root)
-                s_root.setExpanded(True)
+                s_root = QTreeWidgetItem(["📍 站点与模拟工况树", f"{len(sites)} 站点"])
+                for s in sites:
+                    sname = str(s.get("name") or s.get("id") or "")
+                    cases = s.get("cases") or []
+                    rad = s.get("radius")
+                    rad_txt = f"R={rad:g}m" if isinstance(rad, (int, float)) else ""
+                    s_hit = not needle or needle in sname.casefold()
+                    child_items = []
+                    for c in cases:
+                        cname = str(c.get("name") or c.get("id") or "")
+                        if s_hit or (needle in cname.casefold()):
+                            crad = c.get("radius")
+                            crad_txt = f"R={crad:g}m" if isinstance(crad, (int, float)) else ""
+                            ci = QTreeWidgetItem([f"🧭 {cname}", f"EPSG/中心 {c.get('center_x')},{c.get('center_y')} {crad_txt}"])
+                            ci.setData(0, Qt.ItemDataRole.UserRole, {"kind": "case", "site": s, "obj": c})
+                            child_items.append(ci)
+                    if s_hit or child_items:
+                        si = QTreeWidgetItem([f"🏔 {sname}", f"{len(cases)} 工况 {rad_txt}"])
+                        si.setData(0, Qt.ItemDataRole.UserRole, {"kind": "site", "obj": s})
+                        for ci in child_items:
+                            si.addChild(ci)
+                        si.setExpanded(True)
+                        s_root.addChild(si)
+                if s_root.childCount() > 0 or not needle:
+                    self._tree.addTopLevelItem(s_root)
+                    s_root.setExpanded(True)
 
-            if orphans and not needle:
-                o_root = QTreeWidgetItem(["⚠ 孤立工况 (无有效 Site)", f"{len(orphans)} 个"])
-                for c in orphans:
-                    ci = QTreeWidgetItem([f"🧭 {c.get('name') or c.get('id')}", str(c.get("id") or "")])
-                    ci.setData(0, Qt.ItemDataRole.UserRole, {"kind": "case", "site": {}, "obj": c})
-                    o_root.addChild(ci)
-                self._tree.addTopLevelItem(o_root)
+                if orphans and not needle:
+                    o_root = QTreeWidgetItem(["⚠ 孤立工况 (无有效 Site)", f"{len(orphans)} 个"])
+                    for c in orphans:
+                        ci = QTreeWidgetItem([f"🧭 {c.get('name') or c.get('id')}", str(c.get("id") or "")])
+                        ci.setData(0, Qt.ItemDataRole.UserRole, {"kind": "case", "site": {}, "obj": c})
+                        o_root.addChild(ci)
+                    self._tree.addTopLevelItem(o_root)
+            finally:
+                self._tree.setUpdatesEnabled(True)
 
         def _on_selection_changed(self) -> None:
             items = self._tree.selectedItems()
