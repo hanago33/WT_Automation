@@ -23,6 +23,18 @@ from datetime import datetime
 from tkinter import filedialog, messagebox, simpledialog, ttk
 import tkinter.font as tkfont
 
+# --splash-ipc：开屏动画子进程入口，必须在业务模块导入前处理。
+# 打包后的 exe 用同一个入口拉起动画（不能直接 -m module）。
+if "--splash-ipc" in sys.argv:
+    _flag_idx = sys.argv.index("--splash-ipc") + 1
+    _splash_flag = sys.argv[_flag_idx] if _flag_idx < len(sys.argv) else ""
+    try:
+        from wt_splash_screen import run_splash_ipc
+        run_splash_ipc(_splash_flag)
+    except Exception:  # noqa: BLE001 —— 动画失败绝不能阻塞主程序
+        pass
+    sys.exit(0)
+
 import wt_dpi
 import wt_theme
 import wt_logging
@@ -30512,12 +30524,29 @@ def main():
         return
     profile_result = _apply_mup_profile_on_startup()
     wt_dpi.enable_process_dpi_awareness()
+
+    # 开屏动画在独立进程播放，主进程构建 Tk 界面期间动画不掉帧；
+    # PySide6 缺失或 --no-splash 时静默跳过，不影响总控台启动。
+    splash_proc, splash_flag = None, None
+    try:
+        from wt_splash_screen import start_splash_process, finish_splash_process
+        splash_proc, splash_flag = start_splash_process(
+            os.path.dirname(os.path.abspath(__file__)),
+            enabled="--no-splash" not in sys.argv,
+        )
+    except Exception:  # noqa: BLE001 —— 动画模块缺失不应阻断启动
+        pass
+
     root = tk.Tk()
     wt_dpi.compute_scale(root)
     app = LauncherApp(root)
     try:
         app.show_startup_profile_note(profile_result)
     except Exception:  # noqa: BLE001 —— 提示失败不阻断启动
+        pass
+    try:
+        finish_splash_process(splash_proc, splash_flag)
+    except Exception:  # noqa: BLE001 —— 动画收尾失败不应阻断启动
         pass
     root.mainloop()
 
