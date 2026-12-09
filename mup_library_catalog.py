@@ -46,18 +46,6 @@ class ReferenceItem:
 
 
 @dataclasses.dataclass
-class CatalogSnapshot:
-    """三大资料库目录与统计概览快照（支持本地缓存命中标记）。"""
-
-    db: str
-    weather: list[WeatherCatalogEntry] = dataclasses.field(default_factory=list)
-    geodata: list[GeoCatalogEntry] = dataclasses.field(default_factory=list)
-    turbines: list[TurbineCatalogEntry] = dataclasses.field(default_factory=list)
-    statistics: CatalogStatistics = dataclasses.field(default_factory=lambda: CatalogStatistics(db=""))
-    from_cache: bool = False
-
-
-@dataclasses.dataclass
 class WeatherCatalogEntry:
     """`dbo.Climatologies` 统一目录条目。"""
 
@@ -222,7 +210,7 @@ class CatalogStatistics:
 
 @dataclasses.dataclass
 class CatalogSnapshot:
-    """三大资料库目录与统计概览快照（支持本地缓存命中标记）。"""
+    """三大资料库目录与统计概览快照（支持本地缓存标记）。"""
 
     db: str
     weather: list[WeatherCatalogEntry] = dataclasses.field(default_factory=list)
@@ -1014,16 +1002,21 @@ def load_catalog_snapshot(
 ) -> CatalogSnapshot:
     """加载三大资料库目录与统计快照（支持本地缓存校验 + 3 路并发扫描）。
 
-    - ``use_cache=True`` 且指纹匹配时直接返回缓存，跳过全量聚合；
-    - 缓存未命中或 ``force_refresh=True`` 时在 ``ThreadPoolExecutor(max_workers=3)``
-      中并行执行气象 / 地理 / 机型目录扫描（``mup_sql.run_sql`` 每次独立子进程连接）；
+    - ``use_cache=True`` 且指纹匹配时直接返回缓存（30s TTL 内复用指纹，过期则实时探测最新），跳过全量聚合；
+    - 缓存未命中或 ``force_refresh=True`` 时绕过指纹 TTL，在
+      ``ThreadPoolExecutor(max_workers=3)`` 中并行执行气象 / 地理 / 机型目录扫描
+      （``mup_sql.run_sql`` 每次独立子进程连接）；
     - ``include_orphan_files`` 默认 ``False``，不阻塞首屏。
     """
     db_name = _text(db)
     if not db_name:
         raise ValueError("目标库不能为空")
 
-    fp = wlc.probe_catalog_fingerprint(db_name) if (use_cache and include_refs) else None
+    fp = (
+        wlc.probe_catalog_fingerprint(db_name)
+        if (use_cache and include_refs and not force_refresh)
+        else None
+    )
     if use_cache and include_refs and not force_refresh and fp is not None:
         cached = wlc.load_catalog_cache(db_name, fingerprint=fp)
         if cached is not None:
@@ -1058,8 +1051,8 @@ def load_catalog_snapshot(
     )
 
     if use_cache and include_refs:
-        if fp is None:
-            fp = wlc.probe_catalog_fingerprint(db_name)
+        if fp is None or force_refresh:
+            fp = wlc.probe_catalog_fingerprint(db_name, force_refresh=True)
         if fp is not None:
             wlc.save_catalog_cache(
                 db_name,

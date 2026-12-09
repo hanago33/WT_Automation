@@ -95,6 +95,22 @@ class TestLibraryCatalogQt(unittest.TestCase):
         )
         return weather, geodata, turbines, stats
 
+    def _drain_widget(self, widget, timeout_s: float = 3.0) -> None:
+        import time
+        deadline = time.monotonic() + timeout_s
+        while (
+            widget._loading
+            or widget._orphan_loading
+            or widget._validating
+            or widget._action_busy
+            or widget._pending_detail_tokens
+            or widget._pending_action_tokens
+            or not widget._q.empty()
+        ) and time.monotonic() < deadline:
+            self.app.processEvents()
+            time.sleep(0.01)
+        self.app.processEvents()
+
     def test_kpi_cards_filters_and_visualizers(self) -> None:
         w, g, t, s = self._sample_snapshot()
         widget = _cqt.LibraryCatalogWidget(
@@ -105,6 +121,12 @@ class TestLibraryCatalogQt(unittest.TestCase):
         self.addCleanup(widget.close)
         widget.resize(1040, 660)
         widget.apply_loaded_snapshot(weather=w, geodata=g, turbines=t, stats=s)
+        self._drain_widget(widget)
+
+        self.assertFalse(hasattr(widget, "_seg_btns"))
+        self.assertIs(widget._kpi_weather["frame"].property("selectedDomain"), True)
+        self.assertIs(widget._kpi_geo["frame"].property("selectedDomain"), False)
+        self.assertEqual(widget._btn_health_check.text(), "🩺 资料库体检")
 
         self.assertEqual(widget._kpi_weather["value"].text(), "2 站")
         self.assertEqual(widget._kpi_geo["value"].text(), "1 条")
@@ -112,6 +134,15 @@ class TestLibraryCatalogQt(unittest.TestCase):
         self.assertEqual(widget._table.rowCount(), 2)
         self.assertEqual(widget._weather_height_table.rowCount(), 1)
         self.assertEqual(widget._ref_list.count(), 1)
+        self.assertTrue(widget._btn_check_ref.isEnabled())
+        self.assertTrue(widget._btn_edit.isEnabled())
+        self.assertTrue(widget._btn_delete.isEnabled())
+
+        # 无选中条目时，单项操作按钮应禁用
+        widget._table.clearSelection()
+        self.assertFalse(widget._btn_check_ref.isEnabled())
+        self.assertFalse(widget._btn_edit.isEnabled())
+        self.assertFalse(widget._btn_delete.isEnabled())
 
         # 隐藏内置样本筛选
         widget._hide_builtin_cb.setChecked(True)
@@ -120,6 +151,8 @@ class TestLibraryCatalogQt(unittest.TestCase):
 
         # 切换地理库 + 预览绘制 + 交互二维地图入口可用
         widget.set_domain(_cqt.DOMAIN_GEODATA)
+        self._drain_widget(widget)
+        self.assertIs(widget._kpi_geo["frame"].property("selectedDomain"), True)
         self.assertEqual(widget._viz_stack.currentIndex(), 1)
         self.assertIn("完全覆盖", widget._geo_preview._status_text)
         self.assertTrue(widget._btn_geo_2d.isEnabled())
@@ -132,6 +165,8 @@ class TestLibraryCatalogQt(unittest.TestCase):
 
         # 切换风机库 + QPainter Power/Ct 曲线渲染 + 鼠标悬浮读数
         widget.set_domain(_cqt.DOMAIN_TURBINE)
+        self._drain_widget(widget)
+        self.assertIs(widget._kpi_turbine["frame"].property("selectedDomain"), True)
         self.assertEqual(widget._viz_stack.currentIndex(), 2)
         self.assertEqual(widget._curve_chart.series_count(), 2)
         pix_curve = widget._curve_chart.grab()
@@ -161,10 +196,100 @@ class TestLibraryCatalogQt(unittest.TestCase):
         self.assertEqual(wb._tabs.count(), 4)
         self.assertTrue(wb._btn_run.isVisibleTo(wb))
 
-        cat_dlg = _cqt.LibraryCatalogDialogQt(None, default_db="MUPLocalDb_verify", auto_refresh=False)
+        cat_dlg = _cqt.LibraryCatalogDialogQt(
+            None, default_db="MUPLocalDb_verify", default_vault="D:\\VaultRoot", auto_refresh=False
+        )
         self.addCleanup(cat_dlg.close)
-        self.assertEqual(cat_dlg._db_combo.currentText(), "MUPLocalDb_verify")
-        self.assertFalse(cat_dlg._apply_cb.isChecked())
+        self.assertFalse(hasattr(cat_dlg, "_db_combo"))
+        self.assertFalse(hasattr(cat_dlg, "_apply_cb"))
+        self.assertIn("MUPLocalDb_verify", cat_dlg._context_lbl.text())
+        self.assertIn("D:\\VaultRoot", cat_dlg._context_lbl.text())
+        self.assertIs(cat_dlg._write_mode_combo.currentData(), False)
+        self.assertFalse(cat_dlg._allow_prod_cb.isEnabled())
+        self.assertEqual(cat_dlg._allow_prod_cb.styleSheet(), "")
+        cat_dlg._write_mode_combo.setCurrentIndex(1)
+        self.assertIs(cat_dlg._write_mode_combo.currentData(), True)
+        self.assertTrue(cat_dlg._allow_prod_cb.isEnabled())
+
+    def test_async_selection_discards_stale_and_search_debounced(self) -> None:
+        import threading
+        import time
+
+        w, g, t, s = self._sample_snapshot()
+        gate_first = threading.Event()
+
+        def fake_detail(db, cid):
+            if cid == "w1":
+                gate_first.wait(timeout=3.0)
+                return {
+                    "id": cid, "name": "Mast_Test_STALE",
+                    "heights": [{"id": "h1", "meter": 100.0, "discriminator": "MTDClimatologyHeight",
+                                 "stability_count": 1, "freq_count": 1, "ti_count": 1,
+                                 "tisd_count": 1, "ts_count": 1, "corrected_ts_count": 0}],
+                    "references": [mlc.ReferenceItem(source_type="wra_config", table="T", record_id="stale", label="STALE_REF", site_name="S")],
+                }
+            return {
+                "id": cid, "name": "Mast_Builtin_FRESH",
+                "heights": [
+                    {"id": "h2", "meter": 80.0, "discriminator": "MTDClimatologyHeight",
+                     "stability_count": 1, "freq_count": 1, "ti_count": 1,
+                     "tisd_count": 0, "ts_count": 0, "corrected_ts_count": 0},
+                    {"id": "h3", "meter": 120.0, "discriminator": "MTDClimatologyHeight",
+                     "stability_count": 1, "freq_count": 1, "ti_count": 1,
+                     "tisd_count": 0, "ts_count": 0, "corrected_ts_count": 0},
+                ],
+                "references": [],
+            }
+
+        backend = self._sample_backend()
+        backend.get_weather_detail = fake_detail
+        widget = _cqt.LibraryCatalogWidget(
+            db_getter=lambda: "MUPLocalDb_verify",
+            catalog_backend=backend,
+        )
+        self.addCleanup(widget.close)
+        widget.apply_loaded_snapshot(weather=w, geodata=g, turbines=t, stats=s)
+        # 快速切换到第 2 行，然后放行第 1 行慢返回
+        widget._table.selectRow(1)
+        gate_first.set()
+        self._drain_widget(widget)
+        self.assertEqual(widget._weather_height_table.rowCount(), 2)
+        self.assertEqual(widget._ref_list.item(0).text(), "✓ 库内无任何引用（自定义条目可安全删除）")
+
+        # 搜索防抖：立即触发 timer 而不阻塞主线程重建
+        widget._search_edit.setText("Builtin")
+        self.assertTrue(widget._search_timer.isActive())
+        deadline = time.monotonic() + 1.5
+        while widget._search_timer.isActive() and time.monotonic() < deadline:
+            self.app.processEvents()
+            time.sleep(0.02)
+        self.app.processEvents()
+        self.assertEqual(widget._table.rowCount(), 1)
+
+    def test_large_catalog_batched_population(self) -> None:
+        import time
+        weather = [
+            mlc.WeatherCatalogEntry(
+                id=f"w{i}", name=f"Mast_{i:03d}", heights=[100.0],
+                has_freq=True, has_ti=True, ref_count=0,
+            )
+            for i in range(450)
+        ]
+        stats = mlc.CatalogStatistics(db="MUPLocalDb_verify", weather_count=450, weather_complete_count=450)
+        widget = _cqt.LibraryCatalogWidget(
+            db_getter=lambda: "MUPLocalDb_verify",
+            catalog_backend=self._sample_backend(),
+        )
+        self.addCleanup(widget.close)
+        widget.apply_loaded_snapshot(weather=weather, geodata=[], turbines=[], stats=stats)
+        deadline = time.monotonic() + 3.0
+        while widget._table.item(449, 0) is None and time.monotonic() < deadline:
+            self.app.processEvents()
+            time.sleep(0.01)
+        self._drain_widget(widget)
+        self.assertEqual(widget._table.rowCount(), 450)
+        self.assertIsNotNone(widget._table.item(449, 0))
+        self.assertEqual(widget._table.item(449, 0).text(), "Mast_449")
 
     def test_refresh_defers_orphan_files_and_health_check_forces_precise(self) -> None:
         import time
@@ -213,6 +338,263 @@ class TestLibraryCatalogQt(unittest.TestCase):
             time.sleep(0.02)
         self.assertEqual(calls[1], (False, True, True))
         self.assertIn("孤立Files 9", widget._kpi_health["sub"].text())
+
+    def test_t5_check_ref_delete_edit_async_nonblocking_token_discard_and_error_handling(self) -> None:
+        """T5 & P1-3 & P2-4: 查引用/安全删除/编辑异步立即返回(<50ms)、按钮禁用、陈旧 token 丢弃及异常写状态栏。"""
+        import threading
+        import time
+        from unittest.mock import patch
+
+        w, g, t, s = self._sample_snapshot()
+        ref_calls: list[tuple[str, str]] = []
+        gate_slow_ref = threading.Event()
+
+        def fake_check_refs(db, domain, item_id, item_name=""):
+            ref_calls.append((domain, item_id))
+            if item_id == "w1":
+                time.sleep(0.3)
+                return [
+                    mlc.ReferenceItem(
+                        source_type="wra", table="WRA", record_id="r1",
+                        label="HARD_REF", site_name="S1", hard=True, note="blocked",
+                    )
+                ]
+            if item_id == "w0":
+                return []
+            raise RuntimeError("backend check_references exploded")
+
+        def fake_delete(db, domain, item_id, *, apply=False, allow_prod=False, out_dir=""):
+            time.sleep(0.15)
+            return mlc.MutationResult(
+                ok=True, code="DRY_RUN", message="已生成删除计划", kind=domain,
+                item_id=item_id, apply=apply, plan_dir=str(out_dir or "audit"),
+            )
+
+        def fake_rename(db, domain, item_id, updates, *, apply=False, allow_prod=False, out_dir=""):
+            time.sleep(0.15)
+            return mlc.MutationResult(
+                ok=True, code="DRY_RUN", message=f"已改名 {updates.get('name')}",
+                kind=domain, item_id=item_id, apply=apply, plan_dir=str(out_dir or "audit"),
+            )
+
+        backend = self._sample_backend()
+        orig_detail = backend.get_weather_detail
+        backend.get_weather_detail = (
+            lambda db, cid: {"id": cid, "name": "Mast_Builtin", "heights": [], "references": []}
+            if cid == "w0"
+            else orig_detail(db, cid)
+        )
+        backend.check_references = fake_check_refs
+        backend.safe_delete_item = fake_delete
+        backend.rename_or_update_metadata = fake_rename
+
+        widget = _cqt.LibraryCatalogWidget(
+            db_getter=lambda: "MUPLocalDb_verify",
+            apply_getter=lambda: False,
+            out_dir_getter=lambda: "audit_tmp",
+            catalog_backend=backend,
+        )
+        self.addCleanup(widget.close)
+        widget.apply_loaded_snapshot(weather=w, geodata=g, turbines=t, stats=s)
+        self._drain_widget(widget)
+
+        # 1) 查引用：0.3s 慢查询下 <50ms 立即返回，期间 3 个按钮禁用、状态栏提示“正在查询”，drain 后更新引用列表并恢复按钮
+        t0 = time.monotonic()
+        widget._on_check_ref_clicked()
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 0.05)
+        self.assertFalse(widget._btn_check_ref.isEnabled())
+        self.assertFalse(widget._btn_edit.isEnabled())
+        self.assertFalse(widget._btn_delete.isEnabled())
+        self.assertIn("正在查询", widget._status_lbl.text())
+        self._drain_widget(widget)
+        self.assertTrue(widget._btn_check_ref.isEnabled())
+        self.assertIn("1 条硬引用", widget._status_lbl.text())
+
+        # 2) 重复点击/快速切换：先触发 w1 慢查引用，随即切换到 w0 -> 旧 w1 结果不得覆盖 w0
+        widget._table.selectRow(0)
+        self._drain_widget(widget)
+        widget._on_check_ref_clicked()
+        widget._table.selectRow(1)  # 切到 w0
+        self._drain_widget(widget)
+        self.assertEqual(widget._ref_list.item(0).text(), "✓ 库内无任何引用（自定义条目可安全删除）")
+
+        # 3) 安全删除：先异步查引用 -> 主线程确认 & _confirm_write_gate -> 后台执行 safe_delete_item
+        w0_unlocked = mlc.WeatherCatalogEntry(
+            id="w_free", name="Mast_Free", heights=[100.0],
+            has_freq=True, has_ti=True, ref_count=0, access_level=2,
+        )
+        widget.apply_loaded_snapshot(weather=[w0_unlocked], geodata=[], turbines=[], stats=s)
+        widget._weather_detail_cache["w_free"] = {"id": "w_free", "name": "Mast_Free", "heights": [], "references": []}
+        self._drain_widget(widget)
+
+        def fake_refs_slow_free(db, domain, item_id, item_name=""):
+            if item_id == "w_free":
+                gate_slow_ref.wait(timeout=2.0)
+                return []
+            raise RuntimeError("boom_ref")
+
+        backend.check_references = fake_refs_slow_free
+        gate_slow_ref.clear()
+        with patch.object(_cqt.QMessageBox, "question", return_value=_cqt.QMessageBox.StandardButton.Yes) as m_q, \
+             patch.object(_cqt.QMessageBox, "information") as m_info:
+            t_del0 = time.monotonic()
+            widget._on_delete_clicked()
+            del_elapsed = time.monotonic() - t_del0
+            self.assertLess(del_elapsed, 0.05)
+            self.assertFalse(widget._btn_delete.isEnabled())
+            self.assertIn("正在查询", widget._status_lbl.text())
+            gate_slow_ref.set()
+            self._drain_widget(widget)
+            m_q.assert_called_once()
+            m_info.assert_called_once()
+        self.assertTrue(widget._btn_delete.isEnabled())
+        self.assertIn("安全删除完成", widget._status_lbl.text())
+
+        # 4) 编辑元数据异步执行并在完成后弹出提示
+        class _FakeEditDlg:
+            def __init__(self, *args, **kwargs):
+                pass
+            def exec(self):
+                return _cqt.QDialog.DialogCode.Accepted
+            def collect_updates(self):
+                return {"name": "Mast_Free_Renamed"}
+
+        with patch.object(_cqt, "CatalogMetadataDialogQt", _FakeEditDlg), \
+             patch.object(_cqt.QMessageBox, "information") as m_info:
+            widget._on_edit_clicked()
+            self.assertFalse(widget._btn_edit.isEnabled())
+            self.assertIn("正在提交", widget._status_lbl.text())
+            self._drain_widget(widget)
+            m_info.assert_called_once()
+        self.assertTrue(widget._btn_edit.isEnabled())
+        self.assertIn("Mast_Free_Renamed", widget._status_lbl.text())
+
+        # 5) worker 异常写回状态栏且恢复按钮（P2-4）
+        w_err = mlc.WeatherCatalogEntry(
+            id="w_err", name="Mast_Err", heights=[100.0],
+            has_freq=True, has_ti=True, ref_count=0, access_level=2,
+        )
+        widget.apply_loaded_snapshot(weather=[w_err], geodata=[], turbines=[], stats=s)
+        self._drain_widget(widget)
+        widget._on_check_ref_clicked()
+        self._drain_widget(widget)
+        self.assertTrue(widget._btn_check_ref.isEnabled())
+        self.assertIn("查引用失败: boom_ref", widget._status_lbl.text())
+
+    def test_p2_turbine_version_switch_clears_placeholder_even_during_slow_initial_fetch(self) -> None:
+        """P2-6: 风机首次加载未返回时立刻切换性能版本，引用栏不得永久停在「正在异步…」。"""
+        import threading
+        w, g, t, s = self._sample_snapshot()
+        gate_v_all = threading.Event()
+
+        def fake_curves(db, tid, version_name=""):
+            if version_name == "":
+                gate_v_all.wait(timeout=2.0)
+            return [
+                {"curve_id": f"p_{version_name}", "mode": "power", "version": version_name or "V1",
+                 "air_density": 1.225, "points": [(3.0, 120.0), (10.0, 5000.0)]},
+            ]
+
+        backend = self._sample_backend()
+        backend.get_turbine_curve_series = fake_curves
+        backend.check_turbine_references = lambda db, tid: []
+
+        widget = _cqt.LibraryCatalogWidget(
+            db_getter=lambda: "MUPLocalDb_verify",
+            catalog_backend=backend,
+        )
+        self.addCleanup(widget.close)
+        widget.apply_loaded_snapshot(weather=w, geodata=g, turbines=t, stats=s)
+        widget.set_domain(_cqt.DOMAIN_TURBINE)
+        # 在 "" 全版本尚未返回前，立刻切换到 "V1"
+        widget._load_turbine_curves("t1", "V1")
+        gate_v_all.set()
+        self._drain_widget(widget)
+        self.assertNotIn("正在", widget._ref_list.item(0).text())
+        self.assertEqual(widget._ref_list.item(0).text(), "✓ 库内无任何引用（自定义条目可安全删除）")
+
+    def test_drain_exception_resets_action_state_and_selection_cancel_updates_status(self) -> None:
+        """收尾 1 & 3 & 5: drain 抛异常恢复动作按钮；切行取消读查询清状态；删除重读写入模式。"""
+        import threading
+        from unittest.mock import patch
+
+        w, g, t, s = self._sample_snapshot()
+        apply_flag = {"val": False}
+        seen_delete_apply = []
+        gate_refs = threading.Event()
+
+        backend = self._sample_backend()
+        orig_detail = backend.get_weather_detail
+        backend.get_weather_detail = (
+            lambda db, cid: {"id": cid, "name": "Mast_Builtin", "heights": [], "references": []}
+            if cid == "w0"
+            else orig_detail(db, cid)
+        )
+
+        def fake_refs_blocking(db, domain, eid, item_name=""):
+            gate_refs.wait(timeout=2.0)
+            return []
+
+        def fake_safe_delete(db, domain, eid, *, apply=False, allow_prod=False, out_dir=""):
+            seen_delete_apply.append(apply)
+            return mlc.MutationResult(
+                ok=True, code="OK" if apply else "DRY_RUN", message="已执行",
+                kind=domain, item_id=eid, apply=apply, plan_dir=str(out_dir or "audit"),
+            )
+
+        backend.check_references = fake_refs_blocking
+        backend.safe_delete_item = fake_safe_delete
+
+        widget = _cqt.LibraryCatalogWidget(
+            db_getter=lambda: "MUPLocalDb_verify",
+            apply_getter=lambda: apply_flag["val"],
+            out_dir_getter=lambda: "audit_tmp",
+            catalog_backend=backend,
+        )
+        self.addCleanup(widget.close)
+        widget.apply_loaded_snapshot(weather=w, geodata=g, turbines=t, stats=s)
+        self._drain_widget(widget)
+
+        # 收尾 3：点击查引用后立刻切换选中 -> 状态栏显示「已取消上一次查询」，不再残留「正在查询…」
+        gate_refs.clear()
+        widget._on_check_ref_clicked()
+        self.assertIn("正在查询", widget._status_lbl.text())
+        widget._table.selectRow(1)
+        self.assertEqual(widget._status_lbl.text(), "已取消上一次查询")
+        gate_refs.set()
+        self._drain_widget(widget)
+
+        # 收尾 1：_drain_queue 处理到会抛异常的 payload -> 复位 _action_busy/_action_is_write/_pending_action_tokens 并恢复按钮
+        widget._action_busy = True
+        widget._action_is_write = True
+        widget._pending_action_tokens.add(999)
+        widget._sync_selection_buttons(True)
+        self.assertFalse(widget._btn_check_ref.isEnabled())
+        widget._q.put(("delete_write_done", object()))  # 刻意非元组触发解包 TypeError 走进 except 兜底
+        widget._drain_queue()
+        self.assertFalse(widget._action_busy)
+        self.assertFalse(widget._action_is_write)
+        self.assertEqual(widget._pending_action_tokens, set())
+        self.assertTrue(widget._btn_check_ref.isEnabled())
+        self.assertTrue(widget._btn_edit.isEnabled())
+        self.assertTrue(widget._btn_delete.isEnabled())
+        self.assertIn("处理后台结果失败", widget._status_lbl.text())
+
+        # 收尾 5：删除查引用期间由 Dry-Run 改为 Apply -> 确认框文案与 safe_delete_item 都以当前新值为准
+        widget._table.selectRow(0)
+        self._drain_widget(widget)
+        gate_refs.clear()
+        apply_flag["val"] = False
+        widget._on_delete_clicked()
+        apply_flag["val"] = True  # 查询未完成前在 UI 上切到 Apply 模式
+        with patch.object(_cqt.QMessageBox, "question", return_value=_cqt.QMessageBox.StandardButton.Yes) as m_q, \
+             patch.object(_cqt.QMessageBox, "information"):
+            gate_refs.set()
+            self._drain_widget(widget)
+            m_q.assert_called_once()
+            self.assertIn("真正执行数据库 DELETE", m_q.call_args.args[2])
+        self.assertEqual(seen_delete_apply, [True])
 
 
 if __name__ == "__main__":

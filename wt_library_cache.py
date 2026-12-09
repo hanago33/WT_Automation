@@ -14,10 +14,13 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
 import tempfile
+import threading
+import time
 from typing import Any, Callable, Optional
 
 import mup_turbine_library as mtl
@@ -25,6 +28,32 @@ import mup_weather_import as mw
 
 
 SCHEMA_VERSION = "v1"
+FINGERPRINT_TTL_SECONDS = 30.0
+FINGERPRINT_PROBE_TIMEOUT = 10
+
+_FINGERPRINT_TTL_LOCK = threading.RLock()
+_FINGERPRINT_TTL_CACHE: dict[tuple[str, str, str, int], tuple[float, dict[str, dict[str, Any]]]] = {}
+_FINGERPRINT_TTL_SOURCE = threading.local()
+
+
+def last_fingerprint_was_ttl() -> bool:
+    """返回当前线程最近一次指纹探针是否直接复用了 30s TTL 缓存（非实时 SQL 探测）。"""
+    return bool(getattr(_FINGERPRINT_TTL_SOURCE, "from_ttl", False))
+
+
+def clear_fingerprint_cache(db: Optional[str] = None, *, kind: Optional[str] = None) -> None:
+    """清理进程内指纹 TTL 缓存（可选按 db / kind 过滤）。"""
+    db_norm = _text(db).casefold() if db is not None else ""
+    with _FINGERPRINT_TTL_LOCK:
+        if not db_norm and kind is None:
+            _FINGERPRINT_TTL_CACHE.clear()
+            return
+        stale_keys = [
+            k for k in _FINGERPRINT_TTL_CACHE
+            if (not db_norm or k[1] == db_norm) and (kind is None or k[0] == kind)
+        ]
+        for k in stale_keys:
+            _FINGERPRINT_TTL_CACHE.pop(k, None)
 
 # 资料库缓存指纹探测表清单：主表 + 高度/版本/引用/Files 表。
 # 元组格式：(table_name, has_modification_date)
@@ -99,7 +128,7 @@ def project_tree_cache_path(db: str, *, schema_version: str = SCHEMA_VERSION) ->
 
 
 def _build_fingerprint_sql(tables: tuple[tuple[str, bool], ...]) -> str:
-    """构造单次往返探测多张表 ``COUNT(*)`` / ``MAX(Id)`` / ``MAX(ModificationDate)`` 的 SQL。"""
+    """构造单次往返探测多张表 ``sys.partitions`` 行数 / ``MAX(Id)`` / ``MAX(ModificationDate)`` 的 SQL。"""
     branches: list[str] = []
     for tbl, has_mod in tables:
         mod_expr = (
@@ -108,11 +137,30 @@ def _build_fingerprint_sql(tables: tuple[tuple[str, bool], ...]) -> str:
             else "''"
         )
         branches.append(
-            f"SELECT '{tbl}', COUNT(*), "
-            f"ISNULL(MAX(CAST(Id AS varchar(36))), ''), {mod_expr} "
-            f"FROM dbo.{tbl}"
+            f"SELECT '{tbl}', "
+            f"ISNULL((SELECT SUM(p.rows) FROM sys.partitions p "
+            f"WHERE p.object_id = OBJECT_ID('dbo.{tbl}') AND p.index_id IN (0, 1)), 0), "
+            f"t.max_id, t.max_mod "
+            f"FROM (SELECT ISNULL(MAX(CAST(Id AS varchar(36))), '') AS max_id, "
+            f"{mod_expr} AS max_mod FROM dbo.{tbl}) t"
         )
     return "\nUNION ALL\n".join(branches) + ";"
+
+
+def _call_query_rows(
+    qfn: Callable[..., list[list[str]]],
+    db_name: str,
+    sql: str,
+    timeout: int,
+) -> list[list[str]]:
+    try:
+        sig = inspect.signature(qfn)
+        params = sig.parameters
+        if "timeout" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return qfn(db_name, sql, timeout=timeout) or []
+    except (TypeError, ValueError):
+        pass
+    return qfn(db_name, sql) or []
 
 
 def _probe_tables_fingerprint(
@@ -120,15 +168,32 @@ def _probe_tables_fingerprint(
     tables: tuple[tuple[str, bool], ...],
     *,
     query_rows: Optional[Callable[..., list[list[str]]]] = None,
+    ttl_seconds: float = FINGERPRINT_TTL_SECONDS,
+    force_refresh: bool = False,
+    timeout: int = FINGERPRINT_PROBE_TIMEOUT,
+    cache_kind: str = "",
 ) -> Optional[dict[str, dict[str, Any]]]:
-    """探测表集合指纹；任何异常或缺失均返回 ``None``（视为 miss）。"""
+    """探测表集合指纹（支持进程内短 TTL 内存缓存与有界超时）；任何异常或缺失均返回 ``None``。"""
+    _FINGERPRINT_TTL_SOURCE.from_ttl = False
     db_name = _text(db)
     if not db_name:
         return None
     qfn = query_rows or mw._query_rows
+    cache_key: Optional[tuple[str, str, str, int]] = None
+    ttl = float(ttl_seconds or 0.0)
+    if ttl > 0.0 and cache_kind:
+        cache_key = (cache_kind, db_name.casefold(), str(get_cache_root()), id(qfn))
+        if not force_refresh:
+            now = time.monotonic()
+            with _FINGERPRINT_TTL_LOCK:
+                hit = _FINGERPRINT_TTL_CACHE.get(cache_key)
+                if hit is not None and (now - hit[0]) <= ttl:
+                    _FINGERPRINT_TTL_SOURCE.from_ttl = True
+                    return {k: dict(v) for k, v in hit[1].items()}
+
     sql = _build_fingerprint_sql(tables)
     try:
-        rows = qfn(db_name, sql) or []
+        rows = _call_query_rows(qfn, db_name, sql, int(timeout))
     except Exception:  # noqa: BLE001
         return None
     expected = {tbl for tbl, _ in tables}
@@ -155,6 +220,9 @@ def _probe_tables_fingerprint(
         }
     if len(fp) != len(expected):
         return None
+    if cache_key is not None:
+        with _FINGERPRINT_TTL_LOCK:
+            _FINGERPRINT_TTL_CACHE[cache_key] = (time.monotonic(), {k: dict(v) for k, v in fp.items()})
     return fp
 
 
@@ -162,18 +230,40 @@ def probe_catalog_fingerprint(
     db: str,
     *,
     query_rows: Optional[Callable[..., list[list[str]]]] = None,
+    ttl_seconds: float = FINGERPRINT_TTL_SECONDS,
+    force_refresh: bool = False,
+    timeout: int = FINGERPRINT_PROBE_TIMEOUT,
 ) -> Optional[dict[str, dict[str, Any]]]:
     """探测资料库 12 张主表与引用表的当前指纹。"""
-    return _probe_tables_fingerprint(db, CATALOG_FINGERPRINT_TABLES, query_rows=query_rows)
+    return _probe_tables_fingerprint(
+        db,
+        CATALOG_FINGERPRINT_TABLES,
+        query_rows=query_rows,
+        ttl_seconds=ttl_seconds,
+        force_refresh=force_refresh,
+        timeout=timeout,
+        cache_kind="catalog",
+    )
 
 
 def probe_project_tree_fingerprint(
     db: str,
     *,
     query_rows: Optional[Callable[..., list[list[str]]]] = None,
+    ttl_seconds: float = FINGERPRINT_TTL_SECONDS,
+    force_refresh: bool = False,
+    timeout: int = FINGERPRINT_PROBE_TIMEOUT,
 ) -> Optional[dict[str, dict[str, Any]]]:
     """探测工程站点树（Projects / Sites / Cases）的当前指纹。"""
-    return _probe_tables_fingerprint(db, PROJECT_TREE_FINGERPRINT_TABLES, query_rows=query_rows)
+    return _probe_tables_fingerprint(
+        db,
+        PROJECT_TREE_FINGERPRINT_TABLES,
+        query_rows=query_rows,
+        ttl_seconds=ttl_seconds,
+        force_refresh=force_refresh,
+        timeout=timeout,
+        cache_kind="project_tree",
+    )
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> Path:
@@ -385,14 +475,10 @@ def _deserialize_stats(raw: dict[str, Any], db: str) -> Any:
     )
 
 
-def load_catalog_cache(
-    db: str,
-    *,
-    fingerprint: Optional[dict[str, dict[str, Any]]],
-) -> Optional[dict[str, Any]]:
-    """读取并校验资料库目录缓存；指纹缺失或不一致均返回 ``None``。"""
+def load_catalog_cache_any(db: str) -> Optional[dict[str, Any]]:
+    """无条件读取本地资料库缓存（不要求先联网校验指纹，用于 stale-while-revalidate 秒开首屏）。"""
     db_name = _text(db)
-    if not db_name or not fingerprint:
+    if not db_name:
         return None
     data = _read_json_safe(catalog_cache_path(db_name))
     if not data:
@@ -400,8 +486,6 @@ def load_catalog_cache(
     if data.get("schema_version") != SCHEMA_VERSION:
         return None
     if _text(data.get("db")).casefold() != db_name.casefold():
-        return None
-    if data.get("tables") != fingerprint:
         return None
     try:
         entries = data["entries"]
@@ -416,8 +500,23 @@ def load_catalog_cache(
         "geodata": geodata,
         "turbines": turbines,
         "statistics": stats,
-        "tables": data["tables"],
+        "tables": data.get("tables") if isinstance(data.get("tables"), dict) else {},
+        "updated_at": str(data.get("updated_at") or ""),
     }
+
+
+def load_catalog_cache(
+    db: str,
+    *,
+    fingerprint: Optional[dict[str, dict[str, Any]]],
+) -> Optional[dict[str, Any]]:
+    """读取并校验资料库目录缓存；指纹缺失或不一致均返回 ``None``。"""
+    if not fingerprint:
+        return None
+    cached = load_catalog_cache_any(db)
+    if cached is None or cached.get("tables") != fingerprint:
+        return None
+    return cached
 
 
 def save_catalog_cache(
@@ -480,20 +579,17 @@ def invalidate_catalog_cache(db: str) -> bool:
     db_name = _text(db)
     if not db_name:
         return False
+    clear_fingerprint_cache(db_name, kind="catalog")
     return _invalidate_file(catalog_cache_path(db_name))
 
 
 # ── 工程站点树缓存（不改 mpr.read_project_tree 解析语义） ─────────────────────
 
 
-def load_project_tree_cache(
-    db: str,
-    *,
-    fingerprint: Optional[dict[str, dict[str, Any]]],
-) -> Optional[dict[str, Any]]:
-    """读取并校验工程站点树缓存；指纹缺失或不一致均返回 ``None``。"""
+def load_project_tree_cache_any(db: str) -> Optional[dict[str, Any]]:
+    """无条件读取本地工程站点树缓存（用于 stale-while-revalidate 秒开首屏）。"""
     db_name = _text(db)
-    if not db_name or not fingerprint:
+    if not db_name:
         return None
     data = _read_json_safe(project_tree_cache_path(db_name))
     if not data:
@@ -502,12 +598,28 @@ def load_project_tree_cache(
         return None
     if _text(data.get("db")).casefold() != db_name.casefold():
         return None
-    if data.get("tables") != fingerprint:
-        return None
     tree = data.get("tree")
     if not isinstance(tree, dict) or "sites" not in tree:
         return None
-    return tree
+    return {
+        "tree": tree,
+        "tables": data.get("tables") if isinstance(data.get("tables"), dict) else {},
+        "updated_at": str(data.get("updated_at") or ""),
+    }
+
+
+def load_project_tree_cache(
+    db: str,
+    *,
+    fingerprint: Optional[dict[str, dict[str, Any]]],
+) -> Optional[dict[str, Any]]:
+    """读取并校验工程站点树缓存；指纹缺失或不一致均返回 ``None``。"""
+    if not fingerprint:
+        return None
+    cached = load_project_tree_cache_any(db)
+    if cached is None or cached.get("tables") != fingerprint:
+        return None
+    return cached["tree"]
 
 
 def save_project_tree_cache(
@@ -541,6 +653,7 @@ def invalidate_project_tree_cache(db: str) -> bool:
     db_name = _text(db)
     if not db_name:
         return False
+    clear_fingerprint_cache(db_name, kind="project_tree")
     return _invalidate_file(project_tree_cache_path(db_name))
 
 
@@ -552,28 +665,37 @@ def read_project_tree_cached(
 ) -> tuple[mw.ImportResult, bool]:
     """带本地缓存层的 ``mpr.read_project_tree`` 包装（不改原解析语义）。
 
-    返回 ``(ImportResult, from_cache)``。
+    返回 ``(ImportResult, from_cache)``；正常读取复用 30s TTL，仅显式 ``force_refresh=True`` 时绕过。
     """
     import mup_project_readback as mpr
 
     db_name = _text(db)
-    fp = probe_project_tree_fingerprint(db_name) if (use_cache and db_name) else None
+    fp = (
+        probe_project_tree_fingerprint(db_name)
+        if (use_cache and not force_refresh and db_name)
+        else None
+    )
     if use_cache and not force_refresh and fp is not None:
         cached = load_project_tree_cache(db_name, fingerprint=fp)
         if cached is not None:
+            msg = (
+                "工程站点树已命中本地缓存（TTL 内复用指纹）"
+                if last_fingerprint_was_ttl()
+                else "工程站点树已命中本地缓存（已校验最新）"
+            )
             return (
                 mw.ImportResult(
                     True,
                     mw.ImportCode.OK,
-                    "工程站点树已命中本地缓存",
+                    msg,
                     data=cached,
                 ),
                 True,
             )
     res = mpr.read_project_tree(db_name)
     if use_cache and res.ok and isinstance(res.data, dict) and not res.data.get("partial"):
-        if fp is None:
-            fp = probe_project_tree_fingerprint(db_name)
+        if fp is None or force_refresh:
+            fp = probe_project_tree_fingerprint(db_name, force_refresh=True)
         if fp is not None:
             save_project_tree_cache(db_name, fingerprint=fp, tree_data=res.data)
     return res, False
