@@ -1002,7 +1002,7 @@ def load_catalog_snapshot(
 ) -> CatalogSnapshot:
     """加载三大资料库目录与统计快照（支持本地缓存校验 + 3 路并发扫描）。
 
-    - ``use_cache=True`` 且指纹匹配时直接返回缓存（复用 30s TTL），跳过全量聚合；
+    - ``use_cache=True`` 且指纹匹配时直接返回缓存（30s TTL 内复用指纹，过期则实时探测最新），跳过全量聚合；
     - 缓存未命中或 ``force_refresh=True`` 时绕过指纹 TTL，在
       ``ThreadPoolExecutor(max_workers=3)`` 中并行执行气象 / 地理 / 机型目录扫描
       （``mup_sql.run_sql`` 每次独立子进程连接）；

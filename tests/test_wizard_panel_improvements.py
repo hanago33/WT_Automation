@@ -20,6 +20,14 @@ class TestWizardPanelImprovements(unittest.TestCase):
         cls.tk, cls.root = shared_tk_root()
 
     def setUp(self):
+        self._tmp_state_dir = tempfile.TemporaryDirectory(prefix="wt_wiz_imp_")
+        self.addCleanup(self._tmp_state_dir.cleanup)
+        patcher = mock.patch(
+            "WT_Launcher.LAUNCHER_STATE_FILE",
+            os.path.join(self._tmp_state_dir.name, "launcher_state.json"),
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.app = LauncherApp(self.root)
         self.app._switch_ui_mode("wizard")
 

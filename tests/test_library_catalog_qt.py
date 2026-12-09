@@ -514,6 +514,88 @@ class TestLibraryCatalogQt(unittest.TestCase):
         self.assertNotIn("正在", widget._ref_list.item(0).text())
         self.assertEqual(widget._ref_list.item(0).text(), "✓ 库内无任何引用（自定义条目可安全删除）")
 
+    def test_drain_exception_resets_action_state_and_selection_cancel_updates_status(self) -> None:
+        """收尾 1 & 3 & 5: drain 抛异常恢复动作按钮；切行取消读查询清状态；删除重读写入模式。"""
+        import threading
+        from unittest.mock import patch
+
+        w, g, t, s = self._sample_snapshot()
+        apply_flag = {"val": False}
+        seen_delete_apply = []
+        gate_refs = threading.Event()
+
+        backend = self._sample_backend()
+        orig_detail = backend.get_weather_detail
+        backend.get_weather_detail = (
+            lambda db, cid: {"id": cid, "name": "Mast_Builtin", "heights": [], "references": []}
+            if cid == "w0"
+            else orig_detail(db, cid)
+        )
+
+        def fake_refs_blocking(db, domain, eid, item_name=""):
+            gate_refs.wait(timeout=2.0)
+            return []
+
+        def fake_safe_delete(db, domain, eid, *, apply=False, allow_prod=False, out_dir=""):
+            seen_delete_apply.append(apply)
+            return mlc.MutationResult(
+                ok=True, code="OK" if apply else "DRY_RUN", message="已执行",
+                kind=domain, item_id=eid, apply=apply, plan_dir=str(out_dir or "audit"),
+            )
+
+        backend.check_references = fake_refs_blocking
+        backend.safe_delete_item = fake_safe_delete
+
+        widget = _cqt.LibraryCatalogWidget(
+            db_getter=lambda: "MUPLocalDb_verify",
+            apply_getter=lambda: apply_flag["val"],
+            out_dir_getter=lambda: "audit_tmp",
+            catalog_backend=backend,
+        )
+        self.addCleanup(widget.close)
+        widget.apply_loaded_snapshot(weather=w, geodata=g, turbines=t, stats=s)
+        self._drain_widget(widget)
+
+        # 收尾 3：点击查引用后立刻切换选中 -> 状态栏显示「已取消上一次查询」，不再残留「正在查询…」
+        gate_refs.clear()
+        widget._on_check_ref_clicked()
+        self.assertIn("正在查询", widget._status_lbl.text())
+        widget._table.selectRow(1)
+        self.assertEqual(widget._status_lbl.text(), "已取消上一次查询")
+        gate_refs.set()
+        self._drain_widget(widget)
+
+        # 收尾 1：_drain_queue 处理到会抛异常的 payload -> 复位 _action_busy/_action_is_write/_pending_action_tokens 并恢复按钮
+        widget._action_busy = True
+        widget._action_is_write = True
+        widget._pending_action_tokens.add(999)
+        widget._sync_selection_buttons(True)
+        self.assertFalse(widget._btn_check_ref.isEnabled())
+        widget._q.put(("delete_write_done", object()))  # 刻意非元组触发解包 TypeError 走进 except 兜底
+        widget._drain_queue()
+        self.assertFalse(widget._action_busy)
+        self.assertFalse(widget._action_is_write)
+        self.assertEqual(widget._pending_action_tokens, set())
+        self.assertTrue(widget._btn_check_ref.isEnabled())
+        self.assertTrue(widget._btn_edit.isEnabled())
+        self.assertTrue(widget._btn_delete.isEnabled())
+        self.assertIn("处理后台结果失败", widget._status_lbl.text())
+
+        # 收尾 5：删除查引用期间由 Dry-Run 改为 Apply -> 确认框文案与 safe_delete_item 都以当前新值为准
+        widget._table.selectRow(0)
+        self._drain_widget(widget)
+        gate_refs.clear()
+        apply_flag["val"] = False
+        widget._on_delete_clicked()
+        apply_flag["val"] = True  # 查询未完成前在 UI 上切到 Apply 模式
+        with patch.object(_cqt.QMessageBox, "question", return_value=_cqt.QMessageBox.StandardButton.Yes) as m_q, \
+             patch.object(_cqt.QMessageBox, "information"):
+            gate_refs.set()
+            self._drain_widget(widget)
+            m_q.assert_called_once()
+            self.assertIn("真正执行数据库 DELETE", m_q.call_args.args[2])
+        self.assertEqual(seen_delete_apply, [True])
+
 
 if __name__ == "__main__":
     unittest.main()

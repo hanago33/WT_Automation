@@ -380,7 +380,12 @@ if QT_AVAILABLE:
                             try:
                                 fp = wlc.probe_project_tree_fingerprint(db)
                                 if fp is not None and fp == cached.get("tables"):
-                                    self._q.put(("validated", (db, True, "已校验最新（本地缓存）")))
+                                    ok_msg = (
+                                        "本地缓存·TTL 内复用指纹"
+                                        if wlc.last_fingerprint_was_ttl()
+                                        else "本地缓存·已校验最新"
+                                    )
+                                    self._q.put(("validated", (db, True, ok_msg)))
                                     return
                                 if fp is None:
                                     self._q.put(("validated", (db, False, "校验超时或不可达，当前展示本地缓存（点刷新重试）")))
@@ -456,7 +461,7 @@ if QT_AVAILABLE:
                             sites = self._tree_data.get("sites") or []
                             orphans = self._tree_data.get("orphan_cases") or []
                             n_cases = sum(len(s.get("cases") or []) for s in sites) + len(orphans)
-                            tag = "本地缓存·已校验最新" if ok_v else note_v
+                            tag = note_v or ("本地缓存·已校验最新" if ok_v else "")
                             self._status_lbl.setText(
                                 f"已加载 {db_v or '目标库'}：{len(projects)} 工程 · {len(sites)} 站点 · {n_cases} 工况（{tag}）"
                             )

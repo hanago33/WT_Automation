@@ -928,7 +928,12 @@ if QT_AVAILABLE:
                             try:
                                 fp = wlc.probe_catalog_fingerprint(db)
                                 if fp is not None and fp == any_cached.get("tables"):
-                                    self._q.put(("validated", (db, True, "已校验最新·本地缓存", any_cached["statistics"].orphan_file_count is None)))
+                                    ok_msg = (
+                                        "TTL 内复用指纹·本地缓存"
+                                        if wlc.last_fingerprint_was_ttl()
+                                        else "已校验最新·本地缓存"
+                                    )
+                                    self._q.put(("validated", (db, True, ok_msg, any_cached["statistics"].orphan_file_count is None)))
                                     return
                                 if fp is None:
                                     self._q.put(("validated", (db, False, "校验超时或不可达，当前展示本地缓存（点刷新重试）", False)))
@@ -1121,7 +1126,7 @@ if QT_AVAILABLE:
                         soft = [r for r in refs if not r.hard]
                         self._status_lbl.setText(f"对象「{name}」共发现 {len(hard)} 条硬引用、{len(soft)} 条软匹配。")
                     elif kind == "delete_refs_ready":
-                        token, domain, eid, name, db_d, apply_mode, refs = payload
+                        token, domain, eid, name, db_d, refs = payload
                         self._pending_action_tokens.discard(token)
                         if token != self._action_seq:
                             continue
@@ -1131,7 +1136,7 @@ if QT_AVAILABLE:
                         self._sync_selection_buttons(cur is not None)
                         if cur is None or cur.id != eid or self._active_domain != domain:
                             continue
-                        self._finish_delete_after_refs(domain, eid, name, db_d, apply_mode, refs)
+                        self._finish_delete_after_refs(domain, eid, name, db_d, refs)
                     elif kind == "delete_write_done":
                         token, name, apply_mode, res = payload
                         self._pending_action_tokens.discard(token)
@@ -1185,8 +1190,12 @@ if QT_AVAILABLE:
                 self._loading = False
                 self._validating = False
                 self._orphan_loading = False
+                self._action_busy = False
+                self._action_is_write = False
+                self._pending_action_tokens.clear()
                 self._btn_refresh.setEnabled(True)
                 self._btn_health_check.setEnabled(True)
+                self._sync_selection_buttons(self._selected_entry() is not None)
                 self._status_lbl.setText(f"处理后台结果失败: {exc}")
             finally:
                 self._stop_timer_if_idle()
@@ -1407,13 +1416,17 @@ if QT_AVAILABLE:
                 if entry is None:
                     self._detail_seq += 1
                     if not self._action_is_write:
+                        was_busy = self._action_busy
                         self._action_busy = False
                         self._action_seq += 1
+                        if was_busy:
+                            self._status_lbl.setText("已取消上一次查询")
                     self._sync_selection_buttons(False)
                     return
                 if not self._action_is_write and self._action_busy:
                     self._action_busy = False
                     self._action_seq += 1
+                    self._status_lbl.setText("已取消上一次查询")
                 self._sync_selection_buttons(True)
                 db = str(self._db_getter() or "").strip()
                 self._ref_list.clear()
@@ -1710,7 +1723,6 @@ if QT_AVAILABLE:
             eid: str,
             name: str,
             db: str,
-            apply_mode: bool,
             refs: list[mlc.ReferenceItem],
         ) -> None:
             self._populate_refs(refs)
@@ -1724,6 +1736,7 @@ if QT_AVAILABLE:
                 )
                 return
 
+            apply_mode = bool(self._apply_getter())
             mode_note = "真正执行数据库 DELETE（保留 Vault 磁盘文件）" if apply_mode else "试运行 Dry-Run（仅生成删除计划与 SQL）"
             ans = QMessageBox.question(
                 self, "确认安全删除",
@@ -1775,7 +1788,6 @@ if QT_AVAILABLE:
                 db = str(self._db_getter() or "").strip()
                 domain = self._active_domain
                 eid = entry.id
-                apply_mode = bool(self._apply_getter())
 
                 self._action_seq += 1
                 token = self._action_seq
@@ -1788,7 +1800,7 @@ if QT_AVAILABLE:
                 def _del_ref_worker() -> None:
                     try:
                         refs = self._backend.check_references(db, domain, eid, item_name=name)
-                        self._q.put(("delete_refs_ready", (token, domain, eid, name, db, apply_mode, refs)))
+                        self._q.put(("delete_refs_ready", (token, domain, eid, name, db, refs)))
                     except Exception as exc:  # noqa: BLE001
                         self._q.put(("action_error", (token, "安全删除", str(exc))))
 

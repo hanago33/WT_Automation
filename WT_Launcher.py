@@ -17007,7 +17007,7 @@ class LauncherApp:
         return names
 
     def _resolve_canonical_target_context(self):
-        """读取统一目标库与 Vault 上下文；返回 ``(db, vault, has_explicit_var)``。"""
+        """读取统一目标库与 Vault 上下文；返回 ``(db, vault)``。"""
         db_var = (
             getattr(self, "target_db_var", None)
             or self.__dict__.get("simple_db_var")
@@ -17018,7 +17018,6 @@ class LauncherApp:
             or self.__dict__.get("simple_vault_var")
             or self.__dict__.get("wizard_vault_var")
         )
-        has_var = db_var is not None
         if db_var is not None:
             db = str(db_var.get() or "").strip()
         else:
@@ -17029,7 +17028,7 @@ class LauncherApp:
                 vault = str(self._datalayer_vault_for_db(db) or "").strip()
             except Exception:  # noqa: BLE001
                 vault = ""
-        return db, vault, has_var
+        return db, vault
 
     def open_batch_tools_workbench(self, tab=0, gis_nature="terrain"):
         """打开 PySide6 商业级批量入库与离线导出工作台。"""
@@ -17042,7 +17041,7 @@ class LauncherApp:
                 "showinfo", "批量工具台",
                 "批量入库/导出工作台需要 PySide6 支持（{}）；单步操作仍可继续使用。".format(exc))
             return
-        default_db, default_vault, _has_var = self._resolve_canonical_target_context()
+        default_db, default_vault = self._resolve_canonical_target_context()
         if not default_db:
             self._datalayer_dlg(
                 "showinfo", "批量工具台",
@@ -17072,7 +17071,7 @@ class LauncherApp:
                 "showinfo", "资料库管理",
                 "资料库管理界面需要 PySide6 支持（{}）。".format(exc))
             return
-        default_db, default_vault, _has_var = self._resolve_canonical_target_context()
+        default_db, default_vault = self._resolve_canonical_target_context()
         if not default_db:
             self._datalayer_dlg(
                 "showinfo", "资料库管理",
@@ -17102,7 +17101,7 @@ class LauncherApp:
                 "showinfo", "工程体检",
                 "工程体检窗口需要 PySide6 支持（{}）。".format(exc))
             return
-        default_db, default_vault, _has_var = self._resolve_canonical_target_context()
+        default_db, default_vault = self._resolve_canonical_target_context()
         if not default_db:
             self._datalayer_dlg(
                 "showinfo", "工程体检",

@@ -33,6 +33,12 @@ FINGERPRINT_PROBE_TIMEOUT = 10
 
 _FINGERPRINT_TTL_LOCK = threading.RLock()
 _FINGERPRINT_TTL_CACHE: dict[tuple[str, str, str, int], tuple[float, dict[str, dict[str, Any]]]] = {}
+_FINGERPRINT_TTL_SOURCE = threading.local()
+
+
+def last_fingerprint_was_ttl() -> bool:
+    """返回当前线程最近一次指纹探针是否直接复用了 30s TTL 缓存（非实时 SQL 探测）。"""
+    return bool(getattr(_FINGERPRINT_TTL_SOURCE, "from_ttl", False))
 
 
 def clear_fingerprint_cache(db: Optional[str] = None, *, kind: Optional[str] = None) -> None:
@@ -168,6 +174,7 @@ def _probe_tables_fingerprint(
     cache_kind: str = "",
 ) -> Optional[dict[str, dict[str, Any]]]:
     """探测表集合指纹（支持进程内短 TTL 内存缓存与有界超时）；任何异常或缺失均返回 ``None``。"""
+    _FINGERPRINT_TTL_SOURCE.from_ttl = False
     db_name = _text(db)
     if not db_name:
         return None
@@ -181,6 +188,7 @@ def _probe_tables_fingerprint(
             with _FINGERPRINT_TTL_LOCK:
                 hit = _FINGERPRINT_TTL_CACHE.get(cache_key)
                 if hit is not None and (now - hit[0]) <= ttl:
+                    _FINGERPRINT_TTL_SOURCE.from_ttl = True
                     return {k: dict(v) for k, v in hit[1].items()}
 
     sql = _build_fingerprint_sql(tables)
@@ -670,11 +678,16 @@ def read_project_tree_cached(
     if use_cache and not force_refresh and fp is not None:
         cached = load_project_tree_cache(db_name, fingerprint=fp)
         if cached is not None:
+            msg = (
+                "工程站点树已命中本地缓存（TTL 内复用指纹）"
+                if last_fingerprint_was_ttl()
+                else "工程站点树已命中本地缓存（已校验最新）"
+            )
             return (
                 mw.ImportResult(
                     True,
                     mw.ImportCode.OK,
-                    "工程站点树已命中本地缓存",
+                    msg,
                     data=cached,
                 ),
                 True,

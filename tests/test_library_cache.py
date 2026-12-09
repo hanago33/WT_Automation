@@ -113,11 +113,14 @@ class TestLibraryCachePerformanceAndStale(unittest.TestCase):
                     r1, c1 = wlc.read_project_tree_cached("DB_TTL_Open")
                     self.assertFalse(c1)
                     self.assertTrue(r1.ok)
+                    self.assertFalse(wlc.last_fingerprint_was_ttl())
                     self.assertEqual(len(fp_queries), 1)
 
-                    # 二次读取命中 TTL（不再多打一次指纹 SQL）
+                    # 二次读取命中 TTL（不再多打一次指纹 SQL，且文案准确标注 TTL 内复用指纹）
                     r2, c2 = wlc.read_project_tree_cached("DB_TTL_Open")
                     self.assertTrue(c2)
+                    self.assertTrue(wlc.last_fingerprint_was_ttl())
+                    self.assertIn("TTL 内复用指纹", r2.message)
                     self.assertEqual(len(fp_queries), 1)
 
                     any_tree = wlc.load_project_tree_cache_any("DB_TTL_Open")
