@@ -27,6 +27,7 @@ import zipfile
 from typing import Optional
 
 import check_release
+import wt_build_info
 
 # 运行时不需要、且可能很大的目录，打包时跳过
 # 另排除 AI 工具/IDE 的本地目录（.workbuddy-ai/.codebuddy/.qoder）：与运行无关，
@@ -63,6 +64,7 @@ CORE_RUNTIME_FILES = {
     "wt_simple_options.py",
     "wt_txt_merge_core.py",  # 待修改清单 #5：TXT 合并统一核心
     "wt_ui_state.py",  # 待修改清单 #6：界面状态持久化
+    "wt_build_info.py",  # 程序版本指纹：launcher 日志/失败摘要用它区分「哪份代码」
     "mup_roughness_import.py",
 }
 
@@ -207,6 +209,14 @@ def build_release(
     short = subprocess.check_output(
         ["git", "rev-parse", "--short", "HEAD"], cwd=repo, text=True
     ).strip()
+    head = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=repo, text=True
+    ).strip()
+    # 构建指纹必须随包走：包内 wt_build_info.py 由本次提交/时间覆写，
+    # 现场日志才能回答「这台机器跑的是哪份代码」。只在仓库确有该模块时加入，
+    # 避免清单里列出不存在的文件（测试用最小临时仓库没有它）。
+    if os.path.isfile(os.path.join(repo, "wt_build_info.py")):
+        changed.add("wt_build_info.py")
     ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     pkg_name = f"{pkg_prefix}_{ts}_{short}"
     pkg_dir = os.path.join(target_out_dir, pkg_name)
@@ -230,10 +240,15 @@ def build_release(
         for rel in sorted(deleted):
             f.write(rel + "\n")
 
+    # 覆写包内构建指纹：提交/时间/文件数/同步基准（源码运行时的 git 兜底不打包）
+    build_info_path = os.path.join(pkg_dir, "wt_build_info.py")
+    if os.path.isfile(build_info_path):
+        with open(build_info_path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(wt_build_info.render_source(
+                short, datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                copied, "" if full else sync_ref))
+
     # 清单.txt（附带「调用方-被调方同包」检查结果）
-    head = subprocess.check_output(
-        ["git", "rev-parse", "HEAD"], cwd=repo, text=True
-    ).strip()
     with open(os.path.join(pkg_dir, "清单.txt"), "w", encoding="utf-8") as f:
         f.write("WT_Automation " + ("全量快照包" if full else "发布包") + "\n")
         f.write(f"生成时间：{ts}\n")

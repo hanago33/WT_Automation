@@ -53,6 +53,7 @@ import mup_sql
 import wt_simple_options
 import wt_mast_config_xml
 import wt_ui_state
+import wt_build_info
 import wt_wizard_panel
 from wt_flow_graph import FlowGraphWindow
 
@@ -4322,6 +4323,9 @@ class LauncherApp:
         # 历史日志先入缓冲：专家模式面板尚未构建时 _append_log_batch 只进
         # _log_all_lines，首次构建专家模式时再 _render_log_view 一次上屏。
         self._load_recent_log()
+        # 版本指纹先上屏：现场反馈问题时第一件事是确认「这台机器跑的是哪份代码」。
+        # 打包时由 make_release.py 覆写常量；源码目录运行时回退 git 短哈希。
+        self._append_log("程序版本：{}".format(wt_build_info.describe()), tag="info")
         self.current_run_report = None
         self.run_report_step_items = []
         self._refresh_flow_steps()
@@ -12233,7 +12237,21 @@ class LauncherApp:
                 getattr(self, "_wizard_last_error", "") or
                 (report or {}).get("stopped") or "链在准备阶段停下，具体原因见运行日志")
         lines = [head]
-        if str((report or {}).get("failure_stage") or "") == "preflight":
+        # 静态校验/输入守卫在调任何接口前就 fail-closed 时，report["errors"] 才是
+        # 真实原因（子进程逐条打 [ERR]）。此前只在 preflight 分支显示 errors，
+        # 校验失败只剩一句「校验失败」，下面附的「地面高程采样诊断」会被误读成
+        # 失败原因（内网 2026-12-09 截图）。这里把真实原因放在所有诊断之前。
+        errors = [str(item) for item in ((report or {}).get("errors") or [])
+                  if str(item or "").strip()]
+        failure_stage = str((report or {}).get("failure_stage") or "")
+        if errors and failed is None and failure_stage != "preflight":
+            lines.append("实际原因（校验器/写者返回，未调用任何写库接口）：")
+            for item in errors[:10]:
+                lines.append("· " + (item[:500] + "…" if len(item) > 500 else item))
+            if len(errors) > 10:
+                lines.append("· …共 {} 条（完整见运行日志里的 [ERR] 行）".format(
+                    len(errors)))
+        if failure_stage == "preflight":
             preflight_errors = [str(e) for e in (report or {}).get("errors") or []]
             if preflight_errors:
                 lines.append("运行前预检发现（未写任何库行/文件）：")
@@ -12259,7 +12277,7 @@ class LauncherApp:
             str(item) for item in
             (getattr(self, "_excel_chain_ref_errors", None) or [])]
         if ref_errors:
-            lines.append("资料库地形取回诊断：")
+            lines.append("补充诊断（不是失败原因）· 资料库地形取回：")
             for item in ref_errors[:4]:
                 lines.append("· " + (item[:220] + "…" if len(item) > 220 else item))
             if len(ref_errors) > 4:
@@ -12270,7 +12288,7 @@ class LauncherApp:
             str(item) for item in
             (getattr(self, "_excel_chain_sampling_warnings", None) or [])]
         if sampling_warnings:
-            lines.append("地面高程采样诊断（本次生成工作簿时）：")
+            lines.append("补充诊断（不是失败原因）· 地面高程采样（本次生成工作簿时）：")
             for item in sampling_warnings[:6]:
                 detail = item
                 if detail.startswith("地面高程采样："):
@@ -12314,6 +12332,8 @@ class LauncherApp:
                     mapping_note))
         lines.append("修好上面的问题后，可以直接再点一次「开始全链构建」；"
                      "也可以点「到单步与批处理修复」只补失败的那个环节。")
+        # 失败摘要带版本指纹：反馈日志/截图不必再问「你装的是哪一版」。
+        lines.append("程序版本：{}".format(wt_build_info.describe()))
         return "\n".join(lines)
 
     def _wizard_goto_fix(self):

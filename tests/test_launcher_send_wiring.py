@@ -243,10 +243,32 @@ class TestPlainSummary(unittest.TestCase):
                              "reason": "综合预检 blocking"}],
                   "warnings": []}
         text = app._wizard_plain_summary(3, report)
-        self.assertIn("地面高程采样诊断（本次生成工作簿时）", text)
+        self.assertIn("补充诊断（不是失败原因）· 地面高程采样（本次生成工作簿时）", text)
         self.assertIn("EPSG:2154", text)
         self.assertIn("22 个元素", text)
         self.assertNotIn("地面高程采样：地形", text)   # 摘要里去掉重复前缀
+
+    def test_validation_errors_are_shown_before_supplementary_diagnostics(self):
+        """静态校验 fail-closed 必须显示 report["errors"]：内网截图里只剩
+        「地面高程采样诊断」，真实原因（校验器 errors）被吞掉，误判为高程未修。"""
+        app = self._app()
+        app._excel_chain_sampling_warnings = [
+            "地面高程采样：22 个元素不在任何候选地形 tif 的覆盖范围",
+        ]
+        report = {
+            "mode": "build", "ok": False, "steps": [],
+            "errors": [
+                "roughness 第 2 行 geodata='X'：资料库没有该条目，请先扫描/导入",
+                "element 第 5 行 pcm=true 时每个 mast/turbine 必须填写 ground-elevation",
+            ],
+            "stopped": "校验失败（fail-closed，未调任何接口）",
+            "warnings": [],
+        }
+        text = app._wizard_plain_summary(3, report)
+        self.assertIn("实际原因（校验器/写者返回，未调用任何写库接口）", text)
+        self.assertIn("资料库没有该条目", text)
+        self.assertIn("ground-elevation", text)
+        self.assertLess(text.index("实际原因"), text.index("补充诊断（不是失败原因）"))
 
 
 class TestSendCheckboxes(unittest.TestCase):

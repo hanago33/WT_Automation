@@ -9,6 +9,7 @@ import zipfile
 
 import check_release
 import make_release
+import wt_build_info
 
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -86,6 +87,19 @@ class TestCheckReleaseUnit(unittest.TestCase):
 class TestMakeReleaseRulesAndGate(unittest.TestCase):
     def test_core_runtime_files_includes_mup_roughness_import(self):
         self.assertIn("mup_roughness_import.py", make_release.CORE_RUNTIME_FILES)
+
+    def test_core_runtime_files_includes_build_info(self):
+        self.assertIn("wt_build_info.py", make_release.CORE_RUNTIME_FILES)
+
+    def test_build_info_template_is_self_contained(self):
+        """发布包会整文件覆盖 wt_build_info.py：生成内容必须自带 describe()。"""
+        src = wt_build_info.render_source(
+            "abc1234", "2026-12-09 10:00", 7, "base1")
+        ns = {}
+        exec(compile(src, "<build_info>", "exec"), ns)
+        self.assertEqual(
+            ns["describe"](),
+            "构建 abc1234 · 2026-12-09 10:00 · 7 个文件 · 基准 base1")
 
     def test_incremental_collect_forces_runtime_and_mup_modules_even_with_empty_diff(self):
         changed, deleted = make_release.collect_release_files(
