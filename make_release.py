@@ -65,6 +65,7 @@ CORE_RUNTIME_FILES = {
     "wt_txt_merge_core.py",  # 待修改清单 #5：TXT 合并统一核心
     "wt_ui_state.py",  # 待修改清单 #6：界面状态持久化
     "wt_build_info.py",  # 程序版本指纹：launcher 日志/失败摘要用它区分「哪份代码」
+    "wt_splash_screen.py",  # 开屏动画：总控台 --splash-ipc 子进程入口依赖
     "mup_roughness_import.py",
 }
 
