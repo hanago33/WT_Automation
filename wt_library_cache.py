@@ -28,7 +28,7 @@ import mup_weather_import as mw
 
 
 SCHEMA_VERSION = "v1"
-FINGERPRINT_TTL_SECONDS = 30.0
+FINGERPRINT_TTL_SECONDS = 300.0
 FINGERPRINT_PROBE_TIMEOUT = 10
 
 _FINGERPRINT_TTL_LOCK = threading.RLock()
@@ -37,7 +37,7 @@ _FINGERPRINT_TTL_SOURCE = threading.local()
 
 
 def last_fingerprint_was_ttl() -> bool:
-    """返回当前线程最近一次指纹探针是否直接复用了 30s TTL 缓存（非实时 SQL 探测）。"""
+    """返回当前线程最近一次指纹探针是否直接复用了 TTL 缓存（默认 300s，非实时 SQL 探测）。"""
     return bool(getattr(_FINGERPRINT_TTL_SOURCE, "from_ttl", False))
 
 
@@ -665,7 +665,7 @@ def read_project_tree_cached(
 ) -> tuple[mw.ImportResult, bool]:
     """带本地缓存层的 ``mpr.read_project_tree`` 包装（不改原解析语义）。
 
-    返回 ``(ImportResult, from_cache)``；正常读取复用 30s TTL，仅显式 ``force_refresh=True`` 时绕过。
+    返回 ``(ImportResult, from_cache)``；正常读取复用默认 300s TTL，仅显式 ``force_refresh=True`` 时绕过。
     """
     import mup_project_readback as mpr
 

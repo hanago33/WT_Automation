@@ -131,26 +131,45 @@ class TestLibraryCatalogQt(unittest.TestCase):
         self.assertEqual(widget._kpi_weather["value"].text(), "2 站")
         self.assertEqual(widget._kpi_geo["value"].text(), "1 条")
         self.assertEqual(widget._kpi_turbine["value"].text(), "1 型")
-        self.assertEqual(widget._table.rowCount(), 2)
+        self.assertIsInstance(widget._table, _cqt.QTableView)
+        model = widget._table.model()
+        self.assertEqual(model.rowCount(), 2)
+        # 加载后默认无自动选中：按钮禁用、详情清空
+        self.assertEqual(widget._table.selectionModel().selectedRows(), [])
+        self.assertEqual(widget._weather_height_table.rowCount(), 0)
+        self.assertEqual(widget._ref_list.count(), 0)
+        self.assertFalse(widget._btn_check_ref.isEnabled())
+        self.assertFalse(widget._btn_edit.isEnabled())
+        self.assertFalse(widget._btn_delete.isEnabled())
+
+        # 手动选中第 0 行后触发详情加载并启用单项按钮
+        widget._table.selectRow(0)
+        self._drain_widget(widget)
         self.assertEqual(widget._weather_height_table.rowCount(), 1)
         self.assertEqual(widget._ref_list.count(), 1)
         self.assertTrue(widget._btn_check_ref.isEnabled())
         self.assertTrue(widget._btn_edit.isEnabled())
         self.assertTrue(widget._btn_delete.isEnabled())
 
-        # 无选中条目时，单项操作按钮应禁用
+        # 无选中条目时，单项操作按钮应禁用且详情清空
         widget._table.clearSelection()
         self.assertFalse(widget._btn_check_ref.isEnabled())
         self.assertFalse(widget._btn_edit.isEnabled())
         self.assertFalse(widget._btn_delete.isEnabled())
+        self.assertEqual(widget._weather_height_table.rowCount(), 0)
+        self.assertEqual(widget._ref_list.count(), 0)
 
         # 隐藏内置样本筛选
         widget._hide_builtin_cb.setChecked(True)
-        self.assertEqual(widget._table.rowCount(), 1)
+        self.assertEqual(model.rowCount(), 1)
+        self.assertEqual(model.index(0, 0).data(), "Mast_Test")
         widget._hide_builtin_cb.setChecked(False)
 
         # 切换地理库 + 预览绘制 + 交互二维地图入口可用
         widget.set_domain(_cqt.DOMAIN_GEODATA)
+        self.assertEqual(model.rowCount(), 1)
+        self.assertEqual(model.index(0, 0).data(), "DEM_Area")
+        widget._table.selectRow(0)
         self._drain_widget(widget)
         self.assertIs(widget._kpi_geo["frame"].property("selectedDomain"), True)
         self.assertEqual(widget._viz_stack.currentIndex(), 1)
@@ -165,6 +184,9 @@ class TestLibraryCatalogQt(unittest.TestCase):
 
         # 切换风机库 + QPainter Power/Ct 曲线渲染 + 鼠标悬浮读数
         widget.set_domain(_cqt.DOMAIN_TURBINE)
+        self.assertEqual(model.rowCount(), 1)
+        self.assertEqual(model.index(0, 0).data(), "WT5000")
+        widget._table.selectRow(0)
         self._drain_widget(widget)
         self.assertIs(widget._kpi_turbine["frame"].property("selectedDomain"), True)
         self.assertEqual(widget._viz_stack.currentIndex(), 2)
@@ -249,7 +271,8 @@ class TestLibraryCatalogQt(unittest.TestCase):
         )
         self.addCleanup(widget.close)
         widget.apply_loaded_snapshot(weather=w, geodata=g, turbines=t, stats=s)
-        # 快速切换到第 2 行，然后放行第 1 行慢返回
+        # 选中第 1 行启动慢返回，再快速切换到第 2 行，然后放行第 1 行慢返回
+        widget._table.selectRow(0)
         widget._table.selectRow(1)
         gate_first.set()
         self._drain_widget(widget)
@@ -264,32 +287,118 @@ class TestLibraryCatalogQt(unittest.TestCase):
             self.app.processEvents()
             time.sleep(0.02)
         self.app.processEvents()
-        self.assertEqual(widget._table.rowCount(), 1)
+        self.assertEqual(widget._table.model().rowCount(), 1)
+        self.assertEqual(widget._table.model().index(0, 0).data(), "Mast_Builtin")
 
-    def test_large_catalog_batched_population(self) -> None:
+    def test_large_catalog_virtualized_model_10k_rows(self) -> None:
         import time
         weather = [
             mlc.WeatherCatalogEntry(
-                id=f"w{i}", name=f"Mast_{i:03d}", heights=[100.0],
-                has_freq=True, has_ti=True, ref_count=0,
+                id=f"w{i}", name=f"Mast_{i:05d}", heights=[100.0],
+                has_freq=True, has_ti=True, ref_count=i % 12, access_level=2,
             )
-            for i in range(450)
+            for i in range(10000)
         ]
-        stats = mlc.CatalogStatistics(db="MUPLocalDb_verify", weather_count=450, weather_complete_count=450)
+        stats = mlc.CatalogStatistics(db="MUPLocalDb_verify", weather_count=10000, weather_complete_count=10000)
+        detail_calls: list[str] = []
+        backend = self._sample_backend()
+        orig_detail = backend.get_weather_detail
+        backend.get_weather_detail = lambda db, cid: (detail_calls.append(cid) or orig_detail(db, cid))
+
         widget = _cqt.LibraryCatalogWidget(
             db_getter=lambda: "MUPLocalDb_verify",
-            catalog_backend=self._sample_backend(),
+            catalog_backend=backend,
         )
         self.addCleanup(widget.close)
+        t0 = time.perf_counter()
         widget.apply_loaded_snapshot(weather=weather, geodata=[], turbines=[], stats=stats)
-        deadline = time.monotonic() + 3.0
-        while widget._table.item(449, 0) is None and time.monotonic() < deadline:
-            self.app.processEvents()
-            time.sleep(0.01)
+        elapsed = time.perf_counter() - t0
         self._drain_widget(widget)
-        self.assertEqual(widget._table.rowCount(), 450)
-        self.assertIsNotNone(widget._table.item(449, 0))
-        self.assertEqual(widget._table.item(449, 0).text(), "Mast_449")
+
+        model = widget._table.model()
+        self.assertEqual(model.rowCount(), 10000)
+        self.assertLess(elapsed, 2.0)
+        self.assertEqual(model.index(0, 0).data(), "Mast_00000")
+        self.assertEqual(model.index(0, 0).data(Qt.ItemDataRole.UserRole), "w0")
+        self.assertEqual(model.index(5000, 0).data(), "Mast_05000")
+        self.assertEqual(model.index(5000, 0).data(Qt.ItemDataRole.UserRole), "w5000")
+        self.assertEqual(model.index(9999, 0).data(), "Mast_09999")
+        self.assertEqual(model.index(9999, 0).data(Qt.ItemDataRole.UserRole), "w9999")
+        # 10k 行加载后不得自动选中并触发详情查询
+        self.assertEqual(detail_calls, [])
+        self.assertFalse(widget._btn_check_ref.isEnabled())
+        self.assertFalse(widget._btn_edit.isEnabled())
+        self.assertFalse(widget._btn_delete.isEnabled())
+
+    def test_no_auto_selection_filters_domains_and_sorting(self) -> None:
+        weather = [
+            mlc.WeatherCatalogEntry(id="w1", name="beta_mast", heights=[100.0], has_freq=True, has_ti=True, ref_count=10, access_level=2),
+            mlc.WeatherCatalogEntry(id="w2", name="Alpha_mast", heights=[80.0], has_freq=False, has_ti=True, ref_count=2, access_level=2),
+            mlc.WeatherCatalogEntry(id="w0", name="gamma_builtin", heights=[120.0], has_freq=True, has_ti=True, ref_count=0, access_level=0),
+        ]
+        geodata = [
+            mlc.GeoCatalogEntry(id="g1", title="DEM_Big", nature=1, kind="file", epsg=4527, size=2048 * 1024, ref_count=5, access_level=2),
+            mlc.GeoCatalogEntry(id="g2", title="DEM_Small", nature=1, kind="file", epsg=4326, size=100 * 1024, ref_count=1, access_level=2),
+        ]
+        turbines = [
+            mlc.TurbineCatalogEntry(id="t1", name="WT_A", turbine_model="M1", rotor_diameter=180.0, rated_power_mw=5.0, hub_heights=[110.0], ref_count=3, access_level=2),
+            mlc.TurbineCatalogEntry(id="t2", name="WT_B", turbine_model="M2", rotor_diameter=220.0, rated_power_mw=6.25, hub_heights=[140.0], ref_count=0, access_level=2),
+        ]
+        stats = mlc.CatalogStatistics(db="MUPLocalDb_verify", weather_count=3, terrain_count=2, turbine_count=2)
+        detail_calls: list[str] = []
+        backend = self._sample_backend()
+        orig_detail = backend.get_weather_detail
+        backend.get_weather_detail = lambda db, cid: (detail_calls.append(cid) or orig_detail(db, cid))
+
+        widget = _cqt.LibraryCatalogWidget(
+            db_getter=lambda: "MUPLocalDb_verify",
+            catalog_backend=backend,
+        )
+        self.addCleanup(widget.close)
+        widget.apply_loaded_snapshot(weather=weather, geodata=geodata, turbines=turbines, stats=stats)
+        self._drain_widget(widget)
+
+        model = widget._table.model()
+        self.assertEqual(detail_calls, [])
+        self.assertEqual(widget._detail_title.text(), "未选择条目")
+        self.assertFalse(widget._btn_edit.isEnabled())
+
+        # selectRow(0) 后触发详情查询
+        widget._table.selectRow(0)
+        self._drain_widget(widget)
+        self.assertEqual(detail_calls, ["w1"])
+        self.assertTrue(widget._btn_edit.isEnabled())
+
+        # 排序：文本按 casefold、数值按数值，且排序后清空选中并清详情
+        model.sort(0, Qt.SortOrder.AscendingOrder)
+        self.assertEqual([model.index(i, 0).data() for i in range(3)], ["Alpha_mast", "beta_mast", "gamma_builtin"])
+        self.assertEqual(widget._table.selectionModel().selectedRows(), [])
+        self.assertEqual(widget._detail_title.text(), "未选择条目")
+        self.assertFalse(widget._btn_edit.isEnabled())
+
+        # 气象引用计数数值排序：0 < 2 < 10（而非字典序 "10" < "2"）
+        model.sort(4, Qt.SortOrder.AscendingOrder)
+        self.assertEqual([model.index(i, 0).data() for i in range(3)], ["gamma_builtin", "Alpha_mast", "beta_mast"])
+
+        # 筛选组合：仅看未引用
+        widget._only_unref_cb.setChecked(True)
+        self.assertEqual(model.rowCount(), 1)
+        self.assertEqual(model.index(0, 0).data(), "gamma_builtin")
+        widget._only_unref_cb.setChecked(False)
+
+        # 切换地理域并按体积数值排序
+        widget.set_domain(_cqt.DOMAIN_GEODATA)
+        self.assertEqual(model.rowCount(), 2)
+        self.assertEqual(model.columnCount(), 8)
+        model.sort(4, Qt.SortOrder.AscendingOrder)
+        self.assertEqual([model.index(i, 0).data() for i in range(2)], ["DEM_Small", "DEM_Big"])
+
+        # 切换风机域
+        widget.set_domain(_cqt.DOMAIN_TURBINE)
+        self.assertEqual(model.rowCount(), 2)
+        self.assertEqual(model.columnCount(), 7)
+        self.assertEqual(model.index(0, 0).data(), "WT_A")
+        self.assertEqual(model.index(1, 2).data(), "D220m / 6.25MW")
 
     def test_refresh_defers_orphan_files_and_health_check_forces_precise(self) -> None:
         import time
@@ -338,6 +447,48 @@ class TestLibraryCatalogQt(unittest.TestCase):
             time.sleep(0.02)
         self.assertEqual(calls[1], (False, True, True))
         self.assertIn("孤立Files 9", widget._kpi_health["sub"].text())
+
+    def test_cold_scan_progress_updates_status_without_clearing_loading(self) -> None:
+        import threading
+        import time
+        w, g, t, s = self._sample_snapshot()
+        gate_finish = threading.Event()
+        seen_progress: list[str] = []
+
+        def fake_load_with_progress(db, *, use_cache=True, include_orphan_files=False, force_refresh=False, progress=None):
+            if progress is not None:
+                progress("正在读取 MUPLocalDb_verify 资料库：已完成气象目录（1/3）…")
+            gate_finish.wait(timeout=3.0)
+            return mlc.CatalogSnapshot(db=db, weather=w, geodata=g, turbines=t, statistics=s, from_cache=False)
+
+        backend = self._sample_backend()
+        backend.load_catalog_snapshot = fake_load_with_progress
+
+        widget = _cqt.LibraryCatalogWidget(
+            db_getter=lambda: "MUPLocalDb_verify",
+            catalog_backend=backend,
+        )
+        self.addCleanup(widget.close)
+        widget.refresh_catalog(force_refresh=True)
+
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            self.app.processEvents()
+            txt = widget._status_lbl.text()
+            if "已完成气象目录" in txt:
+                seen_progress.append(txt)
+                break
+            time.sleep(0.01)
+
+        self.assertTrue(seen_progress)
+        self.assertTrue(widget._loading)
+        self.assertFalse(widget._btn_refresh.isEnabled())
+
+        gate_finish.set()
+        self._drain_widget(widget)
+        self.assertFalse(widget._loading)
+        self.assertTrue(widget._btn_refresh.isEnabled())
+        self.assertIn("已加载库", widget._status_lbl.text())
 
     def test_t5_check_ref_delete_edit_async_nonblocking_token_discard_and_error_handling(self) -> None:
         """T5 & P1-3 & P2-4: 查引用/安全删除/编辑异步立即返回(<50ms)、按钮禁用、陈旧 token 丢弃及异常写状态栏。"""
@@ -396,6 +547,7 @@ class TestLibraryCatalogQt(unittest.TestCase):
         )
         self.addCleanup(widget.close)
         widget.apply_loaded_snapshot(weather=w, geodata=g, turbines=t, stats=s)
+        widget._table.selectRow(0)
         self._drain_widget(widget)
 
         # 1) 查引用：0.3s 慢查询下 <50ms 立即返回，期间 3 个按钮禁用、状态栏提示“正在查询”，drain 后更新引用列表并恢复按钮
@@ -426,6 +578,7 @@ class TestLibraryCatalogQt(unittest.TestCase):
         )
         widget.apply_loaded_snapshot(weather=[w0_unlocked], geodata=[], turbines=[], stats=s)
         widget._weather_detail_cache["w_free"] = {"id": "w_free", "name": "Mast_Free", "heights": [], "references": []}
+        widget._table.selectRow(0)
         self._drain_widget(widget)
 
         def fake_refs_slow_free(db, domain, item_id, item_name=""):
@@ -476,6 +629,7 @@ class TestLibraryCatalogQt(unittest.TestCase):
             has_freq=True, has_ti=True, ref_count=0, access_level=2,
         )
         widget.apply_loaded_snapshot(weather=[w_err], geodata=[], turbines=[], stats=s)
+        widget._table.selectRow(0)
         self._drain_widget(widget)
         widget._on_check_ref_clicked()
         self._drain_widget(widget)
@@ -507,6 +661,7 @@ class TestLibraryCatalogQt(unittest.TestCase):
         self.addCleanup(widget.close)
         widget.apply_loaded_snapshot(weather=w, geodata=g, turbines=t, stats=s)
         widget.set_domain(_cqt.DOMAIN_TURBINE)
+        widget._table.selectRow(0)
         # 在 "" 全版本尚未返回前，立刻切换到 "V1"
         widget._load_turbine_curves("t1", "V1")
         gate_v_all.set()
@@ -554,6 +709,7 @@ class TestLibraryCatalogQt(unittest.TestCase):
         )
         self.addCleanup(widget.close)
         widget.apply_loaded_snapshot(weather=w, geodata=g, turbines=t, stats=s)
+        widget._table.selectRow(0)
         self._drain_widget(widget)
 
         # 收尾 3：点击查引用后立刻切换选中 -> 状态栏显示「已取消上一次查询」，不再残留「正在查询…」

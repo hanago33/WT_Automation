@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import math
 import os
@@ -26,11 +27,10 @@ import wt_theme_qt as _qt_theme
 
 logger = logging.getLogger(__name__)
 
-BATCH_POPULATE_SIZE = 200
 SEARCH_DEBOUNCE_MS = 250
 
 try:
-    from PySide6.QtCore import QPointF, QRectF, QTimer, Qt
+    from PySide6.QtCore import QAbstractTableModel, QModelIndex, QPointF, QRectF, QTimer, Qt
     from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
     from PySide6.QtWidgets import (
         QAbstractItemView,
@@ -53,6 +53,7 @@ try:
         QPushButton,
         QSplitter,
         QStackedWidget,
+        QTableView,
         QTableWidget,
         QTableWidgetItem,
         QVBoxLayout,
@@ -66,6 +67,111 @@ except Exception:  # noqa: BLE001
 DOMAIN_WEATHER = "weather"
 DOMAIN_GEODATA = "geodata"
 DOMAIN_TURBINE = "turbine"
+
+_WEATHER_HEADERS = ["名称", "高度(m)", "完整度", "观测区间", "引用(硬/软)", "归属", "级别"]
+_GEODATA_HEADERS = ["标题", "类别", "来源", "EPSG", "体积(KB)", "覆盖", "引用", "归属"]
+_TURBINE_HEADERS = ["机型名称", "型号", "直径 / 额定", "轮毂(m)", "可用版本", "引用", "归属"]
+
+
+def _supports_kwarg(fn: Any, kw: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+        return kw in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        return False
+
+
+def _domain_headers(domain: str) -> list[str]:
+    if domain == DOMAIN_WEATHER:
+        return list(_WEATHER_HEADERS)
+    if domain == DOMAIN_GEODATA:
+        return list(_GEODATA_HEADERS)
+    return list(_TURBINE_HEADERS)
+
+
+def _format_ledger_cell(domain: str, item_obj: Any, col: int) -> str:
+    """三域主台账单元格纯函数格式化（供虚拟模型 DisplayRole 复用，避免多套口径）。"""
+    if domain == DOMAIN_WEATHER:
+        w = item_obj
+        if col == 0:
+            return w.name
+        if col == 1:
+            return ",".join(f"{h:g}" for h in w.heights) or "—"
+        if col == 2:
+            return "✓ 完整" if w.is_complete else "⚠ 缺项"
+        if col == 3:
+            return f"{w.start_date[:10]}~{w.end_date[:10]}" if w.start_date else "—"
+        if col == 4:
+            return f"{w.ref_count} / {w.soft_ref_count}"
+        if col == 5:
+            return w.owner_login or "—"
+        if col == 6:
+            return "内置" if w.is_builtin else "自定义"
+        return ""
+    if domain == DOMAIN_GEODATA:
+        g = item_obj
+        if col == 0:
+            return g.title
+        if col == 1:
+            return g.nature_label
+        if col == 2:
+            return g.kind.upper()
+        if col == 3:
+            return str(g.epsg or "—")
+        if col == 4:
+            return f"{g.size / 1024.0:.1f}" if g.size else "0"
+        if col == 5:
+            return "有范围" if g.bounds_wgs84 else "无"
+        if col == 6:
+            return str(g.ref_count)
+        if col == 7:
+            return g.owner_login or "—"
+        return ""
+    t = item_obj
+    if col == 0:
+        return t.name
+    if col == 1:
+        return t.turbine_model or "—"
+    if col == 2:
+        d_txt = f"D{t.rotor_diameter:g}m" if t.rotor_diameter else "—"
+        p_txt = f"{t.rated_power_mw:g}MW" if t.rated_power_mw else "—"
+        return f"{d_txt} / {p_txt}"
+    if col == 3:
+        return ",".join(f"{h:g}" for h in t.hub_heights) or "—"
+    if col == 4:
+        return f"{t.usable_version_count}/{len(t.versions)}"
+    if col == 5:
+        return str(t.ref_count)
+    if col == 6:
+        return t.owner_login or "—"
+    return ""
+
+
+def _ledger_sort_key(domain: str, item_obj: Any, col: int) -> Any:
+    """按显示语义生成排序键：数值列按数值、文本列按 casefold。"""
+    if domain == DOMAIN_WEATHER:
+        if col == 1:
+            return (1, tuple(item_obj.heights)) if item_obj.heights else (0, ())
+        if col == 4:
+            return (int(item_obj.ref_count or 0), int(item_obj.soft_ref_count or 0))
+        return _format_ledger_cell(domain, item_obj, col).casefold()
+    if domain == DOMAIN_GEODATA:
+        if col == 3:
+            return int(item_obj.epsg or 0)
+        if col == 4:
+            return float(item_obj.size or 0)
+        if col == 6:
+            return int(item_obj.ref_count or 0)
+        return _format_ledger_cell(domain, item_obj, col).casefold()
+    if col == 2:
+        return (float(item_obj.rotor_diameter or 0.0), float(item_obj.rated_power_mw or 0.0))
+    if col == 3:
+        return (1, tuple(item_obj.hub_heights)) if item_obj.hub_heights else (0, ())
+    if col == 4:
+        return (int(item_obj.usable_version_count), len(item_obj.versions))
+    if col == 5:
+        return int(item_obj.ref_count or 0)
+    return _format_ledger_cell(domain, item_obj, col).casefold()
 
 
 def _make_item(text: str, user_id: str = "", align: Optional[int] = None) -> "QTableWidgetItem":
@@ -98,6 +204,88 @@ def _setup_table(table: "QTableWidget", headers: list[str], stretch_col: int = 0
 
 
 if QT_AVAILABLE:
+
+    def _ledger_cell_alignment(domain: str, col: int) -> int:
+        align = Qt.AlignmentFlag.AlignLeft
+        if domain == DOMAIN_WEATHER and col in (4, 6):
+            align = Qt.AlignmentFlag.AlignCenter
+        elif domain == DOMAIN_GEODATA:
+            if col == 4:
+                align = Qt.AlignmentFlag.AlignRight
+            elif col == 6:
+                align = Qt.AlignmentFlag.AlignCenter
+        elif domain == DOMAIN_TURBINE and col in (4, 5):
+            align = Qt.AlignmentFlag.AlignCenter
+        return int(align) | int(Qt.AlignmentFlag.AlignVCenter)
+
+    class _LedgerTableModel(QAbstractTableModel):
+        """三大资料库主台账虚拟化表格模型（按可见行按需渲染，支持 10k~50k 行流畅筛选与排序）。"""
+
+        def __init__(self, parent: Optional[QWidget] = None) -> None:
+            super().__init__(parent)
+            self._domain = DOMAIN_WEATHER
+            self._headers = _domain_headers(DOMAIN_WEATHER)
+            self._rows: list[Any] = []
+
+        def set_rows(self, domain: str, rows: list[Any]) -> None:
+            self.beginResetModel()
+            self._domain = domain
+            self._headers = _domain_headers(domain)
+            self._rows = list(rows or [])
+            self.endResetModel()
+
+        def domain(self) -> str:
+            return self._domain
+
+        def entry_at(self, row: int) -> Optional[Any]:
+            if 0 <= row < len(self._rows):
+                return self._rows[row]
+            return None
+
+        def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:  # noqa: N802
+            if parent.isValid():
+                return 0
+            return len(self._rows)
+
+        def columnCount(self, parent: QModelIndex = QModelIndex()) -> int:  # noqa: N802
+            if parent.isValid():
+                return 0
+            return len(self._headers)
+
+        def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole) -> Any:
+            if not index.isValid():
+                return None
+            row = index.row()
+            col = index.column()
+            if not (0 <= row < len(self._rows)) or not (0 <= col < len(self._headers)):
+                return None
+            item_obj = self._rows[row]
+            if role == Qt.ItemDataRole.DisplayRole:
+                return _format_ledger_cell(self._domain, item_obj, col)
+            if role == Qt.ItemDataRole.TextAlignmentRole:
+                return _ledger_cell_alignment(self._domain, col)
+            if role == Qt.ItemDataRole.UserRole:
+                return str(getattr(item_obj, "id", "") or "")
+            return None
+
+        def headerData(self, section: int, orientation: Qt.Orientation, role: int = Qt.ItemDataRole.DisplayRole) -> Any:  # noqa: N802
+            if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.DisplayRole:
+                if 0 <= section < len(self._headers):
+                    return self._headers[section]
+            return None
+
+        def sort(self, column: int, order: Qt.SortOrder = Qt.SortOrder.AscendingOrder) -> None:
+            if not (0 <= column < len(self._headers)):
+                return
+            self.layoutAboutToBeChanged.emit()
+            try:
+                reverse = order == Qt.SortOrder.DescendingOrder
+                self._rows.sort(
+                    key=lambda obj: _ledger_sort_key(self._domain, obj, column),
+                    reverse=reverse,
+                )
+            finally:
+                self.layoutChanged.emit()
 
     class TurbineCurveChartWidget(QWidget):
         """使用 QPainter 绘制风机功率曲线（实线/左轴 kW）与推力系数 Ct 曲线（虚线/右轴）。"""
@@ -548,7 +736,6 @@ if QT_AVAILABLE:
             self._orphan_loading = False
             self._validating = False
             self._closing = False
-            self._rebuild_table_generation = 0
             self._detail_seq = 0
             self._pending_detail_tokens: set[int] = set()
             self._action_seq = 0
@@ -625,8 +812,19 @@ if QT_AVAILABLE:
             # 3) 左右主从 Split 面板（60% 台账表 / 40% 详情+条目操作+图表）
             splitter = QSplitter(Qt.Orientation.Horizontal, self)
 
-            self._table = QTableWidget(splitter)
-            self._table.itemSelectionChanged.connect(self._on_selection_changed)
+            self._table_model = _LedgerTableModel(self)
+            self._table = QTableView(splitter)
+            self._table.setModel(self._table_model)
+            self._table.setAlternatingRowColors(True)
+            self._table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+            self._table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+            self._table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+            self._table.verticalHeader().setVisible(False)
+            self._table.setSortingEnabled(True)
+            self._table_model.layoutChanged.connect(self._on_table_sorted)
+            self._apply_ledger_header_resize_modes(DOMAIN_WEATHER)
+            if self._table.selectionModel() is not None:
+                self._table.selectionModel().selectionChanged.connect(lambda _sel, _desel: self._on_selection_changed())
             splitter.addWidget(self._table)
 
             detail_card = QFrame(splitter)
@@ -799,7 +997,6 @@ if QT_AVAILABLE:
             self._validating = False
             self._action_busy = False
             self._action_is_write = False
-            self._rebuild_table_generation += 1
             self._detail_seq += 1
             self._action_seq += 1
             self._pending_detail_tokens.clear()
@@ -969,13 +1166,19 @@ if QT_AVAILABLE:
 
             def _worker() -> None:
                 try:
+                    def _on_progress(msg: str) -> None:
+                        if not self._closing:
+                            self._q.put(("progress", str(msg)))
+
                     if hasattr(self._backend, "load_catalog_snapshot"):
-                        snap = self._backend.load_catalog_snapshot(
-                            db,
-                            use_cache=not force_refresh,
-                            include_orphan_files=include_orphan_files,
-                            force_refresh=force_refresh,
-                        )
+                        load_kwargs: dict[str, Any] = {
+                            "use_cache": not force_refresh,
+                            "include_orphan_files": include_orphan_files,
+                            "force_refresh": force_refresh,
+                        }
+                        if _supports_kwarg(self._backend.load_catalog_snapshot, "progress"):
+                            load_kwargs["progress"] = _on_progress
+                        snap = self._backend.load_catalog_snapshot(db, **load_kwargs)
                         w, g, t, s = snap.weather, snap.geodata, snap.turbines, snap.statistics
                         from_cache = bool(snap.from_cache)
                     else:
@@ -1031,7 +1234,9 @@ if QT_AVAILABLE:
                         kind, payload = self._q.get_nowait()
                     except queue.Empty:
                         break
-                    if kind == "loaded":
+                    if kind == "progress":
+                        self._status_lbl.setText(str(payload or ""))
+                    elif kind == "loaded":
                         self._loading = False
                         self._validating = False
                         self._btn_refresh.setEnabled(True)
@@ -1243,128 +1448,65 @@ if QT_AVAILABLE:
                 return True
             return [x for x in source_t if _match_t(x)]
 
-        def _write_table_row(self, domain: str, row_idx: int, item_obj: Any) -> None:
-            if domain == DOMAIN_WEATHER:
-                w = item_obj
-                h_txt = ",".join(f"{h:g}" for h in w.heights) or "—"
-                comp = "✓ 完整" if w.is_complete else "⚠ 缺项"
-                span = f"{w.start_date[:10]}~{w.end_date[:10]}" if w.start_date else "—"
-                lvl = "内置" if w.is_builtin else "自定义"
-                self._table.setItem(row_idx, 0, _make_item(w.name, w.id))
-                self._table.setItem(row_idx, 1, _make_item(h_txt))
-                self._table.setItem(row_idx, 2, _make_item(comp))
-                self._table.setItem(row_idx, 3, _make_item(span))
-                self._table.setItem(row_idx, 4, _make_item(f"{w.ref_count} / {w.soft_ref_count}", align=Qt.AlignmentFlag.AlignCenter))
-                self._table.setItem(row_idx, 5, _make_item(w.owner_login or "—"))
-                self._table.setItem(row_idx, 6, _make_item(lvl, align=Qt.AlignmentFlag.AlignCenter))
-            elif domain == DOMAIN_GEODATA:
-                g = item_obj
-                kb = f"{g.size / 1024.0:.1f}" if g.size else "0"
-                cov = "有范围" if g.bounds_wgs84 else "无"
-                self._table.setItem(row_idx, 0, _make_item(g.title, g.id))
-                self._table.setItem(row_idx, 1, _make_item(g.nature_label))
-                self._table.setItem(row_idx, 2, _make_item(g.kind.upper()))
-                self._table.setItem(row_idx, 3, _make_item(str(g.epsg or "—")))
-                self._table.setItem(row_idx, 4, _make_item(kb, align=Qt.AlignmentFlag.AlignRight))
-                self._table.setItem(row_idx, 5, _make_item(cov))
-                self._table.setItem(row_idx, 6, _make_item(str(g.ref_count), align=Qt.AlignmentFlag.AlignCenter))
-                self._table.setItem(row_idx, 7, _make_item(g.owner_login or "—"))
-            else:
-                t = item_obj
-                d_txt = f"D{t.rotor_diameter:g}m" if t.rotor_diameter else "—"
-                p_txt = f"{t.rated_power_mw:g}MW" if t.rated_power_mw else "—"
-                hubs = ",".join(f"{h:g}" for h in t.hub_heights) or "—"
-                self._table.setItem(row_idx, 0, _make_item(t.name, t.id))
-                self._table.setItem(row_idx, 1, _make_item(t.turbine_model or "—"))
-                self._table.setItem(row_idx, 2, _make_item(f"{d_txt} / {p_txt}"))
-                self._table.setItem(row_idx, 3, _make_item(hubs))
-                self._table.setItem(row_idx, 4, _make_item(f"{t.usable_version_count}/{len(t.versions)}", align=Qt.AlignmentFlag.AlignCenter))
-                self._table.setItem(row_idx, 5, _make_item(str(t.ref_count), align=Qt.AlignmentFlag.AlignCenter))
-                self._table.setItem(row_idx, 6, _make_item(t.owner_login or "—"))
+        def _apply_ledger_header_resize_modes(self, domain: str) -> None:
+            hh = self._table.horizontalHeader()
+            hh.setStretchLastSection(False)
+            hh.setResizeContentsPrecision(50)
+            col_count = len(_domain_headers(domain))
+            for i in range(col_count):
+                mode = QHeaderView.ResizeMode.Stretch if i == 0 else QHeaderView.ResizeMode.ResizeToContents
+                hh.setSectionResizeMode(i, mode)
 
-        def _fill_table_batch(self, rows: list[Any], domain: str, gen: int, start_idx: int) -> None:
+        def _on_table_sorted(self) -> None:
             try:
-                if self._closing or gen != self._rebuild_table_generation or domain != self._active_domain:
+                if self._closing:
                     return
-                end_idx = min(len(rows), start_idx + BATCH_POPULATE_SIZE)
-                self._table.setUpdatesEnabled(False)
-                try:
-                    for i in range(start_idx, end_idx):
-                        self._write_table_row(domain, i, rows[i])
-                finally:
-                    self._table.setUpdatesEnabled(True)
-                if end_idx < len(rows):
-                    QTimer.singleShot(
-                        0,
-                        lambda r=rows, d=domain, g=gen, nxt=end_idx:
-                            self._fill_table_batch(r, d, g, nxt),
-                    )
-                else:
-                    self._table.setSortingEnabled(True)
+                self._detail_seq += 1
+                if self._table.selectionModel() is not None:
+                    self._table.selectionModel().clearSelection()
+                self._sync_selection_buttons(False)
+                self._clear_detail()
             except Exception as exc:  # noqa: BLE001
-                logger.exception("LibraryCatalogWidget._fill_table_batch failed")
-                self._status_lbl.setText(f"分批填充列表失败: {exc}")
+                logger.exception("LibraryCatalogWidget._on_table_sorted failed")
+                self._status_lbl.setText(f"排序后刷新状态失败: {exc}")
 
         def _rebuild_table(self) -> None:
             try:
                 if self._closing:
                     return
-                self._rebuild_table_generation += 1
-                gen = self._rebuild_table_generation
                 domain = self._active_domain
                 rows = self._filtered_rows()
                 self._table.setUpdatesEnabled(False)
                 try:
-                    self._table.setSortingEnabled(False)
-                    self._table.clearSelection()
-
-                    if domain == DOMAIN_WEATHER:
-                        _setup_table(self._table, ["名称", "高度(m)", "完整度", "观测区间", "引用(硬/软)", "归属", "级别"], 0)
-                    elif domain == DOMAIN_GEODATA:
-                        _setup_table(self._table, ["标题", "类别", "来源", "EPSG", "体积(KB)", "覆盖", "引用", "归属"], 0)
-                    else:
-                        _setup_table(self._table, ["机型名称", "型号", "直径 / 额定", "轮毂(m)", "可用版本", "引用", "归属"], 0)
-
-                    self._table.setRowCount(len(rows))
-                    first_end = min(len(rows), BATCH_POPULATE_SIZE)
-                    for i in range(first_end):
-                        self._write_table_row(domain, i, rows[i])
-
-                    if first_end >= len(rows):
-                        self._table.setSortingEnabled(True)
-
-                    if rows:
-                        self._table.selectRow(0)
-                    else:
-                        self._sync_selection_buttons(False)
-                        self._clear_detail()
+                    self._detail_seq += 1
+                    if self._table.selectionModel() is not None:
+                        self._table.selectionModel().clearSelection()
+                    self._table_model.set_rows(domain, rows)
+                    hh = self._table.horizontalHeader()
+                    hh.blockSignals(True)
+                    try:
+                        hh.setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
+                    finally:
+                        hh.blockSignals(False)
+                    self._apply_ledger_header_resize_modes(domain)
+                    self._sync_selection_buttons(False)
+                    self._clear_detail()
                 finally:
                     self._table.setUpdatesEnabled(True)
-
-                if first_end < len(rows):
-                    QTimer.singleShot(
-                        0,
-                        lambda r=rows, d=domain, g=gen, nxt=first_end:
-                            self._fill_table_batch(r, d, g, nxt),
-                    )
             except Exception as exc:  # noqa: BLE001
                 logger.exception("LibraryCatalogWidget._rebuild_table failed")
                 self._status_lbl.setText(f"刷新台账列表失败: {exc}")
 
         def _selected_entry(self) -> Optional[Any]:
-            sel = self._table.selectedItems()
-            if not sel:
+            sm = self._table.selectionModel()
+            if sm is None:
                 return None
-            row = sel[0].row()
-            item = self._table.item(row, 0)
-            if item is None:
+            rows = sm.selectedRows()
+            if not rows:
                 return None
-            eid = str(item.data(Qt.ItemDataRole.UserRole) or "")
-            if self._active_domain == DOMAIN_WEATHER:
-                return next((x for x in self._weather if x.id == eid), None)
-            if self._active_domain == DOMAIN_GEODATA:
-                return next((x for x in self._geodata if x.id == eid), None)
-            return next((x for x in self._turbines if x.id == eid), None)
+            if self._table_model.domain() != self._active_domain:
+                return None
+            return self._table_model.entry_at(rows[0].row())
 
         def _clear_detail(self) -> None:
             self._detail_title.setText("未选择条目")
@@ -1422,6 +1564,7 @@ if QT_AVAILABLE:
                         if was_busy:
                             self._status_lbl.setText("已取消上一次查询")
                     self._sync_selection_buttons(False)
+                    self._clear_detail()
                     return
                 if not self._action_is_write and self._action_busy:
                     self._action_busy = False
