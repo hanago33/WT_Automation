@@ -279,11 +279,28 @@ if QT_AVAILABLE:
                 return
             self.layoutAboutToBeChanged.emit()
             try:
+                # 重排前记住持久索引对应的条目对象，重排后按对象身份映射到新行号。
+                # 当前 UI 在 layoutChanged 里会清空选中；这里仍成对重映射，避免以后
+                # 改成“排序保选中”时选中错行（codebuddy 复审 P2-3）。
+                old_indexes = self.persistentIndexList()
+                old_objects = [
+                    self._rows[idx.row()]
+                    if 0 <= idx.row() < len(self._rows) else None
+                    for idx in old_indexes
+                ]
                 reverse = order == Qt.SortOrder.DescendingOrder
                 self._rows.sort(
                     key=lambda obj: _ledger_sort_key(self._domain, obj, column),
                     reverse=reverse,
                 )
+                row_by_object = {id(obj): row for row, obj in enumerate(self._rows)}
+                new_indexes = []
+                for old, obj in zip(old_indexes, old_objects):
+                    row = row_by_object.get(id(obj)) if obj is not None else None
+                    new_indexes.append(
+                        self.index(row, old.column())
+                        if row is not None else QModelIndex())
+                self.changePersistentIndexList(old_indexes, new_indexes)
             finally:
                 self.layoutChanged.emit()
 

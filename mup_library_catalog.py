@@ -564,7 +564,9 @@ def get_weather_detail(db: str, climatology_id: str) -> dict[str, Any]:
         "ISNULL(td.cnt, 0), ISNULL(ts.cnt, 0), ISNULL(cts.cnt, 0), "
         "{cname} "
         "FROM dbo.ClimatologyHeights h "
-        "JOIN dbo.Climatologies c ON c.Id = h.Climatology_Id "
+        # LEFT JOIN：历史库若残留悬挂 Climatology_Id，旧实现仍会列出高度行；
+        # 内连接会把它们整片吞掉（codebuddy 复审 P2-1）。
+        "LEFT JOIN dbo.Climatologies c ON c.Id = h.Climatology_Id "
         "LEFT JOIN stab_h st ON st.hid = h.Id "
         "LEFT JOIN freq_h fq ON fq.hid = h.Id "
         "LEFT JOIN ti_h ti ON ti.hid = h.Id "

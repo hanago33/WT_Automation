@@ -16,7 +16,7 @@ import wt_theme_qt as _qt_theme
 try:
     import wt_library_catalog_qt as _cqt
     import wt_batch_import_qt as _bqt
-    from PySide6.QtCore import QPointF, Qt
+    from PySide6.QtCore import QPersistentModelIndex, QPointF, Qt
     from PySide6.QtGui import QMouseEvent
     _QT_OK = _cqt.QT_AVAILABLE and _bqt.is_qt_available()
 except Exception:  # noqa: BLE001
@@ -370,7 +370,12 @@ class TestLibraryCatalogQt(unittest.TestCase):
         self.assertTrue(widget._btn_edit.isEnabled())
 
         # 排序：文本按 casefold、数值按数值，且排序后清空选中并清详情
+        first_persistent = QPersistentModelIndex(model.index(0, 0))
+        self.assertEqual(first_persistent.data(), "beta_mast")
         model.sort(0, Qt.SortOrder.AscendingOrder)
+        # 持久索引跟随同一条目换行，而不是继续指向第 0 行（codebuddy 复审 P2-3）
+        self.assertEqual(first_persistent.data(), "beta_mast")
+        self.assertEqual(first_persistent.row(), 1)
         self.assertEqual([model.index(i, 0).data() for i in range(3)], ["Alpha_mast", "beta_mast", "gamma_builtin"])
         self.assertEqual(widget._table.selectionModel().selectedRows(), [])
         self.assertEqual(widget._detail_title.text(), "未选择条目")
