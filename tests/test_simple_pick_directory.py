@@ -139,6 +139,50 @@ class TestSimplePickDirectory(unittest.TestCase):
         self.assertEqual(norm("E:\\Project"), "E:\\Project")
         self.assertEqual(os.path.join(norm("D:"), "03-WT输入"), "D:\\03-WT输入")
 
+    def test_generic_directory_mode_returns_dir_without_project_prompt(self):
+        """传入 title 时按通用目录选择器运行，不校验 03-WT输入 / 04-WT输出。"""
+        import tkinter as tk
+        vault_dir = os.path.join(self.temp_dir.name, "VaultRoot")
+        os.makedirs(vault_dir, exist_ok=True)
+        captured_title = []
+
+        def _find_ok_btn(widget):
+            for child in widget.winfo_children():
+                if isinstance(child, tk.Button) and str(child.cget("text")) == "选择此目录":
+                    return child
+                found = _find_ok_btn(child)
+                if found is not None:
+                    return found
+            return None
+
+        def mock_wait_window(win):
+            captured_title.append(win.title())
+            btn = _find_ok_btn(win)
+            self.assertIsNotNone(btn)
+            btn.invoke()
+
+        with mock.patch.object(self.root, "wait_window", side_effect=mock_wait_window), \
+             mock.patch("WT_Launcher.messagebox.askyesno", side_effect=AssertionError("不应弹项目目录提示")):
+            result = LauncherApp._simple_pick_directory(
+                self.app, initial_dir=vault_dir, title="选择分步执行共用 Vault 目录")
+
+        self.assertEqual(captured_title, ["选择分步执行共用 Vault 目录"])
+        self.assertEqual(os.path.normpath(result), os.path.normpath(vault_dir))
+
+    def test_no_native_askdirectory_calls_in_launcher(self):
+        """WT_Launcher.py 中不得残留原生 filedialog.askdirectory 调用。"""
+        import ast
+        launcher_path = os.path.join(BASE_DIR, "WT_Launcher.py")
+        with open(launcher_path, "r", encoding="utf-8") as fh:
+            tree = ast.parse(fh.read(), filename=launcher_path)
+        calls = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                func = node.func
+                if isinstance(func, ast.Attribute) and func.attr == "askdirectory":
+                    calls.append(node.lineno)
+        self.assertEqual(calls, [], f"发现残留 askdirectory 调用行: {calls}")
+
 
 if __name__ == "__main__":
     unittest.main()

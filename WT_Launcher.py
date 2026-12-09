@@ -5231,12 +5231,20 @@ class LauncherApp:
         ).pack(side=tk.LEFT, padx=(4, 4))
         if not hasattr(self, "simple_vault_var") or self.simple_vault_var is None:
             self.simple_vault_var = tk.StringVar(value="")
-        self.simple_vault_entry = tk.Entry(
+        try:
+            self.simple_vault_var.trace_add(
+                "write", lambda *_a: getattr(self, "_simple_vault_text_changed", lambda: None)())
+        except Exception:  # noqa: BLE001
+            pass
+        self.simple_vault_combo = ttk.Combobox(
             toolbar_ctx, textvariable=self.simple_vault_var, width=30,
-            font=("Microsoft YaHei UI", 9), bg=theme["card"], fg=theme["text"],
-            relief=tk.FLAT, highlightthickness=1, highlightbackground=theme["border"],
+            font=("Microsoft YaHei UI", 9), state="normal",
         )
-        self.simple_vault_entry.pack(side=tk.LEFT, padx=(0, 4), ipady=2)
+        self.simple_vault_combo.pack(side=tk.LEFT, padx=(0, 4))
+        self.simple_vault_combo.bind(
+            "<<ComboboxSelected>>",
+            lambda _e: getattr(self, "_simple_on_vault_selected", lambda: None)(),
+        )
         tk.Button(
             toolbar_ctx, text="浏览…",
             command=lambda: getattr(self, "_simple_pick_vault_ctx", lambda: None)(),
@@ -5842,6 +5850,10 @@ class LauncherApp:
 
         self._simple_grid_columns = 0
         self._simple_refresh_summary()
+        try:
+            self._simple_refresh_vault_candidates()
+        except Exception:  # noqa: BLE001
+            pass
         self.root.after(80, lambda: self._simple_relayout_cards(scrollable))
 
     # ── 全链构建向导（数据层全链）────────────────────────────────────────────
@@ -6141,7 +6153,19 @@ class LauncherApp:
         return "break"
 
     def _wizard_pick_dir(self, variable):
-        chosen = self._simple_pick_directory()
+        cur = ""
+        try:
+            cur = str(variable.get() or "").strip()
+        except Exception:  # noqa: BLE001
+            cur = ""
+        is_vault = variable is getattr(self, "wizard_vault_var", None)
+        initial = (
+            self._vault_picker_initial_dir(cur)
+            if is_vault
+            else (cur if cur and os.path.isdir(cur) else "")
+        )
+        title = "选择目标 Vault 目录" if is_vault else "选择目录"
+        chosen = self._simple_pick_directory(initial_dir=initial, title=title)
         if chosen:
             variable.set(chosen)
 
@@ -6430,6 +6454,10 @@ class LauncherApp:
         self._wizard_sync_out_dir_default()
         self._simple_update_work_dir_label()
         self._wizard_refresh()
+        try:
+            self._simple_refresh_vault_candidates()
+        except Exception:  # noqa: BLE001
+            pass
         self._update_project_folder_buttons()
         self._simple_save_state()
 
@@ -12926,16 +12954,27 @@ class LauncherApp:
         self._apply_project_selection(path)
         self._simple_set_status("已选择项目文件夹：{}".format(path), "idle")
 
-    def _simple_pick_directory(self):
+    def _simple_pick_directory(self, initial_dir="", title="",
+                               *, require_project_dir=None, state_key=None, parent=None):
         """自绘目录选择对话框。
 
         不用 filedialog.askdirectory：本进程已声明 Per-Monitor DPI Aware V2，
         在部分 Windows + Tk 8.6 组合下原生目录对话框会出现“弹不出 / 主线程挂起”的
         兼容性问题（askopenfilename/asksaveasfilename 走新版 IFileDialog 不受影响）。
         此处用 Toplevel + 目录列表自行实现，完全绕开原生对话框。
+
+        不传参时保持项目工作文件夹选择语义（校验 03-WT输入 / 04-WT输出）；
+        传入 title 或 require_project_dir=False 时作为通用目录选择器。
         """
-        initial = str(getattr(self, "project_work_dir", "") or "").strip()
-        saved_state = wt_ui_state.load("project_dir_picker")
+        project_mode = (not str(title or "").strip()) if require_project_dir is None else bool(require_project_dir)
+        effective_title = str(title or "").strip() or "选择市场项目工作文件夹（含 03-WT输入 / 04-WT输出）"
+        effective_state_key = state_key or (
+            "project_dir_picker" if project_mode else "generic_dir_picker"
+        )
+        saved_state = wt_ui_state.load(effective_state_key)
+        initial = str(initial_dir or "").strip()
+        if (not initial or not os.path.isdir(initial)) and project_mode:
+            initial = str(getattr(self, "project_work_dir", "") or "").strip()
         if not initial or not os.path.isdir(initial):
             last_dir = str(saved_state.get("last_dir") or "").strip()
             if last_dir and os.path.isdir(last_dir):
@@ -12944,9 +12983,10 @@ class LauncherApp:
                 initial = os.path.expanduser("~")
         result = {"path": ""}
 
-        dialog = tk.Toplevel(self.root)
-        dialog.title("选择市场项目工作文件夹（含 03-WT输入 / 04-WT输出）")
-        dialog.transient(self.root)
+        master = parent or self.root
+        dialog = tk.Toplevel(master)
+        dialog.title(effective_title)
+        dialog.transient(master)
         dialog.grab_set()
         saved_geom = saved_state.get("geometry")
         if saved_geom:
@@ -12959,7 +12999,7 @@ class LauncherApp:
 
         def _save_picker_state():
             try:
-                wt_ui_state.save("project_dir_picker", {
+                wt_ui_state.save(effective_state_key, {
                     "geometry": wt_ui_state.capture_window_geometry(dialog),
                     "last_dir": path_var.get().strip(),
                 })
@@ -13067,6 +13107,10 @@ class LauncherApp:
                 badge_icon.config(fg=theme.get("danger", "#dc2626"))
                 badge_text.config(text="{}目录不存在或无法访问".format(prefix), fg=theme.get("danger", "#dc2626"))
                 return
+            if not project_mode:
+                badge_icon.config(fg="#059669")
+                badge_text.config(text="{}✓ 目录可用（点击「选择此目录」确认）".format(prefix), fg="#059669")
+                return
             try:
                 diag = wt_project_workdir_parser.diagnose_project_work_dir(target_dir)
                 if diag.get("input_root_exists") and diag.get("output_root_exists"):
@@ -13169,19 +13213,20 @@ class LauncherApp:
             if not path or not os.path.isdir(path):
                 messagebox.showwarning("提示", "目录不存在：\n{}".format(path), parent=dialog)
                 return
-            # 校验是否为市场项目工作文件夹（含 03-WT输入 / 04-WT输出 子目录）
-            input_root = os.path.join(path, "03-WT输入")
-            output_root = os.path.join(path, "04-WT输出")
-            if not os.path.isdir(input_root) and not os.path.isdir(output_root):
-                if not messagebox.askyesno(
-                    "目录结构提示",
-                    "所选目录下未找到 03-WT输入 / 04-WT输出 子目录：\n{}\n\n"
-                    "确定要将此目录作为「项目工作文件夹」吗？\n"
-                    "（通常应该选择包含 03-WT输入 的项目根目录，"
-                    "而非其上级目录如 Desktop）".format(path),
-                    parent=dialog,
-                ):
-                    return
+            if project_mode:
+                # 校验是否为市场项目工作文件夹（含 03-WT输入 / 04-WT输出 子目录）
+                input_root = os.path.join(path, "03-WT输入")
+                output_root = os.path.join(path, "04-WT输出")
+                if not os.path.isdir(input_root) and not os.path.isdir(output_root):
+                    if not messagebox.askyesno(
+                        "目录结构提示",
+                        "所选目录下未找到 03-WT输入 / 04-WT输出 子目录：\n{}\n\n"
+                        "确定要将此目录作为「项目工作文件夹」吗？\n"
+                        "（通常应该选择包含 03-WT输入 的项目根目录，"
+                        "而非其上级目录如 Desktop）".format(path),
+                        parent=dialog,
+                    ):
+                        return
             result["path"] = path
             _save_picker_state()
             dialog.destroy()
@@ -13215,7 +13260,7 @@ class LauncherApp:
 
         dialog.protocol("WM_DELETE_WINDOW", _on_close)
         _refresh()
-        self.root.wait_window(dialog)
+        master.wait_window(dialog)
         return result["path"] or ""
 
     def _simple_open_advanced_settings(self):
@@ -16548,21 +16593,113 @@ class LauncherApp:
                 "warning")
         return True, "库面完成门通过：{}（db={}）".format(frame.get("reason"), db)
 
+    def _simple_vault_rows(self, force_reload=False):
+        """单步工具栏 vault 候选：当前配置 → 其他配置 → 生产 vault → 副本默认值。"""
+        try:
+            if force_reload or not hasattr(self, "_wizard_profiles_cache"):
+                try:
+                    import mup_profiles
+                    profiles = mup_profiles.effective_profiles()
+                except Exception:  # noqa: BLE001
+                    profiles = []
+                self._wizard_profiles_cache = profiles
+            else:
+                profiles = list(getattr(self, "_wizard_profiles_cache", []) or [])
+            try:
+                profile = self._wizard_active_profile()
+            except Exception:  # noqa: BLE001
+                profile = None
+            if force_reload or not hasattr(self, "_wizard_prod_vault_root"):
+                try:
+                    import mup_paths
+                    prod_root = str(mup_paths.production_vault_root() or "").strip()
+                except Exception:  # noqa: BLE001
+                    prod_root = ""
+                self._wizard_prod_vault_root = prod_root
+            else:
+                prod_root = str(getattr(self, "_wizard_prod_vault_root", "") or "").strip()
+            copy_default = ""
+            try:
+                out_dir = self._wizard_current_out_dir()
+                copy_default = self._excel_chain_default_vault(out_dir) if out_dir else ""
+            except Exception:  # noqa: BLE001
+                copy_default = ""
+            return wwd.vault_candidates(profiles, profile, prod_root, copy_default)
+        except Exception:  # noqa: BLE001
+            return []
+
+    def _simple_refresh_vault_candidates(self, force_reload=False):
+        """刷新单步工具栏 Vault 下拉候选（失败退化为空列表，不阻断 UI）。"""
+        combo = getattr(self, "simple_vault_combo", None)
+        if combo is None:
+            return
+        try:
+            rows = self._simple_vault_rows(force_reload=force_reload)
+        except Exception:  # noqa: BLE001
+            rows = []
+        self._simple_vault_rows_cache = list(rows or [])
+        values = [row["value"] for row in self._simple_vault_rows_cache if (row or {}).get("value")]
+        try:
+            combo.config(values=values if values else ())
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _simple_set_vault(self, value, auto):
+        """程序化设置单步工具栏 vault（auto=True 表示可被下次目标库切换覆盖）。"""
+        v_var = getattr(self, "simple_vault_var", None)
+        if v_var is None:
+            return
+        text = str(value or "").strip()
+        self._simple_vault_setting = True
+        try:
+            v_var.set(text)
+        finally:
+            self._simple_vault_setting = False
+        self._simple_vault_auto_active = bool(auto)
+        self._simple_vault_auto_value = text if auto else ""
+
+    def _simple_vault_text_changed(self, *_args):
+        """用户手输/手选 vault：记为手动值，目标库切换时不再覆盖它。"""
+        if getattr(self, "_simple_vault_setting", False):
+            return
+        self._simple_vault_auto_active = False
+        self._simple_vault_auto_value = ""
+
+    def _simple_on_vault_selected(self):
+        """用户从单步 Vault 下拉选中一项：只保留选中值，不反向刷新。"""
+        self._simple_vault_auto_active = False
+        self._simple_vault_auto_value = ""
+
+    def _datalayer_apply_vault_for_db(self, db):
+        """单步工具栏：按目标库自动配对 vault（仅在为空或上一次自动值时更新）。"""
+        v_var = getattr(self, "simple_vault_var", None)
+        if v_var is None:
+            return
+        cur = str(v_var.get() or "").strip()
+        auto_active = getattr(self, "_simple_vault_auto_active", False)
+        if cur and not auto_active:
+            return
+        try:
+            hint = self._datalayer_vault_for_db(db)
+        except Exception:  # noqa: BLE001
+            hint = ""
+        if hint:
+            self._simple_set_vault(hint, auto=True)
+        elif auto_active:
+            self._simple_set_vault("", auto=True)
+
     def _simple_on_db_ctx_changed(self):
-        """分步执行顶部目标库上下文变化时，记下默认库并尝试预填配对 Vault。"""
+        """分步执行顶部目标库上下文变化时，刷新 Vault 候选并尝试预填配对 Vault。"""
         ctx_var = getattr(self, "simple_db_var", None)
         db = str(ctx_var.get() or "").strip() if ctx_var is not None else ""
+        try:
+            self._simple_refresh_vault_candidates()
+        except Exception:  # noqa: BLE001
+            pass
         if not db:
             return
         self._datalayer_last_db = db
-        v_var = getattr(self, "simple_vault_var", None)
-        if v_var is not None and not str(v_var.get() or "").strip():
-            try:
-                hint = self._datalayer_vault_for_db(db)
-                if hint:
-                    v_var.set(hint)
-            except Exception:  # noqa: BLE001
-                pass
+        self._datalayer_apply_vault_for_db(db)
 
     def _simple_pick_vault_ctx(self):
         v_var = getattr(self, "simple_vault_var", None)
@@ -16570,9 +16707,10 @@ class LauncherApp:
             return
         cur = str(v_var.get() or "").strip()
         initial_dir = self._vault_picker_initial_dir(cur)
-        chosen = filedialog.askdirectory(
-            title="选择分步执行共用 Vault 目录", initialdir=initial_dir,
-            parent=getattr(self, "root", None))
+        chosen = self._simple_pick_directory(
+            initial_dir=initial_dir,
+            title="选择分步执行共用 Vault 目录",
+        )
         if chosen:
             v_var.set(chosen)
 
@@ -16610,6 +16748,10 @@ class LauncherApp:
         v_var = getattr(self, "simple_vault_var", None)
         default_vault = (str(v_var.get() or "").strip() if v_var is not None else "") \
             or self._datalayer_vault_for_db(default_db)
+        vault_candidates = [
+            row["value"] for row in self._simple_vault_rows()
+            if (row or {}).get("value")
+        ]
         _bqt.open_batch_tools_workbench_qt(
             getattr(self, "root", None),
             initial_tab=tab,
@@ -16617,6 +16759,7 @@ class LauncherApp:
             default_db=default_db,
             db_candidates=self._simple_db_candidates(),
             default_vault=default_vault,
+            vault_candidates=vault_candidates,
             work_dir=str(getattr(self, "project_work_dir", "") or "").strip(),
             project_params=dict(getattr(self, "project_params", {}) or {}),
             db_checker=lambda db, allow: self._wizard_db_health(db, allow_prod=allow),
@@ -17369,8 +17512,10 @@ class LauncherApp:
             if value.strip():
                 return value.strip()
         initial_dir = self._vault_picker_initial_dir(hint)
-        value = filedialog.askdirectory(
-            title=title, initialdir=initial_dir, parent=getattr(self, "root", None))
+        value = self._simple_pick_directory(
+            initial_dir=initial_dir,
+            title=title,
+        )
         return str(value or "").strip()
 
     @classmethod
@@ -19141,9 +19286,13 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             row += 1
             return entry
 
-        def _pick_dir(variable):
-            chosen = filedialog.askdirectory(
-                parent=dialog, initialdir=variable.get() or work_dir)
+        def _pick_dir(variable, dir_title="选择目录", require_project=False):
+            chosen = self._simple_pick_directory(
+                initial_dir=variable.get() or work_dir,
+                title=dir_title,
+                require_project_dir=require_project,
+                parent=dialog,
+            )
             if chosen:
                 variable.set(chosen)
 
@@ -19164,7 +19313,14 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             if chosen:
                 xlsx_var.set(chosen)
 
-        work_entry = _field("项目文件夹", work_var, lambda: _pick_dir(work_var))
+        work_entry = _field(
+            "项目文件夹", work_var,
+            lambda: _pick_dir(
+                work_var,
+                "选择市场项目工作文件夹（含 03-WT输入 / 04-WT输出）",
+                require_project=True,
+            ),
+        )
 
         _label("模式")
         mode_frame = tk.Frame(form, bg=theme["bg"])
@@ -19186,9 +19342,10 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         template_entry = _field("模板 xlsx（模式 1）", template_var, _pick_template)
         xlsx_entry = _field("工作簿路径（模式 1 生成 / 模式 2 已有）", xlsx_var, _pick_xlsx)
         _field("目标库（主库需勾选下方授权）", db_var)
-        out_entry = _field("产物目录", out_var, lambda: _pick_dir(out_var))
+        out_entry = _field("产物目录", out_var, lambda: _pick_dir(out_var, "选择产物目录"))
         vault_var = tk.StringVar(value=self._excel_chain_default_vault(out_var.get()))
-        _field("vault（apply 必填；主库填生产 vault）", vault_var, lambda: _pick_dir(vault_var))
+        _field("vault（apply 必填；主库填生产 vault）", vault_var,
+               lambda: _pick_dir(vault_var, "选择目标 Vault 目录"))
         _field("站点名覆盖（可空）", site_var)
         _field("综合名覆盖（可空）", synth_var)
 
@@ -21194,10 +21351,11 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             self._datalayer_dlg("showinfo", label, "场区多边形 GeoJSON 是必填项。")
             return
         vault_hint = self._datalayer_vault_for_db(db)
-        vault_root = filedialog.askdirectory(
+        vault_root = self._simple_pick_directory(
+            initial_dir=(vault_hint if vault_hint and os.path.isdir(vault_hint)
+                         else self._vault_picker_initial_dir("")),
             title=label + "：MUP 用户工作区（可取消跳过，留空由接口自行裁决）",
-            initialdir=vault_hint if vault_hint and os.path.isdir(vault_hint) else None,
-            parent=getattr(self, "root", None))
+        )
         from pathlib import Path as _Path
         spec = mup_largepark_import.LargeParkSpec(
             db=db, analysis=analysis, park_name=park_name,
@@ -21828,6 +21986,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         try:
             self._wizard_refresh_db_list_async(force=True)
             self._wizard_refresh_vault_candidates()
+            self._simple_refresh_vault_candidates(force_reload=True)
         except Exception:  # noqa: BLE001 —— 候选刷新失败不阻断已切换的配置
             pass
         self._warn_if_vault_unreachable()
