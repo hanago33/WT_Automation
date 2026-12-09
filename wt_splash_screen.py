@@ -316,7 +316,7 @@ class WTSplashScreen(QWidget):
         if tower_t > 0.01:
             self._draw_wind_tower(painter, cx, cy, tower_t)
         if track_alpha > 2:
-            self._draw_orbit_track(painter, cx, cy, track_alpha)
+            self._draw_orbit_track(painter, cx, cy, track_alpha, p)
 
         for k in range(3):
             base_angle = self._rotor_angle + k * 120.0
@@ -325,8 +325,9 @@ class WTSplashScreen(QWidget):
         if morph_mu > 0.05:
             self._draw_hub(painter, cx, cy, morph_mu)
 
-    def _draw_orbit_track(self, painter: QPainter, cx: float, cy: float, alpha: int):
-        """三路任务流的同心汇聚轨道与径向刻度。"""
+    def _draw_orbit_track(self, painter: QPainter, cx: float, cy: float,
+                          alpha: int, p: float):
+        """流程轨道与四个阶段锚点（随进度点亮的时间轴）。"""
         painter.save()
         r_inner = self.R_ORBIT - 6.5
         r_outer = self.R_ORBIT + 6.5
@@ -346,6 +347,20 @@ class WTSplashScreen(QWidget):
                 QPointF(cx + (r_inner - 2.0) * cos_a, cy + (r_inner - 2.0) * sin_a),
                 QPointF(cx + (r_outer + 2.0) * cos_a, cy + (r_outer + 2.0) * sin_a),
             )
+
+        # 四个阶段锚点：流程时间轴节点，走到对应阶段即点亮
+        for stage_idx in range(4):
+            rad = math.radians(-90.0 + stage_idx * 90.0)
+            x = cx + self.R_ORBIT * math.cos(rad)
+            y = cy + self.R_ORBIT * math.sin(rad)
+            reached = p >= stage_idx / 4.0
+            painter.setPen(QPen(QColor(148, 163, 184, int(alpha * 0.75)), 1.0))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawEllipse(QPointF(x, y), 3.6, 3.6)
+            if reached:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(self.COLOR_SUCCESS if stage_idx == 3 else self.COLOR_PRIMARY))
+                painter.drawEllipse(QPointF(x, y), 2.1, 2.1)
         painter.restore()
 
     def _draw_stream_to_blade(
@@ -428,16 +443,11 @@ class WTSplashScreen(QWidget):
         painter.save()
         painter.setClipPath(body_path)
 
-        # 任务流阶段：沿 spine 的数据包光点；蜕变后淡出
-        stream_alpha = int(255 * (1.0 - smoothstep(0.10, 0.52, mu)))
+        # 自动化语义：环行阶段是「录制步骤卡片」沿轨道流转（已完成打绿勾），
+        # 蜕变后步骤卡片压合成叶片上的分段刻度：步骤 → 可执行叶片。
+        stream_alpha = int(255 * (1.0 - smoothstep(0.10, 0.58, mu)))
+        step_positions = (0.14, 0.34, 0.54, 0.74, 0.92)
         if stream_alpha > 8:
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(self.COLOR_SUCCESS))
-            for idx in range(3, n - 1, 4):
-                alpha = int(stream_alpha * (0.55 + 0.45 * (idx / float(n))))
-                painter.setBrush(QColor(5, 150, 105, alpha))
-                painter.drawEllipse(QPointF(*pts_spine[idx]), 1.7, 1.7)
-
             spine_path = QPainterPath()
             spine_path.moveTo(QPointF(*pts_spine[1]))
             for pt in pts_spine[2:]:
@@ -445,6 +455,28 @@ class WTSplashScreen(QWidget):
             painter.setPen(QPen(QColor(37, 99, 235, int(stream_alpha * 0.75)), 1.1))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawPath(spine_path)
+
+            for step_idx, s_pos in enumerate(step_positions):
+                idx = int(n * s_pos)
+                px, py = pts_spine[idx]
+                alpha = int(stream_alpha * (0.65 + 0.35 * s_pos))
+                done = (step_idx / float(len(step_positions))) < min(1.0, p / 0.30)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(5, 150, 105, alpha) if done
+                                 else QColor(37, 99, 235, alpha))
+                painter.drawRoundedRect(QRectF(px - 3.0, py - 3.0, 6.0, 6.0), 1.4, 1.4)
+                if done:
+                    painter.setPen(QPen(QColor(255, 255, 255, alpha), 1.0))
+                    painter.drawLine(QPointF(px - 1.4, py + 0.1), QPointF(px - 0.2, py + 1.3))
+                    painter.drawLine(QPointF(px - 0.2, py + 1.3), QPointF(px + 1.7, py - 1.4))
+
+        tick_alpha = int(150 * smoothstep(0.35, 0.80, mu))
+        if tick_alpha > 8:
+            painter.setPen(QPen(QColor(148, 163, 184, tick_alpha), 1.0))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            for s_pos in step_positions[1:-1]:
+                idx = int(n * s_pos)
+                painter.drawLine(pts_left[idx], pts_right[idx])
 
         # 叶片阶段：叶尖警示涂装
         if mu > 0.30:
@@ -499,6 +531,20 @@ class WTSplashScreen(QWidget):
         painter.setBrush(grad)
         painter.drawPath(tower_path)
 
+        # 塔筒上的三格任务队列卡槽：表达自动化任务排队与顺序执行
+        slot_alpha = int(190 * tower_t)
+        for i in range(3):
+            y = lerp(y_top + 12, y_bottom - 16, i / 2.0)
+            ratio = (y - y_top) / max(1.0, y_bottom - y_top)
+            w = lerp(7.0, 11.0, ratio)
+            slot = QRectF(cx - w * 0.55, y - 2.6, w * 1.1, 5.2)
+            painter.setPen(QPen(QColor(148, 163, 184, slot_alpha), 0.8))
+            painter.setBrush(QColor(239, 246, 255, slot_alpha))
+            painter.drawRoundedRect(slot, 1.4, 1.4)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(self.COLOR_SUCCESS if i < 2 else self.COLOR_PRIMARY)
+            painter.drawEllipse(QPointF(slot.left() + 3.0, y), 1.3, 1.3)
+
         base_w = 44.0 * tower_t
         painter.setPen(QPen(QColor(148, 163, 184, int(150 * tower_t)), 1.8,
                             Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
@@ -510,6 +556,21 @@ class WTSplashScreen(QWidget):
         painter.save()
         hub_r = 13.0 * morph_mu
         hub_center = QPointF(cx, cy)
+
+        # 控件定位准星：蜕变阶段短暂出现，对应图像模板/控件索引命中
+        reticle_alpha = int(
+            170 * smoothstep(0.10, 0.35, morph_mu)
+            * (1.0 - smoothstep(0.72, 0.95, morph_mu))
+        )
+        if reticle_alpha > 8:
+            rr = 26.0
+            painter.setPen(QPen(QColor(37, 99, 235, reticle_alpha), 1.2))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            for sx, sy in ((-1, -1), (1, -1), (-1, 1), (1, 1)):
+                x, y = cx + sx * rr, cy + sy * rr
+                painter.drawLine(QPointF(x - sx * 9, y), QPointF(x, y))
+                painter.drawLine(QPointF(x, y - sy * 9), QPointF(x, y))
+
         hub_grad = QRadialGradient(hub_center - QPointF(3, 3), hub_r * 1.4)
         hub_grad.setColorAt(0.0, QColor("#ffffff"))
         hub_grad.setColorAt(0.65, QColor("#f1f5f9"))
@@ -522,6 +583,20 @@ class WTSplashScreen(QWidget):
         painter.setPen(QPen(self.COLOR_PRIMARY, 2.0))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawEllipse(hub_center, ring_r, ring_r)
+
+        # 执行环与 ▶：中心即“自动化执行引擎”
+        exec_r = hub_r * 1.55
+        painter.setPen(QPen(QColor(37, 99, 235, int(150 * morph_mu)), 1.0,
+                            Qt.PenStyle.DashLine))
+        painter.drawEllipse(hub_center, exec_r, exec_r)
+        play_path = QPainterPath()
+        play_path.moveTo(cx - hub_r * 0.20, cy - hub_r * 0.28)
+        play_path.lineTo(cx + hub_r * 0.34, cy)
+        play_path.lineTo(cx - hub_r * 0.20, cy + hub_r * 0.28)
+        play_path.closeSubpath()
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(37, 99, 235, int(210 * morph_mu)))
+        painter.drawPath(play_path)
         painter.restore()
 
     def _draw_brand_header(self, painter: QPainter, card_rect: QRectF, p: float):
@@ -564,7 +639,7 @@ class WTSplashScreen(QWidget):
         painter.setFont(QFont("Microsoft YaHei UI", 9, QFont.Weight.DemiBold))
         painter.setPen(QColor("#334155"))
         painter.drawText(slogan_rect.adjusted(22, 0, -8, 0),
-                         Qt.AlignmentFlag.AlignCenter, "流程编排 · 一键执行")
+                         Qt.AlignmentFlag.AlignCenter, "录制 · 定位 · 批量执行")
         painter.restore()
 
     def _draw_footer_and_titles(self, painter: QPainter, card_rect: QRectF, p: float):
@@ -607,6 +682,14 @@ class WTSplashScreen(QWidget):
         painter.setBrush(bar_grad)
         painter.drawRoundedRect(fill_rect, bar_h / 2, bar_h / 2)
 
+        # 进度条上的阶段锚点：与外圈四阶段呼应
+        for stage_idx in (1, 2, 3):
+            nx = bar_x + bar_w * stage_idx / 4.0
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#ffffff") if p >= stage_idx / 4.0
+                             else QColor("#94a3b8"))
+            painter.drawEllipse(QPointF(nx, bar_y + bar_h / 2.0), 2.6, 2.6)
+
         painter.setFont(QFont("Microsoft YaHei UI", 8))
         painter.setPen(self.COLOR_TEXT_LIGHT)
         painter.drawText(QRectF(bar_x, bar_y + 9, bar_w * 0.75, 20),
@@ -620,11 +703,11 @@ class WTSplashScreen(QWidget):
     @staticmethod
     def _get_stage_status_text(p: float) -> str:
         if p < 0.30:
-            return "阶段 01 · 载入流程定义与控件索引 · 准备执行蓝图..."
+            return "阶段 01 · 装载录制步骤与流程定义 · 校验执行蓝图..."
         if p < 0.62:
-            return "阶段 02 · 汇聚任务流与数据模板 · 构建计算链路..."
+            return "阶段 02 · 控件索引与图像模板匹配 · 锁定操作目标..."
         if p < 0.82:
-            return "阶段 03 · 连接任务队列与计算门 · 校验数据源..."
+            return "阶段 03 · 任务入队与计算门联动 · 串联执行链路..."
         return "阶段 04 · 自动化执行引擎就绪 · 正在进入总控台..."
 
 

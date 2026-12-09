@@ -70,10 +70,10 @@ def test_wt_splash_render_cycle(qapp):
 
 def test_wt_splash_stage_text_localized():
     texts = [WTSplashScreen._get_stage_status_text(p) for p in (0.1, 0.4, 0.7, 0.9)]
-    assert "流程定义" in texts[0]
-    assert "任务流" in texts[1]
-    assert "任务队列" in texts[2]
-    assert "执行引擎" in texts[3]
+    assert "录制步骤" in texts[0] and "流程定义" in texts[0]
+    assert "控件索引" in texts[1] and "图像模板" in texts[1]
+    assert "任务入队" in texts[2] and "计算门" in texts[2]
+    assert "自动化执行引擎" in texts[3]
     assert all("中车" not in t and "复兴号" not in t for t in texts)
 
 
