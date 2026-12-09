@@ -689,6 +689,7 @@ class BatchToolsWorkbenchQt(QDialog):
                  default_db: str = "",
                  db_candidates: Optional[list[str]] = None,
                  default_vault: str = "",
+                 vault_candidates: Optional[list[str]] = None,
                  work_dir: str = "",
                  project_params: Optional[dict] = None,
                  db_checker: Optional[Callable[[str, bool], dict]] = None,
@@ -732,7 +733,8 @@ class BatchToolsWorkbenchQt(QDialog):
         root.setSpacing(10)
 
         # 顶部标题与共享目标上下文卡
-        root.addWidget(self._build_context_card(default_db, db_candidates or [], default_vault))
+        root.addWidget(self._build_context_card(
+            default_db, db_candidates or [], default_vault, vault_candidates))
 
         # 4 个专注批处理页签
         self._tabs = QTabWidget(self)
@@ -748,8 +750,53 @@ class BatchToolsWorkbenchQt(QDialog):
 
         QShortcut(QKeySequence(Qt.Key.Key_Escape), self, activated=self._on_close_clicked)
 
+    def _resolve_vault_candidates(
+        self,
+        default_db: str,
+        default_vault: str,
+        passed_candidates: Optional[list[str]],
+    ) -> list[str]:
+        """收集并去重目标 Vault 下拉候选（同源 wt_wizard_defaults.vault_candidates）。"""
+        raw: list[str] = []
+        if default_vault:
+            raw.append(default_vault)
+        if self._vault_suggester is not None and default_db:
+            try:
+                suggested = str(self._vault_suggester(default_db.strip()) or "").strip()
+                if suggested:
+                    raw.append(suggested)
+            except Exception:  # noqa: BLE001
+                pass
+        if passed_candidates is not None:
+            raw.extend(passed_candidates)
+        else:
+            try:
+                import mup_paths
+                import mup_profiles
+                import wt_wizard_defaults as wdd
+
+                profiles = mup_profiles.effective_profiles()
+                active = mup_profiles.active_profile()
+                prod_root = str(mup_paths.production_vault_root() or "").strip()
+                rows = wdd.vault_candidates(profiles, active, prod_root, "")
+                raw.extend(str((r or {}).get("value") or "").strip() for r in rows)
+            except Exception:  # noqa: BLE001
+                pass
+        seen: list[str] = []
+        for item in raw:
+            text = str(item or "").strip()
+            if text and text not in seen:
+                seen.append(text)
+        return seen
+
     # ── 上下文卡片 ──
-    def _build_context_card(self, default_db: str, candidates: list[str], default_vault: str) -> QFrame:
+    def _build_context_card(
+        self,
+        default_db: str,
+        candidates: list[str],
+        default_vault: str,
+        vault_candidates: Optional[list[str]] = None,
+    ) -> QFrame:
         card = QFrame(self)
         card.setProperty("role", "card")
         lay = QVBoxLayout(card)
@@ -810,9 +857,22 @@ class BatchToolsWorkbenchQt(QDialog):
         lbl_v = QLabel("目标 Vault：", card)
         lbl_v.setProperty("role", "fieldLabel")
         row2.addWidget(lbl_v)
-        self._vault_edit = QLineEdit(default_vault, card)
-        self._vault_edit.setPlaceholderText("地形/气象/导出共用 Vault（本地路径或 ftp://…）")
-        row2.addWidget(self._vault_edit, 1)
+        self._vault_combo = QComboBox(card)
+        self._vault_combo.setEditable(True)
+        self._vault_combo.setMinimumWidth(260)
+        if self._vault_combo.lineEdit() is not None:
+            self._vault_combo.lineEdit().setPlaceholderText(
+                "地形/气象/导出共用 Vault（本地路径或 ftp://…）")
+        vault_items = self._resolve_vault_candidates(
+            default_db, default_vault, vault_candidates)
+        if vault_items:
+            self._vault_combo.addItems(vault_items)
+        if default_vault:
+            self._vault_combo.setCurrentText(default_vault)
+        else:
+            self._vault_combo.setCurrentIndex(-1)
+            self._vault_combo.clearEditText()
+        row2.addWidget(self._vault_combo, 1)
         btn_v = QPushButton("浏览…", card)
         btn_v.clicked.connect(self._pick_vault)
         row2.addWidget(btn_v)
@@ -833,9 +893,12 @@ class BatchToolsWorkbenchQt(QDialog):
         self._db_status_lbl.setText("未检查")
         if self._vault_suggester is not None:
             try:
-                suggested = self._vault_suggester(text.strip())
-                if suggested and not self._vault_edit.text().strip():
-                    self._vault_edit.setText(suggested)
+                suggested = str(self._vault_suggester(text.strip()) or "").strip()
+                if suggested:
+                    if self._vault_combo.findText(suggested) == -1:
+                        self._vault_combo.addItem(suggested)
+                    if not self._vault_combo.currentText().strip():
+                        self._vault_combo.setCurrentText(suggested)
             except Exception:  # noqa: BLE001
                 pass
 
@@ -878,9 +941,24 @@ class BatchToolsWorkbenchQt(QDialog):
         self._db_status_lbl.setText(msg)
 
     def _pick_vault(self) -> None:
-        chosen = QFileDialog.getExistingDirectory(self, "选择目标 Vault 目录", self._vault_edit.text().strip())
+        cur = self._vault_combo.currentText().strip()
+        initial = cur if cur and os.path.isdir(cur) else ""
+        if not initial:
+            try:
+                import mup_paths
+                root = str(mup_paths.data_root() or "").strip()
+                if root and os.path.isdir(root):
+                    initial = root
+            except Exception:  # noqa: BLE001
+                initial = ""
+        chosen = QFileDialog.getExistingDirectory(
+            self,
+            "选择目标 Vault 目录",
+            initial,
+            QFileDialog.Option.DontUseNativeDialog,
+        )
         if chosen:
-            self._vault_edit.setText(chosen)
+            self._vault_combo.setCurrentText(chosen)
 
     def _pick_out_dir(self) -> None:
         chosen = QFileDialog.getExistingDirectory(self, "选择产物/输出目录", self._out_edit.text().strip())
@@ -1204,7 +1282,7 @@ class BatchToolsWorkbenchQt(QDialog):
         return tab
 
     def _export_scan_vault(self) -> None:
-        vault = self._vault_edit.text().strip()
+        vault = self._vault_combo.currentText().strip()
         try:
             import mup_offline_export as moe
             import mup_vault_export as mve
@@ -1331,7 +1409,7 @@ class BatchToolsWorkbenchQt(QDialog):
         self._sync_edits_from_table(tab_idx)
 
         db = self._db_combo.currentText().strip()
-        vault = self._vault_edit.text().strip()
+        vault = self._vault_combo.currentText().strip()
         out_root = self._out_edit.text().strip() or os.path.abspath("batch_tools_out")
         apply_flag = bool(self._apply_cb.isChecked())
         allow_prod = bool(self._allow_prod_cb.isChecked())

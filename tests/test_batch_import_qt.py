@@ -902,6 +902,32 @@ class BatchWorkbenchQtTests(unittest.TestCase):
         finally:
             dlg.close()
 
+    def test_vault_combo_editable_candidates_and_non_native_dialog(self):
+        dlg = bqt.BatchToolsWorkbenchQt(
+            None,
+            default_db="MUPLocalDb_verify",
+            vault_candidates=[r"D:\vault_a", r"D:\vault_b"],
+            vault_suggester=lambda db: "ftp://svc@10.0.0.1:21" if db == "PROD_DB" else "",
+        )
+        try:
+            self.assertTrue(hasattr(dlg, "_vault_combo"))
+            self.assertTrue(dlg._vault_combo.isEditable())
+            self.assertEqual(dlg._vault_combo.currentText(), "")
+            items = [dlg._vault_combo.itemText(i) for i in range(dlg._vault_combo.count())]
+            self.assertEqual(items, [r"D:\vault_a", r"D:\vault_b"])
+
+            dlg._db_combo.setCurrentText("PROD_DB")
+            self.assertEqual(dlg._vault_combo.currentText(), "ftp://svc@10.0.0.1:21")
+
+            with tempfile.TemporaryDirectory() as tmp:
+                with mock.patch.object(bqt.QFileDialog, "getExistingDirectory", return_value=tmp) as m_dir:
+                    dlg._pick_vault()
+                m_dir.assert_called_once()
+                self.assertIn(bqt.QFileDialog.Option.DontUseNativeDialog, m_dir.call_args.args)
+                self.assertEqual(dlg._vault_combo.currentText(), tmp)
+        finally:
+            dlg.close()
+
 
 class SimpleContextBarIntegrationTests(unittest.TestCase):
 
@@ -920,6 +946,39 @@ class SimpleContextBarIntegrationTests(unittest.TestCase):
              mock.patch.object(app, "_datalayer_dlg") as m_dlg:
             app.open_batch_tools_workbench()
             m_dlg.assert_called_once()
+
+    def test_simple_vault_combo_refresh_and_pick_ctx(self):
+        from tkinter import ttk
+        app = LauncherApp(self.root)
+        app._switch_ui_mode("simple")
+        self.assertTrue(hasattr(app, "simple_vault_combo"))
+        self.assertIsInstance(app.simple_vault_combo, ttk.Combobox)
+        self.assertEqual(str(app.simple_vault_combo.cget("state")), "normal")
+
+        rows = [
+            {"value": r"D:\vaults\v1", "label": "配置1", "ftp": False},
+            {"value": "ftp://svc@10.102.96.50:21", "label": "配置2", "ftp": True},
+        ]
+        with mock.patch.object(app, "_simple_vault_rows", return_value=rows), \
+             mock.patch.object(app, "_datalayer_vault_for_db", return_value="ftp://svc@10.102.96.50:21"):
+            app.simple_db_var.set("MUP_MAIN")
+        self.assertEqual(
+            list(app.simple_vault_combo.cget("values")),
+            [r"D:\vaults\v1", "ftp://svc@10.102.96.50:21"],
+        )
+        self.assertEqual(app.simple_vault_var.get(), "ftp://svc@10.102.96.50:21")
+
+        # 候选获取失败时退化为空列表，不阻断 UI
+        with mock.patch.object(app, "_simple_vault_rows", side_effect=RuntimeError("boom")):
+            app._simple_refresh_vault_candidates()
+        self.assertEqual(tuple(app.simple_vault_combo.cget("values") or ()), ())
+
+        # 点击浏览走自绘选择器并写回 simple_vault_var
+        with mock.patch.object(app, "_simple_pick_directory", return_value=r"D:\picked_vault") as m_pick:
+            app._simple_pick_vault_ctx()
+        m_pick.assert_called_once()
+        self.assertEqual(m_pick.call_args.kwargs.get("title"), "选择分步执行共用 Vault 目录")
+        self.assertEqual(app.simple_vault_var.get(), r"D:\picked_vault")
 
 
 if __name__ == "__main__":
