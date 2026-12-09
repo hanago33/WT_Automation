@@ -238,7 +238,7 @@ class BuildPackageTests(unittest.TestCase):
         report = self._build()
         self.assertTrue(report["ok"], report)
         curve_dir = os.path.join(self.out, "03-WT输入", "功率曲线")
-        standard = os.path.join(curve_dir, "WT10000D230CS_AT-Cp0.429.wtg")
+        standard = os.path.join(curve_dir, "WT10000D230CS_AT-Cp0.429_1.225.wtg")
         actual = os.path.join(curve_dir, "WT10000D230CS_AT-Cp0.429_1.215.wtg")
         self.assertTrue(os.path.isfile(standard), standard)
         self.assertTrue(os.path.isfile(actual), actual)
@@ -265,6 +265,10 @@ class BuildPackageTests(unittest.TestCase):
         self.assertEqual(masts["CS1801"]["longitude"], "118.751564")
         self.assertEqual(masts["CS1802"]["latitude"], "39.212039")
         self.assertEqual(len(summary["turbine_curves"]), 2)
+        # 默认曲线必须是 1.225 标准空气密度（不是排序靠前的 _1.215）。
+        self.assertTrue(summary["turbine_curve"].endswith("_1.225.wtg"),
+                        summary["turbine_curve"])
+        self.assertEqual(summary["cp_version"], "AT-Cp0.429_1.225")
         for item in summary["mast_data"]:
             self.assertTrue(item["tim"].endswith("-tim.txt"))
             self.assertTrue(item["ti"].endswith("-TI.txt"))
@@ -313,6 +317,19 @@ class BuildPackageTests(unittest.TestCase):
         self.assertIn("Speed 180 m", xml)
         self.assertIn("Direction 180 m", xml)
 
+    def test_missing_power_curve_is_warning_not_error(self):
+        for name in os.listdir(self.raw):
+            if name.lower().endswith(".xlsx"):
+                os.remove(os.path.join(self.raw, name))
+        report = self._build()
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["power_curves"], [])
+        self.assertTrue(any("项目参数设置" in warning
+                            for warning in report["warnings"]), report["warnings"])
+        self.assertTrue(os.path.isfile(os.path.join(
+            self.out, "03-WT输入", "测风数据", "CS1801",
+            "CS1801-20240301-20240303-180m-tim.txt")))
+
     def test_jwd_mixed_hub_uses_majority(self):
         # 3 个机位 180 m、1 个 160 m → 绘图/曲线轮毂高取 180。
         _write(os.path.join(self.raw, "JWD.txt"),
@@ -324,7 +341,7 @@ class BuildPackageTests(unittest.TestCase):
         self.assertTrue(report["ok"], report)
         self.assertTrue(any("混排" in warning for warning in report["warnings"]))
         curve = os.path.join(
-            self.out, "03-WT输入", "功率曲线", "WT10000D230CS_AT-Cp0.429.wtg")
+            self.out, "03-WT输入", "功率曲线", "WT10000D230CS_AT-Cp0.429_1.225.wtg")
         with open(curve, encoding="utf-8") as handle:
             xml = handle.read()
         self.assertIn("<Height>180.0</Height>", xml)
@@ -413,18 +430,20 @@ class MergeIntoProjectTests(unittest.TestCase):
 class WtgNamingTests(unittest.TestCase):
     def test_density_suffix_does_not_change_model(self):
         standard_model, standard_version = P._parse_wtg_filename(
-            r"C:\x\WT10000D230CS_AT-Cp0.429.wtg")
+            r"C:\x\WT10000D230CS_AT-Cp0.429_1.225.wtg")
         actual_model, actual_version = P._parse_wtg_filename(
             r"C:\x\WT10000D230CS_AT-Cp0.429_1.215.wtg")
         self.assertEqual(standard_model, "WT10000D230CS")
         self.assertEqual(actual_model, "WT10000D230CS")
-        self.assertEqual(standard_version, "AT-Cp0.429")
+        self.assertEqual(standard_version, "AT-Cp0.429_1.225")
         self.assertEqual(actual_version, "AT-Cp0.429_1.215")
 
-    def test_standard_file_sorts_before_actual_density_file(self):
-        names = ["WT10000D230CS_AT-Cp0.429_1.215.wtg",
-                 "WT10000D230CS_AT-Cp0.429.wtg"]
-        self.assertEqual(sorted(names)[0], "WT10000D230CS_AT-Cp0.429.wtg")
+    def test_default_wtg_prefers_standard_density(self):
+        actual = r"C:\x\WT10000D230CS_AT-Cp0.429_1.215.wtg"
+        standard = r"C:\x\WT10000D230CS_AT-Cp0.429_1.225.wtg"
+        # 文件名排序 _1.215 在前，但默认必须挑 1.225。
+        self.assertEqual(P._pick_default_wtg([actual, standard]), standard)
+        self.assertEqual(P._pick_default_wtg([actual]), actual)
 
 
 if __name__ == "__main__":

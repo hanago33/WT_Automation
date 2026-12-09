@@ -8337,6 +8337,10 @@ class LauncherApp:
             if library_state.get("scanning"):
                 return
             library_state["scanning"] = True
+            # 重新扫描 = 旧列表作废：清掉瞬时的机型/版本选择，避免换库后
+            # 「应用选择」把上一个库的 Id 写进当前库的参数里。
+            library_state["entry"] = None
+            library_state["version"] = None
             library_source_var.set("库 {}：扫描中…".format(db_name))
             query = str(library_query_var.get() or "").strip()
 
@@ -8352,6 +8356,7 @@ class LauncherApp:
                         library_state["entries"] = []
                         library_state["all_entries"] = []
                         library_state["scanned"] = False
+                        library_state["db"] = ""
                         library_state["error"] = str(result.message or "")
                         library_source_var.set("库 {}：扫描失败（{}）；{}".format(
                             db_name, result.message, "可手输机型名或改用 .wtg"))

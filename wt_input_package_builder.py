@@ -967,13 +967,17 @@ def _filtered_curve(curve, cut_in):
     return points
 
 
-def wtg_filename(model, variant, curve_tag, cp_max, density, include_density):
+def wtg_filename(model, variant, curve_tag, cp_max, density):
+    """生成 ``<机型><测试><_><版本>-Cp<最大Cp>_<密度>.wtg``。
+
+    标准密度与实际密度都带 ``_1.225`` / ``_1.215`` 后缀（用户口径 2026-12-09，
+    便于人工核对）；解析器按 XML AirDensity 优先选 1.225 作为项目默认。
+    """
     cp_text = "{:.3f}".format(float(cp_max)) if cp_max is not None else "NA"
-    name = "{}{}_{}-Cp{}.wtg".format(model, variant, curve_tag, cp_text)
-    if include_density and density is not None:
-        name = "{}{}_{}-Cp{}_{:.3f}.wtg".format(
-            model, variant, curve_tag, cp_text, float(density))
-    return name
+    if density is None:
+        return "{}{}_{}-Cp{}.wtg".format(model, variant, curve_tag, cp_text)
+    return "{}{}_{}-Cp{}_{:.3f}.wtg".format(
+        model, variant, curve_tag, cp_text, float(density))
 
 
 # ---------------------------------------------------------------------------
@@ -1185,7 +1189,9 @@ def build_package(input_root, output_root, overwrite=False,
     if not inventory.tim_files:
         report["errors"].append("原始输入里没有识别到 tim 文件")
     if not inventory.power_curves:
-        report["warnings"].append("原始输入里没有功率曲线 xlsx；只生成测风塔部分")
+        report["warnings"].append(
+            "原始输入里没有功率曲线 xlsx：只生成测风塔部分；"
+            "可在项目参数设置（⑤ 机型库选择 / 功率曲线）里补充选择")
     if report["errors"]:
         return report
 
@@ -1399,8 +1405,7 @@ def build_package(input_root, output_root, overwrite=False,
                         "{} 缺少 CP 列，无法生成 Cp 文件名".format(item["path"]))
                     continue
                 filename = wtg_filename(
-                    model, variant, curve_tag, cp_max, density,
-                    include_density=(mode == "actual"))
+                    model, variant, curve_tag, cp_max, density)
                 target = os.path.join(curve_dir, filename)
                 xml_text = wt_txt2wtg_tool.generate_wtg_text(
                     points, item["rotor_diameter"], item["rated_power"],

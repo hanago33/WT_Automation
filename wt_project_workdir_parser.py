@@ -459,6 +459,44 @@ def tim_measurement_height(tim_path):
     return timc.parse_measure_height(text)
 
 
+STANDARD_AIR_DENSITY = 1.225
+
+
+def _wtg_air_density(wtg_path):
+    """.wtg 的空气密度：优先 XML AirDensity，其次文件名 ``_1.225.wtg`` 后缀。"""
+    meta = _parse_wtg_meta(wtg_path)
+    text = str(meta.get("airDensity", "")).strip()
+    if text:
+        try:
+            return float(text)
+        except ValueError:
+            pass
+    base = os.path.basename(str(wtg_path or ""))
+    match = re.search(r"_(\d+(?:\.\d+)?)\.wtg$", base, re.IGNORECASE)
+    if match:
+        try:
+            return float(match.group(1))
+        except ValueError:
+            pass
+    return None
+
+
+def _pick_default_wtg(wtg_files):
+    """默认 .wtg：优先标准空气密度 1.225，没有则取排序后的第一份。
+
+    生成器同时输出 ``_1.225`` / ``_1.215`` 两份时，按文件名排序 ``_1.215``
+    会排在前面；项目默认必须是 1.225 标准曲线，所以这里按密度显式挑。
+    """
+    files = list(wtg_files or [])
+    if not files:
+        return ""
+    for path in files:
+        density = _wtg_air_density(path)
+        if density is not None and abs(density - STANDARD_AIR_DENSITY) < 1e-6:
+            return path
+    return files[0]
+
+
 def _parse_wtg_height(wtg_path):
     """从 wtg xml 解析 SuggestedHeights/Height，返回字符串高度。"""
     if not wtg_path or not os.path.isfile(wtg_path):
@@ -1274,7 +1312,7 @@ def _parse_work_dir(work_dir, project_params=None):
                 if _hub:
                     break
             if not _hub and wtg_files:
-                _hub = _parse_wtg_height(wtg_files[0])
+                _hub = _parse_wtg_height(_pick_default_wtg(wtg_files))
             if _hub:
                 rc["hubHeight"] = _hub
         # utmX/Y 若仍空，保留前面坐标文件解析的 utmX/Y
@@ -1292,7 +1330,7 @@ def _parse_work_dir(work_dir, project_params=None):
             if not str(rc.get(k, "")).strip() and hdr.get(k):
                 rc[k] = hdr[k]
         if not str(rc.get("hubHeight", "")).strip() and wtg_files:
-            _hub = _parse_wtg_height(wtg_files[0])
+            _hub = _parse_wtg_height(_pick_default_wtg(wtg_files))
             if _hub:
                 rc["hubHeight"] = _hub
     # ── 测风塔编号列表（供「测风塔对象编号」下拉选项）──
@@ -1309,7 +1347,7 @@ def _parse_work_dir(work_dir, project_params=None):
     # ── 功率曲线 → turbineImportFilePath / 机型 / 性能曲线版本 ──
     # A4：功率曲线与推力曲线是两套槽位，禁止用 .wtg 顶替推力曲线。
     if wtg_files:
-        wtg_path = wtg_files[0]
+        wtg_path = _pick_default_wtg(wtg_files)
         rc["turbineImportFilePath"] = wtg_path
         model, version = _parse_wtg_filename(wtg_path)
         if model:
