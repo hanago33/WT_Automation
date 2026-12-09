@@ -169,14 +169,14 @@ FileCopy('{app}\python\pythonw.exe', '{app}\python\WTOutput.exe', False)
 - `[Icons]` 的 `IconFilename`（桌面与开始菜单快捷方式）
 - `UninstallDisplayIcon`（控制面板卸载项）
 
-**3. 三端密码向导页**
+**3. 三端密码：选一次文件夹自动解析**
 
-安装过程中新增一页，收集 sa / FTP / HPC 三个密码（密码框掩码显示）：
+安装过程中新增一页，只需**选择一个 `Password` 文件夹**，不做三次手工输入：
 
-- 写入 `{app}\Password\db|ftp|hpc_CRRC_SQL_Server.txt`（首行即密码）
-- 同时生成 `%LOCALAPPDATA%\WT_Automation\mup_profiles.json`，`active` 指向「安装向导」配置，`db.sqlPasswordFile` / `vault.passwordFile` / `hpc.passwordFile` 分别指向上述文件
+- 按前缀自动识别 `db_*.txt`、`ftp_*.txt`、`hpc_*.txt`，复制到 `{app}\Password\`（保留原文件名）
+- 生成 `%LOCALAPPDATA%\WT_Automation\mup_profiles.json`，`db.sqlPasswordFile` / `vault.passwordFile` / `hpc.passwordFile` 指向这三个文件
 - **已有 `mup_profiles.json` 时不覆盖**（保护现场既存配置）
-- 三项全留空则跳过，不写任何文件
+- 目录留空、或文件夹里没有匹配文件时跳过，并提示"凭据未导入"
 
 **4. `payload\app\manifest.sha256`**
 

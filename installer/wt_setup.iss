@@ -90,10 +90,7 @@ Type: filesandordirs; Name: "{app}\Password"
 var
   MupDir: String;
   SqlcmdFound: String;
-  SecretPage: TInputQueryWizardPage;
-  ChkSa: Boolean;
-  ChkFtp: Boolean;
-  ChkHpc: Boolean;
+  CredPage: TInputDirWizardPage;
 
 { --- MUP 安装探测：与 mup_profiles.py 的候选盘符保持一致 --- }
 function DetectMupDir(): String;
@@ -219,32 +216,53 @@ begin
     FileCopy(Src, Dst, False);
 end;
 
-{ --- 写三端密码文件与 MUP 配置；已有配置不覆盖 --- }
+{ --- 从所选 Password 文件夹复制三端密码，并生成 MUP 配置（已有配置不覆盖） --- }
+procedure CopyByPrefix(const SrcDir, DstDir, Prefix: String; var FoundName: String);
+var
+  FindRec: TFindRec;
+begin
+  FoundName := '';
+  if not FindFirst(SrcDir + '\' + Prefix + '_*.txt', FindRec) then
+    Exit;
+  try
+    repeat
+      if not DirExists(SrcDir + '\' + FindRec.Name) then
+      begin
+        FoundName := FindRec.Name;
+        FileCopy(SrcDir + '\' + FoundName, DstDir + '\' + FoundName, False);
+      end;
+    until not FindNext(FindRec);
+  finally
+    FindClose(FindRec);
+  end;
+end;
+
 procedure WriteSecrets();
 var
-  PwDir, SaPath, FtpPath, HpcPath: String;
-  ProfileDir, ProfilePath: String;
-  SaPw, FtpPw, HpcPw: String;
+  SrcDir, PwDir, ProfileDir, ProfilePath: String;
+  SaName, FtpName, HpcName: String;
   DbPathJ, FtpPathJ, HpcPathJ: String;
   DbFields, VaultJson, HpcJson, Json: String;
 begin
-  PwDir := ExpandConstant('{app}\Password');
-  SaPath := PwDir + '\db_CRRC_SQL_Server.txt';
-  FtpPath := PwDir + '\ftp_CRRC_SQL_Server.txt';
-  HpcPath := PwDir + '\hpc_CRRC_SQL_Server.txt';
-
-  SaPw := Trim(SecretPage.Values[0]);
-  FtpPw := Trim(SecretPage.Values[1]);
-  HpcPw := Trim(SecretPage.Values[2]);
-
-  if (SaPw = '') and (FtpPw = '') and (HpcPw = '') then
+  SrcDir := Trim(CredPage.Values[0]);
+  if (SrcDir = '') or (not DirExists(SrcDir)) then
     Exit;
 
+  PwDir := ExpandConstant('{app}\Password');
   if not DirExists(PwDir) then
     ForceDirectories(PwDir);
-  if SaPw <> '' then SaveStringToFile(SaPath, SaPw + #13#10, False);
-  if FtpPw <> '' then SaveStringToFile(FtpPath, FtpPw + #13#10, False);
-  if HpcPw <> '' then SaveStringToFile(HpcPath, HpcPw + #13#10, False);
+
+  CopyByPrefix(SrcDir, PwDir, 'db', SaName);
+  CopyByPrefix(SrcDir, PwDir, 'ftp', FtpName);
+  CopyByPrefix(SrcDir, PwDir, 'hpc', HpcName);
+
+  if (SaName = '') and (FtpName = '') and (HpcName = '') then
+  begin
+    MsgBox('所选文件夹里没有找到 db_*.txt / ftp_*.txt / hpc_*.txt，凭据未导入。' + #13#10 +
+           '可以稍后在程序内配置，或重新运行安装并选择正确目录。',
+           mbInformation, MB_OK);
+    Exit;
+  end;
 
   { 已有配置优先：安装器不覆盖用户既存的 profile }
   ProfileDir := ExpandConstant('{localappdata}\WT_Automation');
@@ -252,21 +270,34 @@ begin
   if FileExists(ProfilePath) then
     Exit;
 
-  DbPathJ := SaPath;   StringChangeEx(DbPathJ, '\', '\\', True);
-  FtpPathJ := FtpPath; StringChangeEx(FtpPathJ, '\', '\\', True);
-  HpcPathJ := HpcPath; StringChangeEx(HpcPathJ, '\', '\\', True);
+  DbPathJ := ''; FtpPathJ := ''; HpcPathJ := '';
+  if SaName <> '' then
+  begin
+    DbPathJ := PwDir + '\' + SaName;
+    StringChangeEx(DbPathJ, '\', '\\', True);
+  end;
+  if FtpName <> '' then
+  begin
+    FtpPathJ := PwDir + '\' + FtpName;
+    StringChangeEx(FtpPathJ, '\', '\\', True);
+  end;
+  if HpcName <> '' then
+  begin
+    HpcPathJ := PwDir + '\' + HpcName;
+    StringChangeEx(HpcPathJ, '\', '\\', True);
+  end;
 
   DbFields := '"supported": true, "backend": "dotnet"';
-  if SaPw <> '' then
+  if DbPathJ <> '' then
     DbFields := DbFields + ', "connectionMode": "userpassword", "login": "sa", ' +
                 '"sqlPasswordFile": "' + DbPathJ + '"';
 
   VaultJson := '{}';
-  if FtpPw <> '' then
+  if FtpPathJ <> '' then
     VaultJson := '{"kind": "ftp", "passwordFile": "' + FtpPathJ + '"}';
 
   HpcJson := '{}';
-  if HpcPw <> '' then
+  if HpcPathJ <> '' then
     HpcJson := '{"passwordFile": "' + HpcPathJ + '"}';
 
   Json := '{' + #13#10 +
@@ -294,17 +325,16 @@ begin
   Result := SqlcmdFound;
 end;
 
-{ --- 自定义向导页：收集 sa / FTP / HPC 三端密码 --- }
+{ --- 自定义向导页：选一次 Password 文件夹，自动识别三端密码文件 --- }
 procedure InitializeWizard();
 begin
-  SecretPage := CreateInputQueryPage(wpSelectDir,
+  CredPage := CreateInputDirPage(wpSelectDir,
     '服务器凭据（可选）',
-    '为 sa / FTP / HPC 三端分别设置密码',
-    '密码写入 <安装目录>\Password\ 下的三个 txt 文件（首行即密码），' +
-    '同时生成 MUP 配置指向这些文件。留空表示跳过，之后可在程序内配置。');
-  SecretPage.Add('SQL sa 密码：', True);
-  SecretPage.Add('FTP 密码：', True);
-  SecretPage.Add('HPC 密码：', True);
+    '选择包含三端密码文件的 Password 文件夹',
+    '文件夹内需包含 db_*.txt、ftp_*.txt、hpc_*.txt（首行即密码），' +
+    '安装器会按前缀自动识别并复制到 <安装目录>\Password\。' +
+    '留空则跳过，之后可在程序内配置。');
+  CredPage.Add('Password 文件夹：', False, '');
 end;
 
 { --- 安装前：探测 MUP；缺失只警告不中止（允许先装工具后装 MUP） --- }
