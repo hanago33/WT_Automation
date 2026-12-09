@@ -91,7 +91,7 @@ class TestUiNotesToggleWizard(unittest.TestCase):
     def test_wizard_notes_hidden_by_default_and_safety_stays_visible(self):
         self.assertFalse(self.app._ui_notes_on())
 
-        step2_sub = self._find_label("主库默认只读；目标 vault 与目标库配对")
+        step2_sub = self._find_label("目标库与目标 vault 成对使用；写生产库前需输入库名确认。")
         priority_note = self._find_label("决定集群排队档")
         footer_note = self._find_label("单环节修复请用「分步修复」")
 
@@ -105,9 +105,16 @@ class TestUiNotesToggleWizard(unittest.TestCase):
         self.assertEqual(self.app.wizard_notes_collapsible.winfo_manager(), "")
         self.assertEqual(footer_note.winfo_manager(), "")
 
-        # 安全提示与主库授权控件始终可见
-        self.assertEqual(self.app.wizard_health_bar.winfo_manager(), "pack")
+        # 主库授权控件始终可见；健康提示条默认试运行勾选时隐藏，取消试运行且项目非空时显现
+        self.assertEqual(self.app.wizard_health_bar.winfo_manager(), "")
         self.assertEqual(self.app.wizard_prod_check.winfo_manager(), "pack")
+        tmp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp_dir, True)
+        self.app.project_work_dir = tmp_dir
+        self.app.wizard_db_var.set("MUPDB")
+        self.app.wizard_dry_run_var.set(False)
+        self.app._wizard_sync_run_hint()
+        self.assertEqual(self.app.wizard_health_bar.winfo_manager(), "pack")
 
     def test_wizard_notes_restore_in_original_sibling_order(self):
         footer_note = self._find_label("单环节修复请用「分步修复」")
@@ -118,7 +125,7 @@ class TestUiNotesToggleWizard(unittest.TestCase):
         ][0]
         self.assertEqual(footer_btn.cget("text"), "🧩 分步与批量")
 
-        step2_sub = self._find_label("主库默认只读；目标 vault 与目标库配对")
+        step2_sub = self._find_label("目标库与目标 vault 成对使用；写生产库前需输入库名确认。")
         priority_note = self._find_label("决定集群排队档")
         cta_row = self.app.btn_wizard_start.master
         step3_body = cta_row.master

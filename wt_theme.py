@@ -36,6 +36,12 @@ PALETTE = {
     "surface": "#ffffff",       # 卡片/主工作区纯白底
     "card": "#ffffff",          # 卡片背景
     "card_hover": "#f1f5f9",    # 卡片悬停微亮
+    "card_step1": "#f4f7fc",    # 第 1 步卡片极浅蓝底（输入/选择）
+    "card_step1_border": "#dbe3ee",
+    "card_step2": "#f4faf7",    # 第 2 步卡片极浅绿底（目标库）
+    "card_step2_border": "#d8e9e1",
+    "card_step3": "#fbf7f1",    # 第 3 步卡片极浅暖沙底（执行）
+    "card_step3_border": "#eadfce",
     "toolbar": "#f1f5f9",       # 顶部操作栏底色（Slate-100）
     "panel": "#ffffff",         # 侧边面板底色
     "panel_soft": "#f8fafc",    # 柔和次级底色

@@ -66,14 +66,54 @@ def _attach_tooltip(widget, text: str) -> None:
     widget.bind("<Destroy>", _hide, add="+")
 
 
-def wizard_card(app, parent, number, title, subtitle):
+def _tint_subtree(widget, tint, border, theme):
+    """将卡片内部沿用通用白底/深边框的 Tk 控件统一染成当前步骤卡浅底。
+
+    仅处理 tk.Frame/Label/Checkbutton/Button/Entry，跳过 Canvas/Text；
+    语义色按钮（success/primary/danger）、panel_soft 体检卡与时间线、
+    primary_soft 徽标、warning_soft 提示盒因底色不等于 theme["card"] 而天然保留。
+    """
+    if not tint:
+        return
+    card_bg = str(theme.get("card", "#ffffff")).lower()
+    border_dark = str(theme.get("border_dark", "#cbd5e1")).lower()
+    allowed = (tk.Frame, tk.Label, tk.Checkbutton, tk.Button, tk.Entry)
+    stack = [widget]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, (tk.Canvas, tk.Text)):
+            continue
+        if isinstance(cur, allowed):
+            for opt in ("bg", "activebackground", "selectcolor"):
+                try:
+                    val = str(cur.cget(opt) or "").lower()
+                    if val == card_bg:
+                        cur.config(**{opt: tint})
+                except tk.TclError:
+                    pass
+            if border:
+                try:
+                    hb = str(cur.cget("highlightbackground") or "").lower()
+                    if hb == border_dark:
+                        cur.config(highlightbackground=border)
+                except tk.TclError:
+                    pass
+        try:
+            stack.extend(cur.winfo_children())
+        except tk.TclError:
+            pass
+
+
+def wizard_card(app, parent, number, title, subtitle, tint=None, border=None):
     theme = app.theme
+    bg_color = tint or theme["card"]
+    border_color = border or theme.get("border_dark", "#cbd5e1")
     card = tk.Frame(
-        parent, bg=theme["card"], padx=16, pady=12,
-        highlightthickness=1, highlightbackground=theme.get("border_dark", "#cbd5e1"),
+        parent, bg=bg_color, padx=16, pady=12,
+        highlightthickness=1, highlightbackground=border_color,
     )
     card.pack(fill=tk.X, pady=(0, 10))
-    head = tk.Frame(card, bg=theme["card"])
+    head = tk.Frame(card, bg=bg_color)
     head.pack(fill=tk.X, anchor="w")
     tk.Label(
         head, text=str(number), font=("Microsoft YaHei UI", 11, "bold"),
@@ -81,18 +121,18 @@ def wizard_card(app, parent, number, title, subtitle):
     ).pack(side=tk.LEFT, padx=(0, 8))
     tk.Label(
         head, text=title, font=("Microsoft YaHei UI", 13, "bold"),
-        bg=theme["card"], fg=theme["text"],
+        bg=bg_color, fg=theme["text"],
     ).pack(side=tk.LEFT)
     if subtitle:
         sub_lbl = tk.Label(
             head, text=subtitle, font=("Microsoft YaHei UI", 9),
-            bg=theme["card"], fg=theme["muted"],
+            bg=bg_color, fg=theme["muted"],
         )
         sub_lbl.pack(side=tk.LEFT, padx=(10, 0))
         reg = getattr(app, "_ui_note_register", None)
         if callable(reg):
             reg(sub_lbl)
-    body = tk.Frame(card, bg=theme["card"])
+    body = tk.Frame(card, bg=bg_color)
     body.pack(fill=tk.X, anchor="w", pady=(8, 0))
     return card, body
 
@@ -175,7 +215,9 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
 
     # ── 1. 项目文件夹 ──
     app._wizard_step1_card, step1 = wizard_card(
-        app, outer, "1", "选择项目文件夹", "")
+        app, outer, "1", "选择项目文件夹", "",
+        tint=theme.get("card_step1"), border=theme.get("card_step1_border"),
+    )
     row1 = tk.Frame(step1, bg=theme["card"])
     row1.pack(fill=tk.X)
     app.btn_wizard_workdir = tk.Button(
@@ -185,62 +227,42 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
         activebackground=theme["primary_hover"],
     )
     app.btn_wizard_workdir.pack(side=tk.LEFT)
-    app.wizard_workdir_var = tk.StringVar(value="")
-    tk.Label(
-        row1, textvariable=app.wizard_workdir_var, bg=theme["card"],
-        fg=theme["muted"], font=("Microsoft YaHei UI", 10), anchor="w",
-    ).pack(side=tk.LEFT, padx=(10, 0), fill=tk.X, expand=True)
-    # ── 资料库与高级配置抽屉（P1） ──────────────────────────────────
-    # 次级操作（资料库分幅/挂载顺序/vault 登记/详细设置/站点名与输出目录）
-    # 全部收进这一条折叠抽屉：收起时不占版面，展开后控件与命令一字不变。
-    # 开合状态只活在内存（_wizard_drawer_visible），不写 project.params.json、
-    # 不参与任何写库/预检/授权判定。
-    app._wizard_drawer_visible = False
-    app.wizard_drawer_toggle = tk.Button(
-        step1, text="▸ 资料库与高级配置",
-        command=app._wizard_toggle_library_drawer,
-        bg=theme["card"], fg=theme["primary"], relief=tk.FLAT,
-        padx=0, pady=4, cursor="hand2", anchor="w",
-        font=("Microsoft YaHei UI", 10, "bold"),
-        activebackground=theme["card"], activeforeground=theme["primary_text"],
+    app.btn_wizard_more = tk.Button(
+        row1, text="⋯ 更多", command=app._wizard_open_more_menu,
+        bg=theme["panel_soft"], fg=theme["text_secondary"], relief=tk.FLAT,
+        padx=10, pady=4, cursor="hand2", font=("Microsoft YaHei UI", 9),
+        activebackground=theme["secondary_active"],
     )
-    app.wizard_drawer_toggle.pack(fill=tk.X, pady=(8, 0))
-    app.wizard_library_drawer = tk.Frame(
-        step1, bg=theme["card"], padx=10, pady=8,
+    app.btn_wizard_more.pack(side=tk.LEFT, padx=(8, 0))
+    app.wizard_more_menu = tk.Menu(app.btn_wizard_more, tearoff=0)
+    app.wizard_more_menu.add_command(
+        label="🔄 重新读取解析", command=lambda: app._wizard_reparse_project())
+    app.wizard_more_menu.add_command(
+        label="🗑 清除项目选择", command=lambda: app._wizard_clear_project_selection())
+    app.wizard_more_menu.add_separator()
+    app.wizard_more_menu.add_command(
+        label="⚙ 高级选项（站点名 / 输出目录）",
+        command=lambda: app._wizard_toggle_advanced())
+
+    app.wizard_workdir_var = tk.StringVar(value="")
+    app.wizard_workdir_label = tk.Label(
+        step1, textvariable=app.wizard_workdir_var, bg=theme["card"],
+        fg=theme["muted"], font=("Microsoft YaHei UI", 9), anchor="w",
+        justify="left", wraplength=wt_dpi.scale(920),
+    )
+    app.wizard_workdir_label.pack(fill=tk.X, pady=(4, 0))
+
+    # 高级选项（站点名/输出目录）：由「⋯ 更多」菜单控制显示/收起，默认不占版面
+    app._wizard_adv_visible = False
+    app.wizard_advanced_frame = tk.Frame(
+        step1, bg=theme["card"], padx=14, pady=10,
         highlightthickness=1, highlightbackground=theme["border"],
     )
-    # 次级操作收拢行 (wizard_sub_actions_frame；抽屉内容容器)
-    app.wizard_sub_actions_frame = tk.Frame(app.wizard_library_drawer, bg=theme["card"])
-    app.wizard_sub_actions_frame.pack(fill=tk.X)
-    row1b = app.wizard_sub_actions_frame
-    # 重新扫描已选文件夹：文件夹内容变了（补了 tif/气象/机位文件或改了 project.params.json）
-    # 而用户不想重选目录时用。保留预览里已改的覆盖值（不读回未保存的界面编辑）。
-    app.btn_wizard_reparse = tk.Button(
-        row1b, text="🔄 重新读取解析", command=app._wizard_reparse_project,
-        bg=theme["card"], fg=theme["text"], relief=tk.FLAT,
-        padx=10, pady=4, cursor="hand2", font=("Microsoft YaHei UI", 10),
-        activebackground=theme["secondary_active"], state=tk.DISABLED,
-    )
-    app.btn_wizard_reparse.pack(side=tk.LEFT)
-    app.btn_wizard_clear = tk.Button(
-        row1b, text="🗑 清除项目选择", command=app._wizard_clear_project_selection,
-        bg=theme["card"], fg=theme["muted"], relief=tk.FLAT,
-        padx=10, pady=4, cursor="hand2", font=("Microsoft YaHei UI", 10),
-        activebackground=theme["secondary_active"], state=tk.DISABLED,
-    )
-    app.btn_wizard_clear.pack(side=tk.LEFT, padx=(8, 0))
-
-    # 抽屉第二行：详细设置入口
-    drawer_row2 = tk.Frame(app.wizard_library_drawer, bg=theme["card"])
-    drawer_row2.pack(fill=tk.X, pady=(7, 0))
-    app.btn_wizard_detailed = tk.Button(
-        drawer_row2, text="🛠 详细设置：CFD / 综合 / 极风…",
-        command=app._wizard_open_detailed_settings,
-        bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
-        padx=12, pady=4, cursor="hand2", font=("Microsoft YaHei UI", 10, "bold"),
-        activebackground=theme["secondary_active"], state=tk.DISABLED,
-    )
-    app.btn_wizard_detailed.pack(side=tk.LEFT)
+    app.wizard_advanced_frame.columnconfigure(1, weight=1)
+    app.wizard_site_var = tk.StringVar(value="")
+    app.wizard_out_var = tk.StringVar(value="")
+    wizard_adv_entry(app, app.wizard_advanced_frame, 0, "站点名覆盖（可空）", app.wizard_site_var)
+    wizard_adv_entry(app, app.wizard_advanced_frame, 1, "输出目录（可空）", app.wizard_out_var, browse=True)
 
     # 材料就绪体检卡 (wizard_mat_card: 6 格指标展示，字号放大、排版更清晰)
     app.wizard_mat_card = tk.Frame(
@@ -326,16 +348,28 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
     )
 
     # ── 2. 目标库 / 目标 vault ──
+    reg = getattr(app, "_ui_note_register", None)
     app._wizard_step2_card, step2 = wizard_card(
         app, outer, "2", "确认目标库",
-        "主库默认只读；目标 vault 与目标库配对（详情悬停输入框查看）")
+        "目标库与目标 vault 成对使用；写生产库前需输入库名确认。",
+        tint=theme.get("card_step2"), border=theme.get("card_step2_border"),
+    )
     row2 = tk.Frame(step2, bg=theme["card"])
     row2.pack(fill=tk.X)
     tk.Label(
         row2, text="目标库：", bg=theme["card"], fg=theme["text"],
         font=("Microsoft YaHei UI", 10, "bold"),
     ).pack(side=tk.LEFT)
-    app.wizard_db_var = tk.StringVar(value="")
+    default_db = ""
+    getter = getattr(app, "_wizard_default_db", None)
+    if callable(getter):
+        try:
+            default_db = str(getter(getattr(app, "project_work_dir", "")) or "").strip()
+        except Exception:  # noqa: BLE001
+            default_db = ""
+    default_db = default_db or "MUPDB"
+    app.wizard_db_var = tk.StringVar(value=default_db)
+    app._wizard_db_auto_value = default_db
     app.wizard_db_var.trace_add("write", app._wizard_db_text_changed)
     app.wizard_db_combo = ttk.Combobox(
         row2, textvariable=app.wizard_db_var, width=42,
@@ -363,11 +397,14 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
     )
     app.btn_wizard_refresh_db.pack(side=tk.LEFT)
     app.wizard_db_hint_var = tk.StringVar(value="候选加载中…")
-    tk.Label(
+    app.wizard_db_hint_label = tk.Label(
         step2, textvariable=app.wizard_db_hint_var, bg=theme["card"],
         fg=theme["muted"], font=("Microsoft YaHei UI", 9), anchor="w",
         justify="left", wraplength=wt_dpi.scale(980),
-    ).pack(fill=tk.X, pady=(5, 0))
+    )
+    app.wizard_db_hint_label.pack(fill=tk.X, pady=(5, 0))
+    if callable(reg):
+        reg(app.wizard_db_hint_label)
 
     row2b = tk.Frame(step2, bg=theme["card"])
     row2b.pack(fill=tk.X, pady=(7, 0))
@@ -396,18 +433,21 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
     )
     app.btn_wizard_pick_vault.pack(side=tk.LEFT)
     app.wizard_vault_hint_var = tk.StringVar(value="")
-    tk.Label(
+    app.wizard_vault_hint_label = tk.Label(
         step2, textvariable=app.wizard_vault_hint_var, bg=theme["card"],
         fg=theme["muted"], font=("Microsoft YaHei UI", 9), anchor="w",
         justify="left", wraplength=wt_dpi.scale(980),
-    ).pack(fill=tk.X, pady=(4, 0))
-    app.wizard_prod_var = tk.BooleanVar(value=False)
+    )
+    app.wizard_vault_hint_label.pack(fill=tk.X, pady=(4, 0))
+    if callable(reg):
+        reg(app.wizard_vault_hint_label)
+    app.wizard_prod_var = tk.BooleanVar(value=True)
     app.wizard_prod_check = tk.Checkbutton(
-        step2, text="允许写入主库（危险：本会话首次须输入库名确认）",
+        step2, text="允许写入主库（写入前需输入库名确认）",
         variable=app.wizard_prod_var, command=app._wizard_db_text_changed,
-        bg=theme["card"], fg=theme["danger"], selectcolor=theme["card"],
-        activebackground=theme["card"], activeforeground=theme["danger"],
-        font=("Microsoft YaHei UI", 10, "bold"), cursor="hand2",
+        bg=theme["card"], fg=theme["warning_text"], selectcolor=theme["card"],
+        activebackground=theme["card"], activeforeground=theme["warning_text"],
+        font=("Microsoft YaHei UI", 10), cursor="hand2",
     )
     app.wizard_prod_check.pack(anchor="w", pady=(7, 0))
     _attach_tooltip(
@@ -415,18 +455,18 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
         "同会话对同一主库授权后不再重复弹窗；失败回滚只撤销本次写入的数据。",
     )
 
-    # 生产主库高危受控提示盒（A4：_wizard_db_is_prod 为真时显示，无论是否勾选）
+    # 生产主库受控提示盒（_wizard_db_is_prod 为真时显示，降级为 info/warning_soft 提示）
     app.wizard_prod_warning_box = tk.Frame(
-        step2, bg=theme.get("danger_soft", "#fef2f2"),
+        step2, bg=theme.get("warning_soft", "#fef3c7"),
         padx=10, pady=6, highlightthickness=1,
-        highlightbackground=theme.get("danger", "#dc2626"),
+        highlightbackground=theme.get("warning", "#d97706"),
     )
     tk.Label(
         app.wizard_prod_warning_box,
-        text="⚠ 生产主库 / 默认只读：勾选允许写入后仍需逐字输入库名，构建失败回滚只撤本次写入。",
-        bg=theme.get("danger_soft", "#fef2f2"),
-        fg=theme.get("danger_text", "#991b1b"),
-        font=("Microsoft YaHei UI", 9, "bold"),
+        text="ℹ 生产主库：本次写入前需输入库名确认；失败只回滚本次写入，不影响已有对象。",
+        bg=theme.get("warning_soft", "#fef3c7"),
+        fg=theme.get("warning_text", "#92400e"),
+        font=("Microsoft YaHei UI", 9),
         anchor="w", justify="left", wraplength=wt_dpi.scale(980),
     ).pack(fill=tk.X)
 
@@ -470,19 +510,21 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
 
     # ── 3. 运行 ──
     app._wizard_step3_card, step3 = wizard_card(
-        app, outer, "3", "执行项目构建", "")
+        app, outer, "3", "执行项目构建", "",
+        tint=theme.get("card_step3"), border=theme.get("card_step3_border"),
+    )
 
     # 运行选项分组：2 列整齐网格，窄屏/高 DPI 不再横向裁切
     options_grid = tk.Frame(step3, bg=theme["card"])
     options_grid.pack(fill=tk.X)
     options_grid.columnconfigure(0, weight=1)
     options_grid.columnconfigure(1, weight=1)
-    app.wizard_dry_run_var = tk.BooleanVar(value=False)
+    app.wizard_dry_run_var = tk.BooleanVar(value=True)
     app.wizard_vault_preflight_var = tk.BooleanVar(value=True)
     app.wizard_skip_synthesis_var = tk.BooleanVar(value=False)
     app.wizard_send_cfd_var = tk.BooleanVar(value=True)
     app.wizard_send_synthesis_var = tk.BooleanVar(value=True)
-    app.wizard_skip_mapping_wait_var = tk.BooleanVar(value=False)
+    app.wizard_skip_mapping_wait_var = tk.BooleanVar(value=True)
     _run_option_boxes = {}
     _grid_opts = (
         ("dry", 0, 0, app.wizard_dry_run_var,
@@ -561,21 +603,29 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
 
     app.wizard_send_priority_var.trace_add("write", _priority_changed)
 
-    # 提示性就绪信息条 (A6: info_soft 风格，短文案)
+    # 条件提示条（默认隐藏；未试运行通过且取消勾选「试运行」时显示）
     app.wizard_health_bar = tk.Frame(
-        step3, bg=theme.get("info_soft", "#eff6ff"),
+        step3, bg=theme.get("warning_soft", "#fef3c7"),
         padx=10, pady=6, highlightthickness=1,
-        highlightbackground=theme.get("info", "#3b82f6"),
+        highlightbackground=theme.get("warning", "#d97706"),
     )
-    app.wizard_health_bar.pack(fill=tk.X, pady=(8, 0))
+    app.wizard_run_hint_bar = app.wizard_health_bar
     tk.Label(
         app.wizard_health_bar,
-        text="💡 试运行仅校验不写库；已有计算结果自动跳过；已派发集群作业时失败不自动撤库。",
-        bg=theme.get("info_soft", "#eff6ff"),
-        fg=theme.get("info_text", "#1d4ed8"),
+        text="⚠ 本项目尚未试运行通过：本次将直接写入目标库。建议先勾选「试运行」。",
+        bg=theme.get("warning_soft", "#fef3c7"),
+        fg=theme.get("warning_text", "#92400e"),
         font=("Microsoft YaHei UI", 9),
         anchor="w", justify="left", wraplength=wt_dpi.scale(980),
     ).pack(fill=tk.X)
+
+    def _on_run_hint_change(*_args):
+        sync_fn = getattr(app, "_wizard_sync_run_hint", None)
+        if callable(sync_fn):
+            sync_fn()
+
+    app.wizard_dry_run_var.trace_add("write", _on_run_hint_change)
+    app.wizard_skip_mapping_wait_var.trace_add("write", _on_run_hint_change)
 
     # 长说明折叠 (A6: 默认收起)
     app._wizard_notes_visible = False
@@ -606,24 +656,18 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
         reg(app.wizard_notes_toggle)
         reg(app.wizard_notes_collapsible)
 
-    # 主操作行：唯一突出主 CTA「▶ 开始构建」+ 次级「打开输出目录」
+    # 主操作行：唯一突出主 CTA（开始/停止同位切换形态）+ 次级操作
     cta_row = tk.Frame(step3, bg=theme["card"])
     cta_row.pack(fill=tk.X, pady=(10, 0))
     app.btn_wizard_start = tk.Button(
-        cta_row, text="▶ 开始构建", command=app._wizard_start,
+        cta_row, text="▶ 开始构建", command=app._wizard_cta_clicked,
         bg=theme["success"], fg="#ffffff", relief=tk.FLAT, padx=28, pady=8,
         cursor="hand2", font=("Microsoft YaHei UI", 12, "bold"),
         activebackground=theme["success_hover"],
     )
     app.btn_wizard_start.pack(side=tk.LEFT)
-    # P0-3：运行期唯一出口。准备/进链两阶段语义见 _wizard_stop_clicked。
-    app.btn_wizard_stop = tk.Button(
-        cta_row, text="⏹ 停止构建", command=app._wizard_stop_clicked,
-        bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT, padx=14, pady=5,
-        cursor="hand2", font=("Microsoft YaHei UI", 10),
-        activebackground=theme["secondary_active"], state=tk.DISABLED,
-    )
-    app.btn_wizard_stop.pack(side=tk.LEFT, padx=(10, 0))
+    # 兼容既有引用/测试：不再独立建第二个按钮，同一控件在运行期切换为「⏹ 停止构建」。
+    app.btn_wizard_stop = app.btn_wizard_start
     tk.Button(
         cta_row, text="打开输出目录", command=app._wizard_open_out_dir,
         bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT, padx=12, pady=5,
@@ -834,30 +878,9 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
         activebackground=theme["secondary_active"],
     ).pack(side=tk.LEFT, padx=(6, 0))
 
-    # 高级选项：默认折叠，避免主流程被参数淹没；P1 起挂在资料库抽屉里
-    adv_toggle_row = tk.Frame(app.wizard_library_drawer, bg=theme["card"])
-    adv_toggle_row.pack(fill=tk.X, pady=(6, 0))
-    app._wizard_adv_visible = False
-    app.btn_wizard_advanced = tk.Button(
-        adv_toggle_row, text="▸ 高级选项（站点名 / 输出目录）",
-        command=app._wizard_toggle_advanced, bg=theme["card"], fg=theme["muted"],
-        relief=tk.FLAT, padx=0, pady=2, cursor="hand2",
-        font=("Microsoft YaHei UI", 9), activebackground=theme["card"],
-        activeforeground=theme["text"], anchor="w",
-    )
-    app.btn_wizard_advanced.pack(side=tk.LEFT)
-    app.wizard_advanced_frame = tk.Frame(
-        app.wizard_library_drawer, bg=theme["card"], padx=14, pady=10,
-        highlightthickness=1, highlightbackground=theme["border"],
-    )
-    app.wizard_advanced_frame.columnconfigure(1, weight=1)
-    app.wizard_site_var = tk.StringVar(value="")
-    app.wizard_out_var = tk.StringVar(value="")
-    wizard_adv_entry(app, app.wizard_advanced_frame, 0, "站点名覆盖（可空）", app.wizard_site_var)
-    wizard_adv_entry(app, app.wizard_advanced_frame, 1, "输出目录（可空）", app.wizard_out_var, browse=True)
-
     # 底部导航：让用户知道单步和高级入口在哪
     footer = tk.Frame(outer, bg=theme["bg"])
+    app._wizard_footer = footer
     footer.pack(fill=tk.X, pady=(6, 0))
     footer_note = tk.Label(
         footer, text="单环节修复请用「分步修复」；流程模板与日志在「高级模式」。",
@@ -900,6 +923,24 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
         app._wizard_bind_keyboard()
     except Exception:  # noqa: BLE001 —— 键盘钩子失败不挡面板
         pass
+    for card_widget, tint_key, border_key in (
+        (app._wizard_step1_card, "card_step1", "card_step1_border"),
+        (app._wizard_step2_card, "card_step2", "card_step2_border"),
+        (app._wizard_step3_card, "card_step3", "card_step3_border"),
+    ):
+        _tint_subtree(card_widget, theme.get(tint_key), theme.get(border_key), theme)
+    sync_more = getattr(app, "_wizard_sync_more_menu_state", None)
+    if callable(sync_more):
+        try:
+            sync_more()
+        except Exception:  # noqa: BLE001
+            pass
+    sync_hint = getattr(app, "_wizard_sync_run_hint", None)
+    if callable(sync_hint):
+        try:
+            sync_hint()
+        except Exception:  # noqa: BLE001
+            pass
     capture = getattr(app, "_ui_notes_capture_layout", None)
     if callable(capture):
         capture()

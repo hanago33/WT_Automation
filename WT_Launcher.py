@@ -4262,6 +4262,12 @@ class LauncherApp:
         else:
             self._initial_ui_mode = "wizard"
         self._ui_notes_visible = bool(launcher_state.get("uiNotesVisible", False))
+        raw_dry_run_passed = launcher_state.get("dryRunPassed")
+        self._dry_run_passed = (
+            dict(raw_dry_run_passed)
+            if isinstance(raw_dry_run_passed, dict)
+            else {}
+        )
         self.enable_ai_intervention_var = tk.BooleanVar(value=bool(launcher_state.get("enableAiIntervention", False)))
         # 执行中自动更新控件模板开关：勾选后每次运行截图并与上次模板对比、不一致才替换，
         # 自动关联步骤兜底；不勾选则完全不采集/不更新模板（默认关闭，防止假成功污染模板库）
@@ -4464,6 +4470,7 @@ class LauncherApp:
         "wizard_progress": "wizard",
         "btn_wizard_start": "wizard",
         "btn_wizard_stop": "wizard",
+        "btn_wizard_more": "wizard",
         "btn_wizard_preview": "wizard",
         "btn_wizard_env": "wizard",
         # simple
@@ -5951,28 +5958,28 @@ class LauncherApp:
 
     @classmethod
     def _wizard_default_db(cls, work_dir=None):
-        """默认目标库 = 当前连接配置的主库（用户 2026-11-30：不再默认副本库）。
+        """默认目标库 = 当前连接配置的主库；读不到配置时默认 MUPDB。
 
-        主库只有一个名字，来自连接配置 `db.database`（与 `_target_db_rows` 置顶项
-        同源）；读不到配置时退回 `mup_sql.default_db_name()`（与写者门禁同一权威）。
-        `work_dir` 仅为兼容既有调用点/测试签名，不参与库名派生；需要副本库时用户
-        仍可在下拉里选 `<主库>_*_verify` 或手工输入。主库写入的既有门禁
-        （勾选「允许写入主库」+ 逐字确认库名）保持不变。
+        主库优先来自连接配置 `db.database`（与 `_target_db_rows` 置顶项同源）；
+        读不到配置时回落字面量 `MUPDB`。`work_dir` 仅为兼容既有调用点/测试签名。
+        主库写入的既有门禁（勾选「允许写入主库」+ 逐字确认库名）保持不变。
         """
         profile = cls._wizard_active_profile()
         if profile:
             main = str((profile.get("db") or {}).get("database") or "").strip()
             if main:
                 return main
-        return cls._prod_db_name()
+        return "MUPDB"
 
     @classmethod
     def _wizard_default_site_name(cls, work_dir):
         return os.path.basename(str(work_dir or "").rstrip("\\/")).strip()
 
-    def _wizard_card(self, parent, number, title, subtitle):
+    def _wizard_card(self, parent, number, title, subtitle, tint=None, border=None):
         """步骤卡片构建已移入 wt_wizard_panel（P2 纯移动）；方法名保留给调用方/单测。"""
-        return wt_wizard_panel.wizard_card(self, parent, number, title, subtitle)
+        return wt_wizard_panel.wizard_card(
+            self, parent, number, title, subtitle, tint=tint, border=border
+        )
 
     def _build_wizard_panel(self, parent):
         """全链构建页：三步向导 + 进度行 + 人话结果（实现见 wt_wizard_panel）。
@@ -5996,14 +6003,76 @@ class LauncherApp:
         return wt_wizard_panel.wizard_adv_entry(
             self, parent, row, label, variable, browse)
 
-    def _wizard_toggle_advanced(self):
-        self._wizard_adv_visible = not getattr(self, "_wizard_adv_visible", False)
-        if self._wizard_adv_visible:
-            self.wizard_advanced_frame.pack(fill=tk.X, pady=(4, 0))
-            self.btn_wizard_advanced.config(text="▾ 高级选项（站点名 / 输出目录）")
+    def _wizard_toggle_advanced(self, force_close=False, show=None):
+        """切换第 1 步「高级选项（站点名 / 输出目录）」折叠框显隐。"""
+        frame = getattr(self, "wizard_advanced_frame", None)
+        if frame is None:
+            return
+        current = bool(getattr(self, "_wizard_adv_visible", False))
+        if force_close:
+            if not current:
+                return
+            target = False
+        elif show is None:
+            target = not current
         else:
-            self.wizard_advanced_frame.pack_forget()
-            self.btn_wizard_advanced.config(text="▸ 高级选项（站点名 / 输出目录）")
+            target = bool(show)
+        self._wizard_adv_visible = target
+        if target:
+            mat_card = getattr(self, "wizard_mat_card", None)
+            if mat_card is not None and mat_card.winfo_manager() == "pack":
+                frame.pack(fill=tk.X, pady=(6, 0), before=mat_card)
+            else:
+                frame.pack(fill=tk.X, pady=(6, 0))
+        else:
+            frame.pack_forget()
+        menu = getattr(self, "wizard_more_menu", None)
+        if menu is not None:
+            try:
+                menu.entryconfigure(
+                    3,
+                    label="⚙ 收起高级选项（站点名 / 输出目录）" if target
+                    else "⚙ 高级选项（站点名 / 输出目录）",
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _wizard_sync_more_menu_state(self):
+        """按项目选择状态与运行锁同步第 1 步「⋯ 更多」菜单项可用性。"""
+        menu = getattr(self, "wizard_more_menu", None)
+        if menu is None:
+            return
+        work_dir = str(getattr(self, "project_work_dir", "") or "").strip()
+        has_project = bool(work_dir) and os.path.isdir(work_dir)
+        locked = bool(
+            getattr(self, "_wizard_running", False)
+            or getattr(self, "_wizard_preparing", False)
+        )
+        proj_state = tk.NORMAL if (has_project and not locked) else tk.DISABLED
+        for idx in (0, 1):
+            try:
+                menu.entryconfigure(idx, state=proj_state)
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            menu.entryconfigure(3, state=tk.DISABLED if locked else tk.NORMAL)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _wizard_open_more_menu(self):
+        """在「⋯ 更多」按钮下方弹出项目次级操作菜单。"""
+        btn = getattr(self, "btn_wizard_more", None)
+        menu = getattr(self, "wizard_more_menu", None)
+        if btn is None or menu is None:
+            return
+        self._wizard_sync_more_menu_state()
+        try:
+            menu.tk_popup(btn.winfo_rootx(), btn.winfo_rooty() + btn.winfo_height())
+        finally:
+            try:
+                menu.grab_release()
+            except Exception:  # noqa: BLE001
+                pass
 
     def _wizard_toggle_notes(self):
         """展开/收起步骤 3 运行说明（回滚边界/预检/计算等待）。"""
@@ -6023,30 +6092,8 @@ class LauncherApp:
         if toggle is not None:
             toggle.config(text="▾ 运行说明（回滚边界/预检/计算等待）" if self._wizard_notes_visible else "▸ 运行说明（回滚边界/预检/计算等待）")
 
-    def _wizard_toggle_library_drawer(self, force_close=False):
-        """步骤 1 的「资料库与高级配置」抽屉开合（P1）。
-
-        只改 pack/文案，不写配置、不碰 project.params.json，也不参与任何写库/
-        预检/授权判定；收起时整块内容 pack_forget，不占版面。
-        `force_close=True` 供 Esc 使用：已展开则收起，已收起则无动作。
-        """
-        drawer = getattr(self, "wizard_library_drawer", None)
-        toggle = getattr(self, "wizard_drawer_toggle", None)
-        if drawer is None or toggle is None:
-            return
-        visible = bool(getattr(self, "_wizard_drawer_visible", False))
-        if force_close and not visible:
-            return
-        self._wizard_drawer_visible = not visible
-        if self._wizard_drawer_visible:
-            drawer.pack(fill=tk.X, pady=(4, 0))
-            toggle.config(text="▾ 资料库与高级配置")
-        else:
-            drawer.pack_forget()
-            toggle.config(text="▸ 资料库与高级配置")
-
     def _wizard_open_detailed_settings(self):
-        """抽屉里的「详细设置」入口：与失败卡同一弹窗、同一保存语义。"""
+        """「详细设置」弹窗入口：与失败卡同一弹窗、同一保存语义。"""
         self._wizard_fix_params_after_failure()
 
     # ── 键盘无障碍闭环（P4：只加键盘路径，鼠标路径不变） ────────────────────
@@ -6211,7 +6258,7 @@ class LauncherApp:
             return None
 
     def _wizard_handle_escape(self):
-        """Esc 的语义：只收起资料库抽屉；对话框的 Esc 归各对话框自己。"""
+        """Esc 的语义：只收起高级选项框；对话框的 Esc 归各对话框自己。"""
         if not self._wizard_page_active():
             return None
         focus = self._wizard_focused_widget()
@@ -6223,13 +6270,13 @@ class LauncherApp:
                     return None
             except Exception:  # noqa: BLE001
                 return None
-        if not getattr(self, "_wizard_drawer_visible", False):
+        if not getattr(self, "_wizard_adv_visible", False):
             return None
-        self._wizard_toggle_library_drawer(force_close=True)
-        toggle = getattr(self, "wizard_drawer_toggle", None)
-        if toggle is not None:
+        self._wizard_toggle_advanced(force_close=True)
+        more_btn = getattr(self, "btn_wizard_more", None)
+        if more_btn is not None:
             try:
-                toggle.focus_set()
+                more_btn.focus_set()
             except Exception:  # noqa: BLE001
                 pass
         return "break"
@@ -6786,14 +6833,15 @@ class LauncherApp:
         except Exception:  # noqa: BLE001 —— 滚轮绑定失败不影响窗口
             pass
 
-        # 两个页签：①参数与材料（原整页预览 + 可修改参数）；②混排机型/版本
-        # （P1-4 逐元素机型表格）。页签二只负责编辑/校验，保存仍走同一个
-        # _save_and_close，避免两套落盘逻辑。
+        # 三个页签：①参数与材料（原整页预览 + 可修改参数）；②详细设置（CFD / 综合 / 极风）；
+        # ③混排机型/版本（P1-4 逐元素机型表格）。
         notebook = ttk.Notebook(dialog)
         notebook.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 4))
         tab_params = tk.Frame(notebook, bg=theme["bg"])
+        tab_detailed = tk.Frame(notebook, bg=theme["bg"])
         tab_mixed = tk.Frame(notebook, bg=theme["bg"])
         notebook.add(tab_params, text="参数与材料")
+        notebook.add(tab_detailed, text="🛠 详细设置")
         notebook.add(tab_mixed, text="混排机型/版本")
 
         body = tk.Frame(tab_params, bg=theme["bg"])
@@ -6814,7 +6862,7 @@ class LauncherApp:
         except Exception:  # noqa: BLE001
             pass
 
-        def _section(title, subtitle=""):
+        def _section(title, subtitle="", accent=None):
             box = tk.LabelFrame(
                 inner, text=title, bg=theme["bg"], fg=theme["text"],
                 font=("Microsoft YaHei UI", 10, "bold"),
@@ -6822,6 +6870,9 @@ class LauncherApp:
                 labelanchor="nw", bd=1, relief=tk.SOLID, highlightthickness=0,
             )
             box.pack(fill=tk.X, pady=(0, 8))
+            if accent:
+                bar = tk.Frame(box, height=wt_dpi.scale(4), bg=accent)
+                bar.pack(fill=tk.X, pady=(0, 6))
             if subtitle:
                 sub_lbl = _note(box, text=subtitle, bg=theme["bg"], fg=theme["muted"],
                                 font=("Microsoft YaHei UI", 8), anchor="w", justify="left",
@@ -6843,7 +6894,8 @@ class LauncherApp:
         inputs = _section(
             "① 输入：项目文件夹里识别到的材料",
             "扫描范围：<项目文件夹>/03-WT输入（兼容 03-WT输入文件 等前缀变体）。"
-            "项目里的地形/粗糙度 .tif 会作为挂载计划的第一层；库内源只做补充。")
+            "项目里的地形/粗糙度 .tif 会作为挂载计划的第一层；库内源只做补充。",
+            accent="#3b82f6")
         input_root = str(summary.get("input_root") or "").strip()
         if not input_root:
             input_root = wt_project_workdir_parser.resolve_input_root(work_dir)[0]
@@ -6970,7 +7022,8 @@ class LauncherApp:
             "计算域按 MUP 建站口径（外圆 Router=1.2√2·R+2000 m）。项目本地文件自动"
             "排在最前（项目实测）；库内分幅只补计算域缺口。左栏「可用资料库」选分幅 →"
             "「加入选中」；右侧「挂载顺序」用 ↑/↓ 调顺序（第 1 层不叠加）。"
-            "扫描在后台线程跑；保存时逐条核对资料库条目，库里没有会拦住不让存。")
+            "扫描在后台线程跑；保存时逐条核对资料库条目，库里没有会拦住不让存。",
+            accent="#10b981")
 
         vault_default = ""
         try:
@@ -7577,16 +7630,46 @@ class LauncherApp:
         def _scan_lib_rows(nature, entries):
             _scan_rows(nature, entries)
 
-        # ── vault 未入库文件（第三个列表）：可在这里登记到资料库 ──
+        # ── vault 未入库文件（第三个列表）：默认折叠，点击展开登记 ──
         # 与上面两个「资料库条目」多选列表**分开**：这里只列 kind=="vault"
         # 的文件（vault 里已有、GeoData 目录没登记），登记动作由按钮驱动。
         vault_row = tk.Frame(library, bg=theme["bg"])
         vault_row.pack(fill=tk.X, pady=(8, 0))
         vault_left = tk.Frame(vault_row, bg=theme["bg"])
         vault_left.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        tk.Label(vault_left, text="vault 未入库文件（地形/粗糙度）",
-                 bg=theme["bg"], fg=theme["text"],
-                 font=("Microsoft YaHei UI", 9, "bold"), anchor="w").pack(fill=tk.X)
+        vault_visible = {"open": False}
+        vault_row_count = {"n": 0}
+
+        def _vault_toggle_text():
+            arrow = "▾" if vault_visible["open"] else "▸"
+            count = vault_row_count["n"]
+            if count > 0:
+                return "{} vault 未入库文件（{}）".format(arrow, count)
+            return "{} vault 未入库文件（地形/粗糙度）".format(arrow)
+
+        def _toggle_vault_section():
+            vault_visible["open"] = not vault_visible["open"]
+            if vault_visible["open"]:
+                if vault_explain is not None:
+                    vault_explain.pack(fill=tk.X)
+                vault_holder.pack(fill=tk.BOTH, expand=True)
+                vault_note_label.pack(fill=tk.X, pady=(3, 0))
+                register_ctrl.pack(side=tk.RIGHT, fill=tk.Y, padx=(10, 0))
+            else:
+                if vault_explain is not None:
+                    vault_explain.pack_forget()
+                vault_holder.pack_forget()
+                vault_note_label.pack_forget()
+                register_ctrl.pack_forget()
+            self.vault_toggle.config(text=_vault_toggle_text())
+
+        self.vault_toggle = tk.Button(
+            vault_left, text=_vault_toggle_text(), command=_toggle_vault_section,
+            anchor="w", font=("Microsoft YaHei UI", 9, "bold"),
+            bg=theme["bg"], fg=theme["text"], relief=tk.FLAT, pady=3,
+            cursor="hand2", activebackground=theme["bg"], activeforeground=theme["text"],
+        )
+        self.vault_toggle.pack(fill=tk.X)
         vault_explain = _note(
             vault_left,
             text="vault 里已有、但资料库目录还没登记的文件；"
@@ -7595,10 +7678,8 @@ class LauncherApp:
             bg=theme["bg"], fg=theme["muted"], font=("Microsoft YaHei UI", 8),
             anchor="w",
         )
-        if vault_explain is not None:
-            vault_explain.pack(fill=tk.X)
         vault_holder = tk.Frame(vault_left, bg=theme["bg"])
-        vault_holder.pack(fill=tk.BOTH, expand=True)
+        self._vault_holder = vault_holder
         vault_box = tk.Listbox(vault_holder, selectmode=tk.EXTENDED, height=5,
                                font=("Microsoft YaHei UI", 8), activestyle="none",
                                exportselection=False, bg=theme["card"],
@@ -7612,12 +7693,13 @@ class LauncherApp:
         # vault_state["rows"] 与列表行一一对应（登记时按行号取路径/类别）。
         vault_state = {"rows": []}
         vault_note_var = tk.StringVar(value=REGISTER_VAULT_NOTE)
-        tk.Label(vault_left, textvariable=vault_note_var, bg=theme["bg"],
-                 fg=theme["muted"], font=("Microsoft YaHei UI", 8), anchor="w",
-                 justify="left", wraplength=wt_dpi.scale(520)).pack(fill=tk.X, pady=(3, 0))
+        vault_note_label = tk.Label(
+            vault_left, textvariable=vault_note_var, bg=theme["bg"],
+            fg=theme["muted"], font=("Microsoft YaHei UI", 8), anchor="w",
+            justify="left", wraplength=wt_dpi.scale(520))
 
         register_ctrl = tk.Frame(vault_row, bg=theme["bg"])
-        register_ctrl.pack(side=tk.RIGHT, fill=tk.Y, padx=(10, 0))
+        self._vault_register_ctrl = register_ctrl
         try:
             import mup_input_contract as _mic
             _crs_reader = _mic.read_geotiff_crs
@@ -7639,10 +7721,15 @@ class LauncherApp:
             """扫描结果 → 「vault 未入库文件」列表（与资料库条目列表分开）。"""
             rows = _vault_rows_for_scan(terrain_entries, roughness_entries)
             vault_state["rows"] = rows
+            vault_row_count["n"] = len(rows)
             vault_box.delete(0, tk.END)
             for row in rows:
                 vault_box.insert(tk.END, row["label"])
             vault_note_var.set(REGISTER_VAULT_NOTE)
+            try:
+                self.vault_toggle.config(text=_vault_toggle_text())
+            except Exception:  # noqa: BLE001
+                pass
             return rows
 
         def _on_vault_select(_event=None):
@@ -7914,7 +8001,7 @@ class LauncherApp:
         register_button.pack(fill=tk.X, pady=(0, 4))
 
         # ── ③ 解析 ──
-        parsed = _section("③ 解析：将写入工作簿的关键值")
+        parsed = _section("③ 解析：将写入工作簿的关键值", accent="#0ea5e9")
         # 目标 EPSG 的判定口径与写者一致：人工覆盖 > tif GeoKeys > 默认 4531。
         epsg_override = str(params.get("targetEpsg") or "").strip()
         if epsg_override.isdigit() and int(epsg_override) > 0:
@@ -7952,7 +8039,7 @@ class LauncherApp:
             params.get("synthesisParallelCore") or "1（默认）"))
 
         # ── ④ 输出 ──
-        outputs = _section("④ 输出：本次构建的产物与目标")
+        outputs = _section("④ 输出：本次构建的产物与目标", accent="#f59e0b")
         stamp = self._excel_chain_stamp()
         workbook = self._excel_chain_default_xlsx(work_dir, project_name, stamp)
         out_dir = str(self.wizard_out_var.get() or "").strip() or \
@@ -8001,7 +8088,8 @@ class LauncherApp:
             "⑤ 可修改参数（保存后写入 project.params.json）",
             "已填入本次有效值；可直接修改；清空 = 回到解析值/默认值。CFD 计算核数写入 "
             "CFD 参数 DAS_NumberThreads；综合并行核数写入 synthesis 的 parallel-core；"
-            "地形名称/EPSG/机型/Cp 版本用于覆盖解析结果（文件名或 tif 投影不符合约定时）。")
+            "地形名称/EPSG/机型/Cp 版本用于覆盖解析结果（文件名或 tif 投影不符合约定时）。",
+            accent="#8b5cf6")
         # 预览⑤ 的 EPSG 取「解析值」而不是已保存的人工覆盖：helper 自己按
         # params > 解析值 > 默认 的顺序填值，已保存覆盖由它给出「清空回到…」提示。
         parsed_epsg = _project_target_epsg(summary, _crs_reader)
@@ -8626,20 +8714,38 @@ class LauncherApp:
         def _refresh_advanced_hint():
             advanced_hint_var.set(_advanced_summary())
 
-        advanced_row = tk.Frame(editable, bg=theme["bg"])
-        advanced_row.pack(fill=tk.X, pady=(8, 2))
+        # 页签二「🛠 详细设置」落地面：CFD / 综合 / 极风入口集中到此，减少⑤底部杂项
+        detail_wrap = tk.Frame(tab_detailed, bg=theme["bg"], padx=20, pady=18)
+        detail_wrap.pack(fill=tk.BOTH, expand=True)
+        tk.Label(
+            detail_wrap, text="CFD / 综合 / 极风",
+            bg=theme["bg"], fg=theme["text"],
+            font=("Microsoft YaHei UI", 13, "bold"), anchor="w",
+        ).pack(fill=tk.X)
+        tk.Label(
+            detail_wrap, textvariable=advanced_hint_var,
+            bg=theme["bg"], fg=theme["muted"],
+            font=("Microsoft YaHei UI", 9), anchor="w", justify="left",
+            wraplength=wt_dpi.scale(860),
+        ).pack(fill=tk.X, pady=(8, 14))
         tk.Button(
-            advanced_row, text="详细设置：CFD / 综合 / 极风…",
+            detail_wrap, text="打开详细设置…",
             command=lambda: self._wizard_open_advanced_settings(
                 work_dir, summary, dict(getattr(self, "project_params", {}) or {}),
                 _refresh_advanced_hint),
-            bg=theme["card"], fg=theme["text"], relief=tk.FLAT, padx=12, pady=4,
-            cursor="hand2", font=("Microsoft YaHei UI", 9),
-            activebackground=theme["secondary_active"]).pack(side=tk.LEFT)
-        tk.Label(advanced_row, textvariable=advanced_hint_var, bg=theme["bg"],
-                 fg=theme["muted"], font=("Microsoft YaHei UI", 8),
-                 anchor="w", justify="left").pack(side=tk.LEFT, padx=(10, 0), fill=tk.X,
-                                                 expand=True)
+            bg=theme["primary"], fg="#ffffff", relief=tk.FLAT,
+            padx=16, pady=6, cursor="hand2",
+            font=("Microsoft YaHei UI", 10, "bold"),
+            activebackground=theme["primary_hover"],
+        ).pack(anchor="w")
+        detail_note = _note(
+            detail_wrap,
+            text="保存后写入 <项目文件夹>/project.params.json，项目构建与分步执行共用同一份。",
+            bg=theme["bg"], fg=theme["muted"], font=("Microsoft YaHei UI", 8),
+            anchor="w", justify="left", wraplength=wt_dpi.scale(860),
+        )
+        if detail_note is not None:
+            detail_note.pack(fill=tk.X, pady=(10, 0))
 
         actions = tk.Frame(dialog, bg=theme["bg"], padx=16, pady=10)
         actions.pack(fill=tk.X)
@@ -9875,6 +9981,7 @@ class LauncherApp:
         self._wizard_vault_auto_active = bool(auto)
         self._wizard_vault_auto_value = text if auto else ""
         self._wizard_update_vault_hint()
+        self._wizard_sync_run_hint()
 
     def _wizard_vault_text_changed(self, *_args):
         """用户手输/手选 vault：记为手动值，目标库切到副本库时不再清掉它。"""
@@ -9883,6 +9990,7 @@ class LauncherApp:
         self._wizard_vault_auto_active = False
         self._wizard_vault_auto_value = ""
         self._wizard_update_vault_hint()
+        self._wizard_sync_run_hint()
 
     def _wizard_update_vault_hint(self):
         hint_var = getattr(self, "wizard_vault_hint_var", None)
@@ -9969,15 +10077,13 @@ class LauncherApp:
         self._wizard_update_mat_card(work_dir, summary=summary)
         has_project = bool(work_dir) and os.path.isdir(work_dir)
         for button in (getattr(self, "btn_wizard_preview", None),
-                       getattr(self, "btn_wizard_env", None),
-                       getattr(self, "btn_wizard_reparse", None),
-                       getattr(self, "btn_wizard_clear", None),
-                       getattr(self, "btn_wizard_detailed", None)):
+                       getattr(self, "btn_wizard_env", None)):
             if button is not None:
                 try:
                     button.config(state=tk.NORMAL if has_project else tk.DISABLED)
                 except Exception:  # noqa: BLE001 —— 按钮状态不阻断解析
                     pass
+        self._wizard_sync_more_menu_state()
         derived = self._wizard_default_db(work_dir)
         current = self.wizard_db_var.get().strip()
         auto_value = getattr(self, "_wizard_db_auto_value", None)
@@ -9991,6 +10097,7 @@ class LauncherApp:
         self._wizard_refresh_vault_candidates()
         self._wizard_update_prod_views()
         self._wizard_update_cta_state()
+        self._wizard_sync_run_hint()
         self._wizard_schedule_auto_db_check()
 
     def _wizard_schedule_auto_db_check(self, delay_ms=400):
@@ -10264,7 +10371,118 @@ class LauncherApp:
             pass
         self._wizard_update_prod_views()
         self._wizard_update_cta_state()
+        self._wizard_sync_run_hint()
         self._wizard_schedule_auto_db_check()
+
+    @staticmethod
+    def _wizard_dry_run_signature(work_dir, db, vault):
+        """生成试运行通过记录的比较签名：(norm_path, db_lower, vault_lower)。"""
+        raw_dir = str(work_dir or "").strip()
+        norm_dir = os.path.normcase(os.path.abspath(raw_dir)) if raw_dir else ""
+        return (
+            norm_dir,
+            str(db or "").strip().casefold(),
+            str(vault or "").strip().casefold(),
+        )
+
+    def _wizard_dry_run_pass_exists(self, work_dir, db, vault):
+        """检查该项目 + 目标库 + 目标 vault 是否已有试运行通过记录。"""
+        norm_dir, db_key, vault_key = self._wizard_dry_run_signature(work_dir, db, vault)
+        if not norm_dir or not db_key:
+            return False
+        store = getattr(self, "_dry_run_passed", None)
+        if not isinstance(store, dict):
+            return False
+        entries = store.get(norm_dir)
+        if not isinstance(entries, list):
+            return False
+        for item in entries:
+            if not isinstance(item, dict):
+                continue
+            if (
+                str(item.get("db") or "").strip().casefold() == db_key
+                and str(item.get("vault") or "").strip().casefold() == vault_key
+            ):
+                return True
+        return False
+
+    def _wizard_record_dry_run_pass(self, work_dir, db, vault):
+        """记录一次试运行通过（按项目规范路径分桶，最新在前，最多保留 20 条）并落盘。"""
+        norm_dir, db_key, vault_key = self._wizard_dry_run_signature(work_dir, db, vault)
+        if not norm_dir or not db_key:
+            return
+        store = getattr(self, "_dry_run_passed", None)
+        if not isinstance(store, dict):
+            store = {}
+        self._dry_run_passed = store
+        old = store.get(norm_dir)
+        items = (
+            [
+                item for item in old
+                if isinstance(item, dict)
+                and not (
+                    str(item.get("db") or "").strip().casefold() == db_key
+                    and str(item.get("vault") or "").strip().casefold() == vault_key
+                )
+            ]
+            if isinstance(old, list)
+            else []
+        )
+        items.insert(0, {
+            "db": str(db or "").strip(),
+            "vault": str(vault or "").strip(),
+            "at": datetime.now().isoformat(timespec="seconds"),
+        })
+        store[norm_dir] = items[:20]
+        if hasattr(self, "enable_ai_intervention_var"):
+            try:
+                self._save_launcher_state()
+            except Exception:  # noqa: BLE001
+                pass
+        self._wizard_sync_run_hint()
+
+    def _wizard_sync_run_hint(self):
+        """同步步骤 3 条件提示条：仅在未勾试运行、无通过记录且项目/库非空时显示。"""
+        bar = getattr(self, "wizard_health_bar", None)
+        if bar is None:
+            return
+        try:
+            dry_var = getattr(self, "wizard_dry_run_var", None)
+            dry_run = bool(dry_var.get()) if dry_var is not None else True
+            work_dir = str(getattr(self, "project_work_dir", "") or "").strip()
+            db_var = getattr(self, "wizard_db_var", None)
+            db = str(db_var.get() or "").strip() if db_var is not None else ""
+            vault_var = getattr(self, "wizard_vault_var", None)
+            vault = str(vault_var.get() or "").strip() if vault_var is not None else ""
+            show = (
+                (not dry_run)
+                and bool(work_dir)
+                and bool(db)
+                and (not self._wizard_dry_run_pass_exists(work_dir, db, vault))
+            )
+            if show:
+                if bar.winfo_manager() != "pack":
+                    notes_toggle = getattr(self, "wizard_notes_toggle", None)
+                    notes_box = getattr(self, "wizard_notes_collapsible", None)
+                    cta_btn = getattr(self, "btn_wizard_start", None)
+                    before_w = None
+                    for cand in (
+                        notes_toggle,
+                        notes_box,
+                        cta_btn.master if cta_btn is not None else None,
+                    ):
+                        if cand is not None and cand.winfo_manager() == "pack":
+                            before_w = cand
+                            break
+                    if before_w is not None:
+                        bar.pack(fill=tk.X, pady=(8, 0), before=before_w)
+                    else:
+                        bar.pack(fill=tk.X, pady=(8, 0))
+            else:
+                if bar.winfo_manager():
+                    bar.pack_forget()
+        except Exception:  # noqa: BLE001
+            pass
 
     def _wizard_update_cta_state(self):
         """主 CTA 软门禁：仅当项目文件夹为空/不存在或目标库名为空时置灰，非空即激活。
@@ -10566,6 +10784,24 @@ class LauncherApp:
         if not db:
             self._datalayer_dlg("showinfo", label, "请在第 2 步填写目标库名。")
             return
+        vault = str(self.wizard_vault_var.get() or "").strip() \
+            if hasattr(self, "wizard_vault_var") else ""
+        dry_run = bool(self.wizard_dry_run_var.get()) \
+            if hasattr(self, "wizard_dry_run_var") else False
+        if not dry_run and not self._wizard_dry_run_pass_exists(work_dir, db, vault):
+            sig = self._wizard_dry_run_signature(work_dir, db, vault)
+            prompted = getattr(self, "_wizard_direct_write_prompted", None)
+            if not isinstance(prompted, set):
+                prompted = set()
+                self._wizard_direct_write_prompted = prompted
+            if sig not in prompted:
+                prompted.add(sig)
+                if not self._datalayer_dlg(
+                    "askyesno", label,
+                    "该项目尚未试运行通过。本次将直接写入目标库，且已派发集群作业时失败不会自动撤库。仍要继续吗？",
+                ):
+                    self._wizard_set_status("已取消：没有写任何东西。", "muted")
+                    return
         allow_prod = bool(self.wizard_prod_var.get()) \
             if hasattr(self, "wizard_prod_var") else False
         prod_target = self._wizard_db_is_prod(db)
@@ -10947,8 +11183,11 @@ class LauncherApp:
         self._wizard_last_out_dir = out_dir
         # 交付目录（与链路中间件目录分开）：续跑/「打开输出目录」都用它。
         self._wizard_last_deliver_dir = deliver_dir
+        self._wizard_last_work_dir = work_dir
         self._wizard_last_error = ""
         self._wizard_last_db = db
+        self._wizard_last_vault = str(self.wizard_vault_var.get() or "").strip() \
+            if hasattr(self, "wizard_vault_var") else ""
         # 全链失败后进「分步执行」修某一步：单步入口默认沿用这条链的目标库
         # （主库失败就默认主库），不必再让操作员找一遍库名。
         self._datalayer_note_target_db(db)
@@ -11003,24 +11242,35 @@ class LauncherApp:
             self._wizard_set_progress_indeterminate(False)
             self._wizard_set_status("已有一条全链在运行，本次没有启动。", "warning")
 
+    def _wizard_cta_clicked(self):
+        """统一主 CTA 回调：空闲启动构建，运行/准备中停止构建。"""
+        if getattr(self, "_wizard_running", False) or getattr(self, "_wizard_preparing", False):
+            self._wizard_stop_clicked()
+        else:
+            self._wizard_start()
+
     def _wizard_set_busy(self, busy):
         self._wizard_running = bool(busy)
-        try:
-            self.btn_wizard_start.config(
-                state=tk.DISABLED if busy else tk.NORMAL,
-                text="项目构建进行中…" if busy else "▶ 开始构建",
-                bg=self.theme["text_disabled"] if busy else self.theme["success"],
-            )
-        except Exception:
-            pass
-        # P0-3：运行期锁定/解锁停止按钮与步骤 1/2 的入口控件。
-        try:
-            self.btn_wizard_stop.config(
-                state=tk.NORMAL if busy else tk.DISABLED,
-                text="⏹ 停止构建",
-            )
-        except Exception:
-            pass
+        btn = getattr(self, "btn_wizard_start", None)
+        if btn is not None:
+            try:
+                if busy:
+                    btn.config(
+                        state=tk.NORMAL,
+                        text="⏹ 停止构建",
+                        bg=self.theme["danger"],
+                        fg="#ffffff",
+                        activebackground=self.theme.get("danger_hover", self.theme["danger"]),
+                    )
+                else:
+                    btn.config(
+                        text="▶ 开始构建",
+                        bg=self.theme["success"],
+                        fg="#ffffff",
+                        activebackground=self.theme.get("success_hover", self.theme["success"]),
+                    )
+            except Exception:
+                pass
         try:
             self._wizard_set_run_lock(bool(busy))
         except Exception:
@@ -11038,9 +11288,8 @@ class LauncherApp:
         tk 控件用 tk.DISABLED/tk.NORMAL。任何控件缺失都跳过（面板可能未构建）。
         """
         combos = ("wizard_db_combo", "wizard_vault_combo")
-        buttons = ("btn_wizard_workdir", "btn_wizard_profile", "btn_wizard_preview",
-                   "btn_wizard_env", "btn_wizard_reparse", "btn_wizard_clear", "btn_wizard_detailed",
-                   "btn_wizard_check_db", "btn_wizard_refresh_db", "btn_wizard_pick_vault")
+        buttons = ("btn_wizard_workdir", "btn_wizard_more", "btn_wizard_profile", "btn_wizard_preview",
+                   "btn_wizard_env", "btn_wizard_check_db", "btn_wizard_refresh_db", "btn_wizard_pick_vault")
         for name in combos:
             widget = getattr(self, name, None)
             if widget is None:
@@ -11063,6 +11312,7 @@ class LauncherApp:
                 widget.config(state=tk.DISABLED if locked else tk.NORMAL)
             except Exception:
                 pass
+        self._wizard_sync_more_menu_state()
 
     def _wizard_cancel_requested(self):
         """本次向导运行是否已请求停止（Event 由 _wizard_start 每次新建）。"""
@@ -11288,6 +11538,14 @@ class LauncherApp:
             self._wizard_last_error = text
             self._wizard_set_status(text, "danger")
 
+    def _wizard_pack_result_frame(self):
+        """在向导页底部（页脚之前）展示结果卡片。"""
+        footer = getattr(self, "_wizard_footer", None)
+        if footer is not None and footer.winfo_manager() == "pack":
+            self.wizard_result_frame.pack(fill=tk.X, pady=(8, 0), before=footer)
+        else:
+            self.wizard_result_frame.pack(fill=tk.X, pady=(8, 0))
+
     def _wizard_on_finish(self, label, code, manifest):
         self._wizard_running = False
         self._wizard_preparing = False
@@ -11433,14 +11691,35 @@ class LauncherApp:
                 self.btn_wizard_goto_fix.pack(side=tk.LEFT, padx=(0, 6))
             except Exception:
                 pass
-            self.wizard_result_frame.pack(
-                fill=tk.X, pady=(8, 0), before=self.btn_wizard_advanced.master)
+            self._wizard_pack_result_frame()
             self._append_log("[STOP] 构建已停止：{}".format(text), tag="warning")
             self._datalayer_dlg("showinfo", "项目构建", text)
             return
         text = self._wizard_plain_summary(code, report)
         self.wizard_result_var.set(text)
         if code == 0:
+            if dry_run:
+                work_dir_rec = str(
+                    getattr(self, "_wizard_last_work_dir", "")
+                    or getattr(self, "project_work_dir", "")
+                    or ""
+                ).strip()
+                db_rec = str(
+                    getattr(self, "_wizard_last_db", "")
+                    or (report.get("db") if isinstance(report, dict) else "")
+                    or (self.wizard_db_var.get() if hasattr(self, "wizard_db_var") else "")
+                    or ""
+                ).strip()
+                last_vault = getattr(self, "_wizard_last_vault", None)
+                if last_vault is None:
+                    vault_rec = (
+                        str(self.wizard_vault_var.get() or "").strip()
+                        if hasattr(self, "wizard_vault_var")
+                        else ""
+                    )
+                else:
+                    vault_rec = str(last_vault or "").strip()
+                self._wizard_record_dry_run_pass(work_dir_rec, db_rec, vault_rec)
             if hasattr(self, "wizard_fail_reason_card"):
                 try:
                     self.wizard_fail_reason_card.pack_forget()
@@ -11469,7 +11748,7 @@ class LauncherApp:
                 self.btn_wizard_resume.pack_forget()
             except Exception:
                 pass
-            self.wizard_result_frame.pack(fill=tk.X, pady=(8, 0), before=self.btn_wizard_advanced.master)
+            self._wizard_pack_result_frame()
             self._append_log("项目构建完成：{}".format(text.splitlines()[0] if text else ""), tag=tag)
             self._datalayer_dlg("showinfo", "项目构建", text)
         else:
@@ -11523,7 +11802,7 @@ class LauncherApp:
                 self.btn_wizard_goto_fix.pack(side=tk.LEFT, padx=(0, 6))
             except Exception:
                 pass
-            self.wizard_result_frame.pack(fill=tk.X, pady=(8, 0), before=self.btn_wizard_advanced.master)
+            self._wizard_pack_result_frame()
             self._append_log("项目构建失败：{}".format(self._wizard_last_error or text), tag="error")
             self._datalayer_dlg("showerror", "项目构建", text)
 
@@ -12983,11 +13262,6 @@ class LauncherApp:
                 if simple is not None:
                     simple.config(text="⚠ 已选择（解析失败）", bg=warning,
                                   fg="#ffffff", activebackground=warning)
-            # 新的选择/清除使上一轮的“解析完成”提示失效，恢复默认文案。
-            reparse = getattr(self, "btn_wizard_reparse", None)
-            if reparse is not None:
-                reparse.config(text="🔄 重新读取解析", bg=theme["card"],
-                               fg=theme["text"])
         except Exception:  # noqa: BLE001 —— 纯视觉反馈不得阻断选择/解析
             pass
 
@@ -25467,6 +25741,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                 "uiMode": self.ui_mode_var.get() if hasattr(self, "ui_mode_var") else "wizard",
                 "uiModeV2": True,
                 "uiNotesVisible": bool(getattr(self, "_ui_notes_visible", False)),
+                "dryRunPassed": dict(getattr(self, "_dry_run_passed", None) or {}),
                 "sendPriority": self._send_priority_value(
                     getattr(self, "wizard_send_priority_var", tk.StringVar(value="")).get()),
                 "updatedAt": datetime.now().isoformat(timespec="seconds"),

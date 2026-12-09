@@ -120,27 +120,20 @@ class WizardPanelHarness(unittest.TestCase):
         self.app._update_project_folder_buttons()
         self.assertIn("选择项目文件夹", str(self.app.btn_wizard_workdir.cget("text")))
 
-    def test_reparse_button_shows_success_feedback(self):
-        """重新解析成功后按钮给短暂绿字反馈（5 秒后复位）。"""
+    def test_reparse_project_updates_status_feedback(self):
+        """重新解析成功后在状态栏反馈解析到的塔/机位数。"""
         tmp = tempfile.mkdtemp()
         self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
         self.app.project_work_dir = tmp
+        self.app.project_params = {}
+        self.app._apply_project_selection = MagicMock()
         self.app.parsed_project_info = {"turbines": [{"name": "T1"}]}
         self.app.project_mast_ids = ["M1", "M2"]
-        self.app._flash_reparse_feedback(True)
-        text = str(self.app.btn_wizard_reparse.cget("text"))
-        self.assertIn("解析完成", text)
-        self.assertIn("2 塔", text)
-        self.assertIn("1 机位", text)
-        self.assertEqual(str(self.app.btn_wizard_reparse.cget("bg")),
-                         self.app.theme.get("success", "#059669"))
-        after_id = getattr(self.app, "_reparse_feedback_after_id", None)
-        if after_id:
-            try:
-                self.app.root.after_cancel(after_id)
-            except Exception:  # noqa: BLE001
-                pass
-            self.app._reparse_feedback_after_id = None
+        self.app._wizard_reparse_project()
+        status = self.app.wizard_run_status_var.get()
+        self.assertIn("已重新读取解析", status)
+        self.assertIn("2 个", status)
+        self.assertIn("1 个", status)
 
     def test_all_stages_present(self):
         self.assertEqual(len(self.app._wizard_stage_widgets),
@@ -156,8 +149,7 @@ class WizardPanelHarness(unittest.TestCase):
             list(mup_excel_build.SHEET_ORDER))
 
     def test_default_db_is_connection_profile_main(self):
-        """默认目标库 = 连接配置的主库（用户 2026-11-30：不再默认副本库）。"""
-        prod = WT_Launcher.LauncherApp._prod_db_name()
+        """默认目标库 = 连接配置的主库；无配置时回落到字面量 MUPDB。"""
         with patch.object(WT_Launcher.LauncherApp, "_wizard_active_profile",
                           return_value={"db": {"database": "MAIN_DB"}}):
             self.assertEqual(
@@ -165,10 +157,10 @@ class WizardPanelHarness(unittest.TestCase):
             self.assertEqual(WT_Launcher.LauncherApp._wizard_default_db(), "MAIN_DB")
         with patch.object(WT_Launcher.LauncherApp, "_wizard_active_profile",
                           return_value=None):
-            self.assertEqual(
-                WT_Launcher.LauncherApp._wizard_default_db(r"D:\项目\DEMO"), prod)
+            default_db = WT_Launcher.LauncherApp._wizard_default_db(r"D:\项目\DEMO")
+            self.assertEqual(default_db, "MUPDB")
         # 默认值不再随项目文件夹派生副本库后缀
-        self.assertFalse(prod.lower().endswith(WT_Launcher.LauncherApp.COPY_DB_SUFFIXES))
+        self.assertFalse(default_db.lower().endswith(WT_Launcher.LauncherApp.COPY_DB_SUFFIXES))
 
     def test_db_health_states(self):
         app = self.app
@@ -189,6 +181,7 @@ class WizardPanelHarness(unittest.TestCase):
             self.assertIn("可用", health["message"])
 
     def test_step_log_drives_progress(self):
+        self.app.wizard_dry_run_var.set(False)
         self.app._wizard_on_log("[STEP] site       rows=2   ok", "info")
         site_status = self.app._wizard_stage_widgets["site"]["status"].cget("text")
         self.assertIn("完成", site_status)
@@ -777,17 +770,17 @@ class WizardPanelHarness(unittest.TestCase):
         self.assertIn("综合分析：按设置跳过", text)
 
     def test_project_actions_require_a_selected_folder(self):
-        """未选项目时三个按钮禁用；选中真实目录后启用（清除按钮只在有选择时可用）。"""
+        """未选项目时参数设置按钮及「更多」菜单前两项禁用；选中真实目录后启用。"""
         self.assertEqual(str(self.app.btn_wizard_preview.cget("state")), "disabled")
-        self.assertEqual(str(self.app.btn_wizard_reparse.cget("state")), "disabled")
-        self.assertEqual(str(self.app.btn_wizard_clear.cget("state")), "disabled")
+        self.assertEqual(str(self.app.wizard_more_menu.entrycget(0, "state")), "disabled")
+        self.assertEqual(str(self.app.wizard_more_menu.entrycget(1, "state")), "disabled")
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)
         self.app.project_work_dir = tmp
         self.app._wizard_refresh()
         self.assertEqual(str(self.app.btn_wizard_preview.cget("state")), "normal")
-        self.assertEqual(str(self.app.btn_wizard_reparse.cget("state")), "normal")
-        self.assertEqual(str(self.app.btn_wizard_clear.cget("state")), "normal")
+        self.assertEqual(str(self.app.wizard_more_menu.entrycget(0, "state")), "normal")
+        self.assertEqual(str(self.app.wizard_more_menu.entrycget(1, "state")), "normal")
 
     def test_reparse_rescans_and_keeps_saved_overrides(self):
         """「重新读取解析」= 用当前项目文件夹重跑解析，内存里的覆盖值不清掉。"""
@@ -996,6 +989,7 @@ class WizardPanelHarness(unittest.TestCase):
             "terrain_epsg": 4326, "terrain_selection": None,
         })
         self.app.project_work_dir = tmp
+        self.app.wizard_db_var.set("")
         self.app.project_params = {
             "terrainLayers": [{"kind": "library", "selector": "G1",
                                "title": "NASADEM N35E117",
@@ -1365,7 +1359,7 @@ class WizardPanelHarness(unittest.TestCase):
                          [notebook.tab(0, "text") for notebook in notebooks])
         tabs = [preview[0].tab(index, "text")
                 for index in range(preview[0].index("end"))]
-        self.assertEqual(tabs, ["参数与材料", "混排机型/版本"])
+        self.assertEqual(tabs, ["参数与材料", "🛠 详细设置", "混排机型/版本"])
 
     def test_advanced_settings_clears_stale_extreme_reference(self):
         """旧 params 里的极风参照塔不在本项目：打开弹窗即清除并显式告警，保存回落第一塔。"""
@@ -4249,13 +4243,17 @@ class TestWizardP0Enhancements(unittest.TestCase):
                          tk.NORMAL)
 
     def test_wizard_mat_card_and_sub_actions_structure(self):
-        # 验证主操作行与抽屉次级操作行结构
+        # 验证主操作行与「⋯ 更多」菜单结构、路径位于按钮行下方
         self.assertIsInstance(self.app.wizard_action_row, tk.Frame)
         self.assertIn(self.app.btn_wizard_preview, self.app.wizard_action_row.winfo_children())
         self.assertIn(self.app.btn_wizard_env, self.app.wizard_action_row.winfo_children())
-        self.assertIsInstance(self.app.wizard_sub_actions_frame, tk.Frame)
-        self.assertIn(self.app.btn_wizard_reparse, self.app.wizard_sub_actions_frame.winfo_children())
-        self.assertIn(self.app.btn_wizard_clear, self.app.wizard_sub_actions_frame.winfo_children())
+        self.assertIn(self.app.btn_wizard_more, self.app.btn_wizard_workdir.master.winfo_children())
+        self.assertIsInstance(self.app.wizard_more_menu, tk.Menu)
+        slaves = list(self.app.wizard_workdir_label.master.pack_slaves())
+        self.assertLess(
+            slaves.index(self.app.btn_wizard_workdir.master),
+            slaves.index(self.app.wizard_workdir_label),
+        )
 
         # 验证材料就绪卡片及 6 个指标存在
         self.assertIsInstance(self.app.wizard_mat_card, tk.Frame)

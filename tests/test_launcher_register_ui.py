@@ -588,12 +588,10 @@ class PreviewRegisterPanelTests(unittest.TestCase):
     def test_vault_list_and_register_button_exist(self):
         dialog = self._open_preview()
         widgets = list(self._walk(dialog))
-        labels = [str(w.cget("text")) for w in widgets
-                  if isinstance(w, tk.Label)]
-        self.assertTrue(any("vault 未入库文件" in text for text in labels),
-                        labels)
         buttons = [str(w.cget("text")) for w in widgets
                    if isinstance(w, tk.Button)]
+        self.assertTrue(any("vault 未入库文件" in text for text in buttons),
+                        buttons)
         self.assertTrue(any("登记选中到资料库" in text for text in buttons),
                         buttons)
         # 四个列表彼此独立：地形 / 粗糙度 / 本地地形 / vault 未入库
@@ -602,11 +600,11 @@ class PreviewRegisterPanelTests(unittest.TestCase):
         self._close(dialog)
 
     def test_vault_list_is_separate_from_library_lists(self):
-        """vault 列表挂在自己的标题下，不与资料库多选列表共用控件。"""
+        """vault 列表挂在自己的折叠按钮下，不与资料库多选列表共用控件。"""
         dialog = self._open_preview()
         widgets = list(self._walk(dialog))
-        titles = [w for w in widgets if isinstance(w, tk.Label)
-                  and str(w.cget("text")) == "vault 未入库文件（地形/粗糙度）"]
+        titles = [w for w in widgets if isinstance(w, tk.Button)
+                  and "vault 未入库文件" in str(w.cget("text"))]
         self.assertTrue(titles)
         owned = [w for w in self._walk(titles[0].master)
                  if isinstance(w, tk.Listbox)]
@@ -654,8 +652,8 @@ class PreviewRegisterPanelTests(unittest.TestCase):
 
     def _vault_listbox(self, dialog):
         widgets = list(self._walk(dialog))
-        titles = [w for w in widgets if isinstance(w, tk.Label)
-                  and str(w.cget("text")) == "vault 未入库文件（地形/粗糙度）"]
+        titles = [w for w in widgets if isinstance(w, tk.Button)
+                  and "vault 未入库文件" in str(w.cget("text"))]
         self.assertTrue(titles)
         boxes = [w for w in self._walk(titles[0].master)
                  if isinstance(w, tk.Listbox)]
@@ -746,6 +744,7 @@ class PreviewRegisterPanelTests(unittest.TestCase):
         dialog = self._open_preview()
         box = self._seed_vault_rows(dialog)
         self.app.wizard_db_var.set("MUPLocalDb")
+        self.app.wizard_prod_var.set(False)
         box.selection_set(0)
         with mock.patch.object(WT_Launcher, "_register_vault_files") as register:
             self._register_button(dialog).invoke()
