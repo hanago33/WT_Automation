@@ -208,12 +208,16 @@ class TestWizardLayoutW62(unittest.TestCase):
         self.assertEqual(str(app.btn_wizard_more.cget("state")), "normal")
 
         # 3 个命令可 invoke
+        self.assertEqual(
+            app.wizard_more_menu.index(tk.END),
+            WT_Launcher.LauncherApp._WIZARD_MORE_ADV_ENTRY,
+        )
         with patch.object(app, "_wizard_reparse_project") as m_rep, \
                 patch.object(app, "_wizard_clear_project_selection") as m_clr, \
                 patch.object(app, "_wizard_toggle_advanced") as m_adv:
             app.wizard_more_menu.invoke(0)
             app.wizard_more_menu.invoke(1)
-            app.wizard_more_menu.invoke(3)
+            app.wizard_more_menu.invoke(WT_Launcher.LauncherApp._WIZARD_MORE_ADV_ENTRY)
         m_rep.assert_called_once()
         m_clr.assert_called_once()
         m_adv.assert_called_once()
@@ -286,6 +290,21 @@ class TestWizardLayoutW62(unittest.TestCase):
         )
         warn_lbl = [w for w in app.wizard_prod_warning_box.winfo_children() if isinstance(w, tk.Label)][0]
         self.assertNotIn("bold", str(warn_lbl.cget("font")).lower())
+
+        # 授权条「✕ 撤销授权」按钮保持 warning_soft，不被 step2 tint 染色
+        self.assertEqual(
+            str(app.btn_wizard_revoke_grant.cget("bg")).lower(),
+            str(theme["warning_soft"]).lower(),
+        )
+        self.assertNotEqual(
+            str(app.btn_wizard_revoke_grant.cget("bg")).lower(),
+            str(theme["card_step2"]).lower(),
+        )
+
+        # allow_prod=False 健康提示不含「默认只读」旧口径
+        health_blocked = app._wizard_db_health("MUPDB", allow_prod=False)
+        self.assertNotIn("默认只读", health_blocked["message"])
+        self.assertIn("允许写入主库", health_blocked["message"])
 
         # db/vault hint 默认隐藏，打开总开关后 pack
         self.assertEqual(app.wizard_db_hint_label.winfo_manager(), "")

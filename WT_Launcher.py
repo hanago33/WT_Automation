@@ -5975,11 +5975,9 @@ class LauncherApp:
     def _wizard_default_site_name(cls, work_dir):
         return os.path.basename(str(work_dir or "").rstrip("\\/")).strip()
 
-    def _wizard_card(self, parent, number, title, subtitle, tint=None, border=None):
+    def _wizard_card(self, parent, number, title, subtitle):
         """步骤卡片构建已移入 wt_wizard_panel（P2 纯移动）；方法名保留给调用方/单测。"""
-        return wt_wizard_panel.wizard_card(
-            self, parent, number, title, subtitle, tint=tint, border=border
-        )
+        return wt_wizard_panel.wizard_card(self, parent, number, title, subtitle)
 
     def _build_wizard_panel(self, parent):
         """全链构建页：三步向导 + 进度行 + 人话结果（实现见 wt_wizard_panel）。
@@ -6002,6 +6000,10 @@ class LauncherApp:
         """高级选项输入行（实现见 wt_wizard_panel；P2 纯移动）。"""
         return wt_wizard_panel.wizard_adv_entry(
             self, parent, row, label, variable, browse)
+
+    _WIZARD_MORE_REPARSE_ENTRY = wt_wizard_panel._WIZARD_MORE_REPARSE_ENTRY
+    _WIZARD_MORE_CLEAR_ENTRY = wt_wizard_panel._WIZARD_MORE_CLEAR_ENTRY
+    _WIZARD_MORE_ADV_ENTRY = wt_wizard_panel._WIZARD_MORE_ADV_ENTRY
 
     def _wizard_toggle_advanced(self, force_close=False, show=None):
         """切换第 1 步「高级选项（站点名 / 输出目录）」折叠框显隐。"""
@@ -6030,7 +6032,7 @@ class LauncherApp:
         if menu is not None:
             try:
                 menu.entryconfigure(
-                    3,
+                    self._WIZARD_MORE_ADV_ENTRY,
                     label="⚙ 收起高级选项（站点名 / 输出目录）" if target
                     else "⚙ 高级选项（站点名 / 输出目录）",
                 )
@@ -6049,13 +6051,16 @@ class LauncherApp:
             or getattr(self, "_wizard_preparing", False)
         )
         proj_state = tk.NORMAL if (has_project and not locked) else tk.DISABLED
-        for idx in (0, 1):
+        for idx in (self._WIZARD_MORE_REPARSE_ENTRY, self._WIZARD_MORE_CLEAR_ENTRY):
             try:
                 menu.entryconfigure(idx, state=proj_state)
             except Exception:  # noqa: BLE001
                 pass
         try:
-            menu.entryconfigure(3, state=tk.DISABLED if locked else tk.NORMAL)
+            menu.entryconfigure(
+                self._WIZARD_MORE_ADV_ENTRY,
+                state=tk.DISABLED if locked else tk.NORMAL,
+            )
         except Exception:  # noqa: BLE001
             pass
 
@@ -6091,10 +6096,6 @@ class LauncherApp:
                 collapsible.pack_forget()
         if toggle is not None:
             toggle.config(text="▾ 运行说明（回滚边界/预检/计算等待）" if self._wizard_notes_visible else "▸ 运行说明（回滚边界/预检/计算等待）")
-
-    def _wizard_open_detailed_settings(self):
-        """「详细设置」弹窗入口：与失败卡同一弹窗、同一保存语义。"""
-        self._wizard_fix_params_after_failure()
 
     # ── 键盘无障碍闭环（P4：只加键盘路径，鼠标路径不变） ────────────────────
 
@@ -6328,14 +6329,12 @@ class LauncherApp:
             self._wizard_set_status(
                 "重新解析没读到项目参数：{}。可检查 03-WT输入 目录与文件命名规则。".format(reason),
                 "danger")
-            self._flash_reparse_feedback(False)
         else:
             mast_count = len(getattr(self, "project_mast_ids", None) or [])
             self._wizard_set_status(
                 "已重新读取解析：测风塔 {} 个，机位 {} 个（预览/构建将使用这份结果）。".format(
                     mast_count, len(summary.get("turbines") or [])),
                 "info")
-            self._flash_reparse_feedback(True)
         if reopen_preview:
             try:
                 self._wizard_open_project_preview()
@@ -10605,9 +10604,8 @@ class LauncherApp:
                 return {
                     "state": "invalid", "exists": None, "identity_count": None,
                     "prod": True, "prod_basis": basis,
-                    "message": "主库 {}（{}）默认只读。确需对主库执行项目构建（CFD/综合发送"
-                               "依赖主库）时，请勾选下方「允许写入主库」，执行前还会要求"
-                               "输入库名确认。".format(text, basis_text),
+                    "message": "主库 {}（{}）需勾选『允许写入主库』后才能作为目标库；"
+                               "写入前仍需逐字输入库名确认。".format(text, basis_text),
                 }
         elif not text.lower().endswith(self.COPY_DB_SUFFIXES):
             return {
@@ -13264,46 +13262,6 @@ class LauncherApp:
                                   fg="#ffffff", activebackground=warning)
         except Exception:  # noqa: BLE001 —— 纯视觉反馈不得阻断选择/解析
             pass
-
-    def _flash_reparse_feedback(self, ok):
-        """「重新读取解析」按钮的短暂结果反馈（成功绿 / 失败橙，5 秒后复位）。"""
-        btn = getattr(self, "btn_wizard_reparse", None)
-        if btn is None:
-            return
-        previous = getattr(self, "_reparse_feedback_after_id", None)
-        if previous:
-            try:
-                self.root.after_cancel(previous)
-            except Exception:
-                pass
-            self._reparse_feedback_after_id = None
-        selected, parsed, masts, turbines = self._project_parse_feedback()
-        ok = bool(ok and selected and parsed)
-        theme = self.theme
-        try:
-            if ok:
-                btn.config(text="✓ 解析完成：{} 塔 / {} 机位".format(masts, turbines),
-                           bg=theme.get("success", "#059669"), fg="#ffffff")
-            else:
-                btn.config(text="⚠ 解析失败，见状态行",
-                           bg=theme.get("warning", "#d97706"), fg="#ffffff")
-        except Exception:  # noqa: BLE001
-            return
-
-        def _restore():
-            current = getattr(self, "btn_wizard_reparse", None)
-            if current is not None:
-                try:
-                    current.config(text="🔄 重新读取解析", bg=self.theme["card"],
-                                   fg=self.theme["text"])
-                except Exception:
-                    pass
-            self._reparse_feedback_after_id = None
-
-        try:
-            self._reparse_feedback_after_id = self.root.after(5000, _restore)
-        except Exception:  # noqa: BLE001
-            self._reparse_feedback_after_id = None
 
     def _simple_update_work_dir_label(self):
         """更新工具栏上的项目工作文件夹路径回显。"""

@@ -24,6 +24,11 @@ import wt_dpi
 import wt_theme
 
 
+_WIZARD_MORE_REPARSE_ENTRY = 0
+_WIZARD_MORE_CLEAR_ENTRY = 1
+_WIZARD_MORE_ADV_ENTRY = 3
+
+
 def _attach_tooltip(widget, text: str) -> None:
     """为 Tk 控件绑定轻量悬浮提示（Enter 显示、Leave/Destroy 销毁）。"""
     tip_text = str(text or "").strip()
@@ -76,6 +81,7 @@ def _tint_subtree(widget, tint, border, theme):
     if not tint:
         return
     card_bg = str(theme.get("card", "#ffffff")).lower()
+    tint_bg = str(tint).lower()
     border_dark = str(theme.get("border_dark", "#cbd5e1")).lower()
     allowed = (tk.Frame, tk.Label, tk.Checkbutton, tk.Button, tk.Entry)
     stack = [widget]
@@ -83,6 +89,13 @@ def _tint_subtree(widget, tint, border, theme):
         cur = stack.pop()
         if isinstance(cur, (tk.Canvas, tk.Text)):
             continue
+        if cur is not widget and isinstance(cur, tk.Frame):
+            try:
+                frame_bg = str(cur.cget("bg") or "").lower()
+                if frame_bg and frame_bg not in (card_bg, tint_bg):
+                    continue
+            except tk.TclError:
+                pass
         if isinstance(cur, allowed):
             for opt in ("bg", "activebackground", "selectcolor"):
                 try:
@@ -243,6 +256,7 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
     app.wizard_more_menu.add_command(
         label="⚙ 高级选项（站点名 / 输出目录）",
         command=lambda: app._wizard_toggle_advanced())
+    assert app.wizard_more_menu.index(tk.END) == _WIZARD_MORE_ADV_ENTRY
 
     app.wizard_workdir_var = tk.StringVar(value="")
     app.wizard_workdir_label = tk.Label(
@@ -379,7 +393,7 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
     _attach_tooltip(
         app.wizard_db_combo,
         "副本库（如 *_verify / *_test / *_sandbox）不存在时会自动建含现有数据的副本；\n"
-        "主库在下拉中置顶且默认只读，确需写入主库时请勾选下方「允许写入主库」并逐字确认。",
+        "主库在下拉中置顶；写入主库需勾选下方『允许写入主库』并逐字输入库名确认。",
     )
     app.btn_wizard_check_db = tk.Button(
         row2, text="检查", command=app._wizard_check_db,
@@ -489,14 +503,14 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
         app.wizard_prod_grant_bar,
         text="✕ 撤销授权",
         command=app._wizard_revoke_prod_grant,
-        bg=theme["card"],
+        bg=theme.get("warning_soft", "#fef3c7"),
         fg=theme["text"],
         relief=tk.FLAT,
         padx=8,
         pady=2,
         cursor="hand2",
         font=("Microsoft YaHei UI", 9),
-        activebackground=theme.get("card_hover", "#f1f5f9"),
+        activebackground=theme.get("warning_soft", "#fef3c7"),
     )
     app.btn_wizard_revoke_grant.pack(side=tk.RIGHT)
 
@@ -609,7 +623,6 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
         padx=10, pady=6, highlightthickness=1,
         highlightbackground=theme.get("warning", "#d97706"),
     )
-    app.wizard_run_hint_bar = app.wizard_health_bar
     tk.Label(
         app.wizard_health_bar,
         text="⚠ 本项目尚未试运行通过：本次将直接写入目标库。建议先勾选「试运行」。",
