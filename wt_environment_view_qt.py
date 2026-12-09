@@ -326,13 +326,18 @@ class _EnvironmentCanvasWidget(QWidget):
             event.accept()
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802 - Qt API
+        pos = event.position()
         if self._dialog._drag is not None:
-            pos = event.position()
             dx = pos.x() - self._dialog._drag[0]
             dy = pos.y() - self._dialog._drag[1]
             self._dialog._drag = (pos.x(), pos.y())
             self._dialog._pan_by(dx, dy)
             event.accept()
+        self._dialog._update_cursor_readout(pos.x(), pos.y())
+
+    def leaveEvent(self, event) -> None:  # noqa: N802 - Qt API
+        super().leaveEvent(event)
+        self._dialog._clear_cursor_readout()
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802 - Qt API
         if self._dialog._drag is not None:
@@ -383,6 +388,7 @@ class EnvironmentMapDialogQt(QDialog):
         self._checkboxes: dict[str, QCheckBox] = {}
         self._element_combo: Optional[QComboBox] = None
         self._status_label: Optional[QLabel] = None
+        self._cursor_label: Optional[QLabel] = None
         self._unknown_text: Optional[QPlainTextEdit] = None
         self.canvas: Optional[_EnvironmentCanvasWidget] = None
 
@@ -464,7 +470,7 @@ class EnvironmentMapDialogQt(QDialog):
                 border-radius: 4px;
                 padding: 4px;
             }}
-            QLabel#statusHint {{
+            QLabel#statusHint, QLabel#cursorHint {{
                 color: {_wev.COLOR_MUTED};
                 font-size: 11px;
             }}
@@ -488,6 +494,10 @@ class EnvironmentMapDialogQt(QDialog):
             self._checkboxes[key] = cb
             bar_layout.addWidget(cb)
         bar_layout.addStretch(1)
+
+        self._cursor_label = QLabel("经纬度：—", bar_widget)
+        self._cursor_label.setObjectName("cursorHint")
+        bar_layout.addWidget(self._cursor_label)
 
         btn_fit_all = QPushButton("全图", bar_widget)
         btn_fit_all.setToolTip("缩放至全部元素（含候选分幅）")
@@ -566,6 +576,7 @@ class EnvironmentMapDialogQt(QDialog):
         if focus is not None:
             self._focus = focus
         self._user_view = False
+        self._clear_cursor_readout()
         self._refresh_elements(reset_selection=True)
         self._sync_unknowns()
         self._fit_default_view()
@@ -673,6 +684,18 @@ class EnvironmentMapDialogQt(QDialog):
     def _set_status(self, text: str) -> None:
         if self._status_label is not None:
             self._status_label.setText(text)
+
+    def _clear_cursor_readout(self) -> None:
+        if self._cursor_label is not None:
+            self._cursor_label.setText("经纬度：—")
+
+    def _update_cursor_readout(self, screen_x: float, screen_y: float) -> None:
+        if self._cursor_label is None:
+            return
+        mx, my = self._to_model(screen_x, screen_y)
+        lonlat = _wev.model_to_lonlat(self.model, mx, my)
+        text = _wev.format_lonlat(lonlat)
+        self._cursor_label.setText(text if lonlat is None else f"经纬度：{text}")
 
     def _find_element(self, element_id: str) -> Optional[dict]:
         for elem in self._elements:

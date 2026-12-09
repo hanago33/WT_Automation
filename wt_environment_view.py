@@ -160,6 +160,42 @@ def _projection_params(epsg: int) -> Optional[tuple]:
         return None
 
 
+def model_to_lonlat(model: Any, x_m: Any, y_m: Any) -> Optional[dict]:
+    """把本地米坐标（以计算域中心为原点）等距圆柱近似反算为 WGS84 经纬度。"""
+    if not isinstance(model, dict):
+        return None
+    x_num, y_num = _num(x_m), _num(y_m)
+    if x_num is None or y_num is None:
+        return None
+    frame = model.get("frame")
+    if not isinstance(frame, dict):
+        return None
+    center = frame.get("center")
+    if not isinstance(center, dict):
+        return None
+    lon0, lat0 = _num(center.get("lon")), _num(center.get("lat"))
+    if lon0 is None or lat0 is None:
+        return None
+    cos_lat = math.cos(math.radians(lat0))
+    if abs(cos_lat) < 1e-9:
+        return None
+    lat = lat0 + y_num / M_PER_DEG_LAT
+    lon = lon0 + x_num / (M_PER_DEG_LON * cos_lat)
+    if not (math.isfinite(lon) and math.isfinite(lat)):
+        return None
+    return {"lon": float(lon), "lat": float(lat)}
+
+
+def format_lonlat(lonlat: Any) -> str:
+    """格式化鼠标位置经纬度（前缀「约」表明等距圆柱近似）。"""
+    if not isinstance(lonlat, dict):
+        return "经纬度未知"
+    lon, lat = _num(lonlat.get("lon")), _num(lonlat.get("lat"))
+    if lon is None or lat is None:
+        return "经纬度未知"
+    return "约 经度 {:.5f}°，纬度 {:.5f}°".format(lon, lat)
+
+
 def _bounds_corners(bounds: Any) -> Optional[list]:
     if not isinstance(bounds, dict):
         return None
@@ -635,6 +671,7 @@ class EnvironmentMapDialog:
         self._fit_pending = False
         self.canvas = None
         self._unknown_text = None
+        self._cursor_var = None
         self._vars: dict = {}
         self._build_ui()
         self._bind_events()
@@ -671,6 +708,11 @@ class EnvironmentMapDialog:
                   bg="#1e293b", fg=fg, activebackground=COLOR_BORDER,
                   activeforeground=fg, relief=tk.FLAT, font=font,
                   bd=0).pack(side=tk.RIGHT, padx=(0, 2), pady=4)
+        self._cursor_var = tk.StringVar(master=self.window, value="经纬度：—")
+        tk.Label(
+            bar, textvariable=self._cursor_var, bg=bg, fg=COLOR_MUTED,
+            font=(FONT_FAMILY, 8), anchor="e",
+        ).pack(side=tk.RIGHT, padx=(8, 8), pady=4)
 
         self.canvas = tk.Canvas(self.window, bg=COLOR_BG, highlightthickness=0,
                                 bd=0)
@@ -703,6 +745,8 @@ class EnvironmentMapDialog:
         c.bind("<ButtonRelease-2>", self._on_release)
         c.bind("<Double-Button-1>", self._on_double_click)
         c.bind("<Configure>", self._on_configure)
+        c.bind("<Motion>", self._on_motion)
+        c.bind("<Leave>", self._on_leave)
         self.window.bind("<Escape>", lambda _e: self.destroy())
 
     # ── 公开 API ────────────────────────────────────────────────────────
@@ -721,6 +765,7 @@ class EnvironmentMapDialog:
     def update_model(self, model) -> None:
         self.model = _coerce_model(model)
         self._user_view = False
+        self._clear_cursor_readout()
         self._sync_unknowns()
         self._maybe_fit(force=True)
 
@@ -735,7 +780,8 @@ class EnvironmentMapDialog:
             for sequence in ("<MouseWheel>", "<Configure>", "<ButtonPress-1>",
                              "<B1-Motion>", "<ButtonRelease-1>",
                              "<ButtonPress-2>", "<B2-Motion>",
-                             "<ButtonRelease-2>", "<Double-Button-1>"):
+                             "<ButtonRelease-2>", "<Double-Button-1>",
+                             "<Motion>", "<Leave>"):
                 try:
                     self.canvas.unbind(sequence)
                 except Exception:  # noqa: BLE001
@@ -830,6 +876,24 @@ class EnvironmentMapDialog:
 
     def _on_double_click(self, _event) -> None:
         self._reset_view_pushed()
+
+    def _clear_cursor_readout(self) -> None:
+        if self._cursor_var is not None:
+            self._cursor_var.set("经纬度：—")
+
+    def _update_cursor_readout(self, screen_x: float, screen_y: float) -> None:
+        if self._cursor_var is None:
+            return
+        mx, my = self._to_model(screen_x, screen_y)
+        lonlat = model_to_lonlat(self.model, mx, my)
+        text = format_lonlat(lonlat)
+        self._cursor_var.set(text if lonlat is None else "经纬度：{}".format(text))
+
+    def _on_motion(self, event) -> None:
+        self._update_cursor_readout(event.x, event.y)
+
+    def _on_leave(self, _event=None) -> None:
+        self._clear_cursor_readout()
 
     def _on_configure(self, _event) -> None:
         if self._user_view or self.window is None:

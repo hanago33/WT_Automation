@@ -3,6 +3,7 @@
 import os
 import sys
 import unittest
+from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -156,6 +157,42 @@ class EnvironmentViewModelTests(unittest.TestCase):
         self.assertAlmostEqual(by_name["P2"]["x_m"], 964.0, delta=964.0 * 0.02)
         self.assertAlmostEqual(by_name["P2"]["y_m"], 1105.4, delta=1105.4 * 0.02)
 
+    def test_model_to_lonlat_for_geographic_and_projected_models(self):
+        # EPSG:4326 模型：中心 (114.5, 30.5)
+        geo_model = wev.build_environment_view(
+            {"domain_center_x": "114.5", "domain_center_y": "30.5"},
+            {}, points=[], epsg=4326)
+        ll_origin = wev.model_to_lonlat(geo_model, 0.0, 0.0)
+        self.assertIsNotNone(ll_origin)
+        self.assertAlmostEqual(ll_origin["lon"], 114.5, places=6)
+        self.assertAlmostEqual(ll_origin["lat"], 30.5, places=6)
+        ll_offset = wev.model_to_lonlat(geo_model, 9600.0, 11054.0)
+        self.assertIsNotNone(ll_offset)
+        self.assertAlmostEqual(ll_offset["lat"], 30.6, delta=1e-4)
+        self.assertGreater(ll_offset["lon"], 114.5)
+
+        # 投影模型 (EPSG:32650)：反算应接近 center_wgs84
+        proj_model = wev.build_environment_view(_summary(), {}, points=[], epsg=32650)
+        center = proj_model["frame"]["center"]
+        self.assertIsNotNone(center["lon"])
+        self.assertIsNotNone(center["lat"])
+        ll_proj = wev.model_to_lonlat(proj_model, 1000.0, -1000.0)
+        self.assertIsNotNone(ll_proj)
+        self.assertGreater(ll_proj["lon"], center["lon"])
+        self.assertLess(ll_proj["lat"], center["lat"])
+
+    def test_model_to_lonlat_missing_or_invalid_center_and_format(self):
+        empty_model = wev.build_environment_view({}, {}, points=[], epsg=0)
+        self.assertIsNone(wev.model_to_lonlat(empty_model, 10.0, 20.0))
+        self.assertIsNone(wev.model_to_lonlat(
+            {"frame": {"center": {"lon": 114.0, "lat": 90.0}}}, 10.0, 0.0))
+        self.assertIsNone(wev.model_to_lonlat(
+            {"frame": {"center": {"lon": 114.0, "lat": 30.0}}}, float("nan"), 0.0))
+        self.assertEqual(wev.format_lonlat(None), "经纬度未知")
+        self.assertEqual(
+            wev.format_lonlat({"lon": 114.512344, "lat": 30.512344}),
+            "约 经度 114.51234°，纬度 30.51234°")
+
 
 class EnvironmentViewDialogTests(unittest.TestCase):
 
@@ -185,6 +222,33 @@ class EnvironmentViewDialogTests(unittest.TestCase):
             dialog._redraw()
             root.update_idletasks()
             self.assertFalse(wev._model_has_geometry(model))
+        finally:
+            getattr(dialog, "destroy")()
+
+    def test_cursor_readout_updates_on_motion_and_clears_on_leave(self):
+        from _tk_support import shared_tk_root
+        _tk, root = shared_tk_root()
+        model = wev.build_environment_view(
+            {"domain_center_x": "114.5", "domain_center_y": "30.5",
+             "domain_radius_r": "1000", "domain_outer_radius": "3000"},
+            {}, points=[], epsg=4326)
+        dialog = wev.EnvironmentMapDialog(root, model)
+        try:
+            root.update_idletasks()
+            self.assertEqual(dialog._cursor_var.get(), "经纬度：—")
+            sx, sy = dialog._to_screen(500.0, 500.0)
+            dialog._on_motion(SimpleNamespace(x=sx, y=sy))
+            text = dialog._cursor_var.get()
+            self.assertIn("约", text)
+            self.assertIn("经度", text)
+            self.assertIn("纬度", text)
+            dialog._on_leave()
+            self.assertEqual(dialog._cursor_var.get(), "经纬度：—")
+            dialog._on_motion(SimpleNamespace(x=sx, y=sy))
+            dialog.update_model(wev.build_environment_view({}, {}, points=[], epsg=0))
+            self.assertEqual(dialog._cursor_var.get(), "经纬度：—")
+            dialog._on_motion(SimpleNamespace(x=10, y=10))
+            self.assertEqual(dialog._cursor_var.get(), "经纬度未知")
         finally:
             getattr(dialog, "destroy")()
 

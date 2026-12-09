@@ -182,6 +182,21 @@ class TestMixedTypeSelector(unittest.TestCase):
         selector.refresh.assert_called_once_with()
         self.assertIsNone(selector._render_after_id)
 
+    def test_show_notes_toggle_controls_contract_label(self):
+        def _contract_labels(widget):
+            found = []
+            for child in widget.winfo_children():
+                if child.winfo_class() == "Label" and "写者契约" in str(child.cget("text")):
+                    found.append(child)
+                found.extend(_contract_labels(child))
+            return found
+
+        shown = self._make()
+        self.assertEqual(len(_contract_labels(shown)), 1)
+
+        hidden = self._make(show_notes=False)
+        self.assertEqual(_contract_labels(hidden), [])
+
 
 if __name__ == "__main__":
     unittest.main()

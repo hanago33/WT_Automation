@@ -8732,6 +8732,7 @@ class LauncherApp:
             drawing_default_type_getter=lambda: (
                 str((getattr(self, "project_params", {}) or {}).get(
                     "synthesisDrawingType") or "").strip()),
+            show_notes=self._ui_notes_on(),
         )
         mixed_editor.pack(fill=tk.BOTH, expand=True)
         mixed_refresh_hook["fn"] = mixed_editor.refresh
@@ -8804,7 +8805,7 @@ class LauncherApp:
             wraplength=wt_dpi.scale(860),
         ).pack(fill=tk.X, pady=(8, 14))
         tk.Button(
-            detail_wrap, text="打开详细设置…",
+            detail_wrap, text="再次打开详细设置…",
             command=lambda: self._wizard_open_advanced_settings(
                 work_dir, summary, dict(getattr(self, "project_params", {}) or {}),
                 _refresh_advanced_hint),
@@ -8821,6 +8822,29 @@ class LauncherApp:
         )
         if detail_note is not None:
             detail_note.pack(fill=tk.X, pady=(10, 0))
+
+        # 切换到「🛠 详细设置」页签时直接弹出设置窗口；after_idle 再核一次当前页签，
+        # 避免用户快速切走仍弹出。
+        def _maybe_open_detailed_from_tab():
+            try:
+                if not dialog.winfo_exists():
+                    return
+                if notebook.index(notebook.select()) != notebook.index(tab_detailed):
+                    return
+            except Exception:  # noqa: BLE001
+                return
+            self._wizard_open_advanced_settings(
+                work_dir, summary, dict(getattr(self, "project_params", {}) or {}),
+                _refresh_advanced_hint)
+
+        def _on_preview_tab_changed(_event=None):
+            try:
+                if notebook.index(notebook.select()) == notebook.index(tab_detailed):
+                    dialog.after_idle(_maybe_open_detailed_from_tab)
+            except Exception:  # noqa: BLE001
+                pass
+
+        notebook.bind("<<NotebookTabChanged>>", _on_preview_tab_changed)
 
         actions = tk.Frame(dialog, bg=theme["bg"], padx=16, pady=10)
         actions.pack(fill=tk.X)
@@ -9105,6 +9129,20 @@ class LauncherApp:
         界面级粗校验（挡明显手误），真正的枚举/键集合/业务判据仍归写者
         （mup_cfd_import / mup_synthesis_import）。
         """
+        existing = getattr(self, "_wizard_advanced_dialog", None)
+        if existing is not None:
+            try:
+                exists = bool(existing.winfo_exists())
+            except Exception:  # noqa: BLE001
+                exists = False
+            if exists:
+                try:
+                    existing.lift()
+                    existing.focus_force()
+                except Exception:  # noqa: BLE001
+                    pass
+                return existing
+
         theme = self.theme
         summary = summary or {}
         current = dict(params or {})
@@ -9166,6 +9204,7 @@ class LauncherApp:
             current.get("cfdDirections") or "", reference_directions)
 
         dialog = tk.Toplevel(self.root)
+        self._wizard_advanced_dialog = dialog
         dialog.title("详细设置 — CFD / 综合 / 极风")
         dialog.transient(self.root)
         try:
@@ -9921,6 +9960,7 @@ class LauncherApp:
             dialog.grab_set()
         except Exception:  # noqa: BLE001 —— 非模态也可用
             pass
+        return dialog
 
     def _reconcile_saved_vault_auto_state(self):
         """profile 装载完成后，核定已恢复的 targetVault 是否属于当前库的自动配对值。"""
