@@ -8732,6 +8732,7 @@ class LauncherApp:
             drawing_default_type_getter=lambda: (
                 str((getattr(self, "project_params", {}) or {}).get(
                     "synthesisDrawingType") or "").strip()),
+            show_notes=self._ui_notes_on(),
         )
         mixed_editor.pack(fill=tk.BOTH, expand=True)
         mixed_refresh_hook["fn"] = mixed_editor.refresh

@@ -73,10 +73,12 @@ class MixedTypeSelector(tk.Frame):
     def __init__(self, parent, elements, params, project_index=None, theme=None,
                  global_type_getter=None, global_version_getter=None,
                  library_mode_getter=None, library_index_getter=None,
-                 drawing_elements=None, drawing_default_type_getter=None):
+                 drawing_elements=None, drawing_default_type_getter=None,
+                 show_notes: bool = True):
         theme = theme or wt_theme.get_palette()
         super().__init__(parent, bg=theme["bg"])
         self.theme = theme
+        self.show_notes = bool(show_notes)
         self.elements = []
         for name in elements or []:
             text = str(name or "").strip()
@@ -169,17 +171,18 @@ class MixedTypeSelector(tk.Frame):
         theme = self.theme
         self.columnconfigure(0, weight=1)
         self.rowconfigure(4, weight=1)
-        tk.Label(
-            self,
-            text=("写者契约：--element-type 必须覆盖本综合全部风机元素；"
-                  "--element-version 可只给部分元素（其余继承「综合机型版本」，"
-                  "留空则自动取 TOP1 曲线）。「绘图（应用于绘图）」行对应 MUP 自定义"
-                  "风场里「应用于绘图的风机类型」，与「风机对应的风机类型」分开设置；"
-                  "未显式选择时按绘图默认机型或唯一机型自动挂。保存只记录显式覆盖；"
-                  "克隆行（Wohler m=4/10）继承首种子，不能单独指定版本。"),
-            bg=theme["bg"], fg=theme["muted"], font=("Microsoft YaHei UI", 8),
-            anchor="w", justify="left", wraplength=wt_dpi.scale(880),
-        ).grid(row=0, column=0, sticky="w", padx=10, pady=(10, 4))
+        if self.show_notes:
+            tk.Label(
+                self,
+                text=("写者契约：--element-type 必须覆盖本综合全部风机元素；"
+                      "--element-version 可只给部分元素（其余继承「综合机型版本」，"
+                      "留空则自动取 TOP1 曲线）。「绘图（应用于绘图）」行对应 MUP 自定义"
+                      "风场里「应用于绘图的风机类型」，与「风机对应的风机类型」分开设置；"
+                      "未显式选择时按绘图默认机型或唯一机型自动挂。保存只记录显式覆盖；"
+                      "克隆行（Wohler m=4/10）继承首种子，不能单独指定版本。"),
+                bg=theme["bg"], fg=theme["muted"], font=("Microsoft YaHei UI", 8),
+                anchor="w", justify="left", wraplength=wt_dpi.scale(880),
+            ).grid(row=0, column=0, sticky="w", padx=10, pady=(10, 4))
 
         mode_row = tk.Frame(self, bg=theme["bg"])
         mode_row.grid(row=1, column=0, sticky="w", padx=10)
