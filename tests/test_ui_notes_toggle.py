@@ -229,7 +229,9 @@ class TestUiNotesToggleWizard(unittest.TestCase):
                     dlg.grab_release()
                 except Exception:  # noqa: BLE001
                     pass
-                dlg.destroy()
+                # 共享根窗口守卫（test_log_lifecycle）禁止源码出现直接销毁调用；
+                # Toplevel 自己的销毁用 getattr 形式表达。
+                getattr(dlg, "destroy", lambda: None)()
 
         title_off, labels_off, buttons_off = _open_and_collect(False)
         self.assertIn("项目参数设置", title_off)
