@@ -25,6 +25,19 @@ class TestProjectTreeQt(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.app = _qt_theme.ensure_qapplication()
 
+    def _drain_widget(self, widget, timeout_s: float = 3.0) -> None:
+        import time
+        deadline = time.monotonic() + timeout_s
+        while (
+            widget._loading
+            or widget._validating
+            or widget._pending_detail_tokens
+            or not widget._q.empty()
+        ) and time.monotonic() < deadline:
+            self.app.processEvents()
+            time.sleep(0.01)
+        self.app.processEvents()
+
     def test_tree_populate_health_detail_and_handoff(self) -> None:
         sent_calls = []
         exported = []
@@ -57,9 +70,13 @@ class TestProjectTreeQt(unittest.TestCase):
         self.assertEqual(widget._kpi_sites["value"].text(), "1 个")
         self.assertEqual(widget._kpi_cases["value"].text(), "1 个")
 
-        # 选中工况节点 -> 验证环境资料/元素/CFD/综合状态联动展示与发算跳转
+        # 站点子节点懒加载：初始折叠时不预创建 Case 子节点，展开时再分批创建
         s_root = widget._tree.topLevelItem(1)
         site_it = s_root.child(0)
+        self.assertEqual(site_it.childCount(), 0)
+        site_it.setExpanded(True)
+        self.app.processEvents()
+        self.assertEqual(site_it.childCount(), 1)
         case_it = site_it.child(0)
 
         fake_health = {
@@ -76,6 +93,7 @@ class TestProjectTreeQt(unittest.TestCase):
         }
         with patch("wt_project_tree_qt.fetch_case_health_detail", return_value=fake_health):
             widget._tree.setCurrentItem(case_it)
+            self._drain_widget(widget)
         self.assertIn("全部完成 (8/8)", widget._cfd_badge.text())
         self.assertIn("计算中/排队 (2/4)", widget._wra_badge.text())
         self.assertEqual(widget._detail_list.count(), 3)
@@ -87,7 +105,60 @@ class TestProjectTreeQt(unittest.TestCase):
         widget._btn_go_export.click()
         self.assertEqual(exported, [True])
 
+    def test_async_case_selection_discards_stale_result(self) -> None:
+        import threading
+
+        widget = _pqt.ProjectTreeWidget(db_getter=lambda: "MUPLocalDb_verify")
+        self.addCleanup(widget.close)
+        widget.apply_loaded_tree({
+            "projects": [],
+            "sites": [
+                {
+                    "id": "s1",
+                    "name": "SiteAlpha",
+                    "cases": [
+                        {"id": "c1", "name": "Case_Slow"},
+                        {"id": "c2", "name": "Case_Fast"},
+                    ],
+                }
+            ],
+            "orphan_cases": [],
+        }, "MUPLocalDb_verify")
+        site_it = widget._tree.topLevelItem(0).child(0)
+        site_it.setExpanded(True)
+        self.app.processEvents()
+        case1 = site_it.child(0)
+        case2 = site_it.child(1)
+
+        gate_c1 = threading.Event()
+
+        def fake_detail(db, sname, cid, cname):
+            if cid == "c1":
+                gate_c1.wait(timeout=3.0)
+                return {
+                    "case_id": "c1", "case_name": "Case_Slow",
+                    "compute": {"ok": True, "cfd": {"objects": 1, "counts": {"done": 0}, "status": "none"},
+                                "synthesis": {"objects": 1, "counts": {"done": 0}, "status": "none"}},
+                    "environments": [], "elements": {},
+                }
+            return {
+                "case_id": "c2", "case_name": "Case_Fast",
+                "compute": {"ok": True, "cfd": {"objects": 5, "counts": {"done": 5}, "status": "done"},
+                            "synthesis": {"objects": 2, "counts": {"done": 2}, "status": "done"}},
+                "environments": [], "elements": {},
+            }
+
+        with patch("wt_project_tree_qt.fetch_case_health_detail", side_effect=fake_detail):
+            widget._tree.setCurrentItem(case1)
+            widget._tree.setCurrentItem(case2)
+            gate_c1.set()
+            self._drain_widget(widget)
+        self.assertIn("全部完成 (5/5)", widget._cfd_badge.text())
+        self.assertIn("全部完成 (2/2)", widget._wra_badge.text())
+
     def test_search_filters_tree_items(self) -> None:
+        import time
+
         widget = _pqt.ProjectTreeWidget(db_getter=lambda: "MUPLocalDb_verify")
         self.addCleanup(widget.close)
         widget.apply_loaded_tree({
@@ -99,14 +170,24 @@ class TestProjectTreeQt(unittest.TestCase):
             "orphan_cases": [],
         })
         widget._search_edit.setText("South")
+        self.assertTrue(widget._search_timer.isActive())
+        deadline = time.monotonic() + 1.5
+        while widget._search_timer.isActive() and time.monotonic() < deadline:
+            self.app.processEvents()
+            time.sleep(0.02)
+        self.app.processEvents()
         s_root = widget._tree.topLevelItem(0)
         self.assertEqual(s_root.childCount(), 1)
         self.assertIn("SouthWind", s_root.child(0).text(0))
 
     def test_standalone_project_tree_dialog_launches_send_and_export(self) -> None:
-        dlg = _pqt.ProjectTreeDialogQt(None, default_db="MUPLocalDb_verify", auto_refresh=False)
+        dlg = _pqt.ProjectTreeDialogQt(
+            None, default_db="MUPLocalDb_verify", default_vault="D:\\VaultA", auto_refresh=False
+        )
         self.addCleanup(dlg.close)
-        self.assertEqual(dlg._db_combo.currentText(), "MUPLocalDb_verify")
+        self.assertFalse(hasattr(dlg, "_db_combo"))
+        self.assertIn("MUPLocalDb_verify", dlg._context_lbl.text())
+        self.assertIn("D:\\VaultA", dlg._context_lbl.text())
         with patch("wt_batch_import_qt.open_send_compute_qt") as m_send:
             dlg._on_open_send("wra", "CaseAlpha")
             m_send.assert_called_once()

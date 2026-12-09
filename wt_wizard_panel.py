@@ -335,8 +335,14 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
         row2, text="目标库：", bg=theme["card"], fg=theme["text"],
         font=("Microsoft YaHei UI", 10, "bold"),
     ).pack(side=tk.LEFT)
-    app.wizard_db_var = tk.StringVar(value="")
-    app.wizard_db_var.trace_add("write", app._wizard_db_text_changed)
+    shared_db_var = getattr(app, "target_db_var", None)
+    if shared_db_var is not None:
+        app.wizard_db_var = shared_db_var
+    elif not hasattr(app, "wizard_db_var") or app.wizard_db_var is None:
+        app.wizard_db_var = tk.StringVar(value="")
+    if getattr(app, "_wizard_db_traced_var", None) is not app.wizard_db_var:
+        app.wizard_db_var.trace_add("write", app._wizard_db_text_changed)
+        app._wizard_db_traced_var = app.wizard_db_var
     app.wizard_db_combo = ttk.Combobox(
         row2, textvariable=app.wizard_db_var, width=42,
         font=("Microsoft YaHei UI", 10),
@@ -375,8 +381,14 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
         row2b, text="目标 vault：", bg=theme["card"], fg=theme["text"],
         font=("Microsoft YaHei UI", 10, "bold"),
     ).pack(side=tk.LEFT)
-    app.wizard_vault_var = tk.StringVar(value="")
-    app.wizard_vault_var.trace_add("write", app._wizard_vault_text_changed)
+    shared_vault_var = getattr(app, "target_vault_var", None)
+    if shared_vault_var is not None:
+        app.wizard_vault_var = shared_vault_var
+    elif not hasattr(app, "wizard_vault_var") or app.wizard_vault_var is None:
+        app.wizard_vault_var = tk.StringVar(value="")
+    if getattr(app, "_wizard_vault_traced_var", None) is not app.wizard_vault_var:
+        app.wizard_vault_var.trace_add("write", app._wizard_vault_text_changed)
+        app._wizard_vault_traced_var = app.wizard_vault_var
     app.wizard_vault_combo = ttk.Combobox(
         row2b, textvariable=app.wizard_vault_var, width=58,
         font=("Microsoft YaHei UI", 10),

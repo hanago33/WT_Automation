@@ -791,52 +791,31 @@ class BatchWorkbenchQtTests(unittest.TestCase):
             m_q.assert_not_called()
         self.assertTrue(dlg._closing)
 
-    def test_check_db_does_not_block_and_discards_stale(self):
-        gate1 = threading.Event()
-        gate2 = threading.Event()
-        gates = [gate1, gate2]
-        messages = ["库可用_1", "STALE_RESULT"]
-        calls = []
-
-        def _fake_checker(db, allow):
-            idx = len(calls)
-            calls.append((db, allow))
-            gates[idx].wait(timeout=5.0)
-            return {"state": "usable", "message": messages[idx]}
-
+    def test_context_card_readonly_and_write_mode_controls(self):
         dlg = bqt.BatchToolsWorkbenchQt(
             None,
             default_db="DB_ONE",
-            db_checker=_fake_checker,
+            default_vault=r"D:\vault_x",
         )
         try:
-            dlg._check_db()
-            self.assertEqual(dlg._db_status_lbl.text(), "检查中…")
-            self.assertFalse(dlg._btn_chk.isEnabled())
+            self.assertFalse(hasattr(dlg, "_db_combo"))
+            self.assertFalse(hasattr(dlg, "_vault_combo"))
+            self.assertFalse(hasattr(dlg, "_btn_chk"))
+            self.assertFalse(hasattr(dlg, "_apply_cb"))
+            self.assertIn("DB_ONE", dlg._context_lbl.text())
+            self.assertIn(r"D:\vault_x", dlg._context_lbl.text())
+            self.assertIs(dlg._write_mode_combo.currentData(), True)
+            self.assertTrue(dlg._allow_prod_cb.isEnabled())
+            self.assertEqual(dlg._allow_prod_cb.styleSheet(), "")
 
-            gate1.set()
-            deadline = time.monotonic() + 5.0
-            while dlg._db_check_q.empty() and time.monotonic() < deadline:
-                time.sleep(0.01)
-            dlg._drain_db_check()
-            self.assertEqual(dlg._db_status_lbl.text(), "库可用_1")
-            self.assertTrue(dlg._btn_chk.isEnabled())
+            dlg._write_mode_combo.setCurrentIndex(0)
+            self.assertIs(dlg._write_mode_combo.currentData(), False)
+            self.assertFalse(dlg._allow_prod_cb.isEnabled())
 
-            # 第二次检查期间修改目标库名，旧结果应被丢弃
-            dlg._check_db()
-            self.assertEqual(dlg._db_status_lbl.text(), "检查中…")
-            dlg._db_combo.setCurrentText("DB_TWO")
-            gate2.set()
-            deadline = time.monotonic() + 5.0
-            while dlg._db_check_q.empty() and time.monotonic() < deadline:
-                time.sleep(0.01)
-            dlg._drain_db_check()
-            self.assertTrue(dlg._btn_chk.isEnabled())
-            self.assertNotEqual(dlg._db_status_lbl.text(), "STALE_RESULT")
-            self.assertIn(dlg._db_status_lbl.text(), ("检查中…", "未检查"))
+            dlg._write_mode_combo.setCurrentIndex(1)
+            self.assertIs(dlg._write_mode_combo.currentData(), True)
+            self.assertTrue(dlg._allow_prod_cb.isEnabled())
         finally:
-            gate1.set()
-            gate2.set()
             dlg.close()
 
     def test_probe_runs_off_ui_thread(self):
@@ -902,29 +881,19 @@ class BatchWorkbenchQtTests(unittest.TestCase):
         finally:
             dlg.close()
 
-    def test_vault_combo_editable_candidates_and_non_native_dialog(self):
+    def test_out_dir_picker_uses_non_native_dialog(self):
         dlg = bqt.BatchToolsWorkbenchQt(
             None,
             default_db="MUPLocalDb_verify",
-            vault_candidates=[r"D:\vault_a", r"D:\vault_b"],
-            vault_suggester=lambda db: "ftp://svc@10.0.0.1:21" if db == "PROD_DB" else "",
+            default_vault=r"D:\vault_a",
         )
         try:
-            self.assertTrue(hasattr(dlg, "_vault_combo"))
-            self.assertTrue(dlg._vault_combo.isEditable())
-            self.assertEqual(dlg._vault_combo.currentText(), "")
-            items = [dlg._vault_combo.itemText(i) for i in range(dlg._vault_combo.count())]
-            self.assertEqual(items, [r"D:\vault_a", r"D:\vault_b"])
-
-            dlg._db_combo.setCurrentText("PROD_DB")
-            self.assertEqual(dlg._vault_combo.currentText(), "ftp://svc@10.0.0.1:21")
-
             with tempfile.TemporaryDirectory() as tmp:
                 with mock.patch.object(bqt.QFileDialog, "getExistingDirectory", return_value=tmp) as m_dir:
-                    dlg._pick_vault()
+                    dlg._pick_out_dir()
                 m_dir.assert_called_once()
                 self.assertIn(bqt.QFileDialog.Option.DontUseNativeDialog, m_dir.call_args.args)
-                self.assertEqual(dlg._vault_combo.currentText(), tmp)
+                self.assertEqual(dlg._out_edit.text(), tmp)
         finally:
             dlg.close()
 

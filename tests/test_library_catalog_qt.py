@@ -95,6 +95,20 @@ class TestLibraryCatalogQt(unittest.TestCase):
         )
         return weather, geodata, turbines, stats
 
+    def _drain_widget(self, widget, timeout_s: float = 3.0) -> None:
+        import time
+        deadline = time.monotonic() + timeout_s
+        while (
+            widget._loading
+            or widget._orphan_loading
+            or widget._validating
+            or widget._pending_detail_tokens
+            or not widget._q.empty()
+        ) and time.monotonic() < deadline:
+            self.app.processEvents()
+            time.sleep(0.01)
+        self.app.processEvents()
+
     def test_kpi_cards_filters_and_visualizers(self) -> None:
         w, g, t, s = self._sample_snapshot()
         widget = _cqt.LibraryCatalogWidget(
@@ -105,6 +119,12 @@ class TestLibraryCatalogQt(unittest.TestCase):
         self.addCleanup(widget.close)
         widget.resize(1040, 660)
         widget.apply_loaded_snapshot(weather=w, geodata=g, turbines=t, stats=s)
+        self._drain_widget(widget)
+
+        self.assertFalse(hasattr(widget, "_seg_btns"))
+        self.assertIs(widget._kpi_weather["frame"].property("selectedDomain"), True)
+        self.assertIs(widget._kpi_geo["frame"].property("selectedDomain"), False)
+        self.assertEqual(widget._btn_health_check.text(), "🩺 资料库体检")
 
         self.assertEqual(widget._kpi_weather["value"].text(), "2 站")
         self.assertEqual(widget._kpi_geo["value"].text(), "1 条")
@@ -112,6 +132,15 @@ class TestLibraryCatalogQt(unittest.TestCase):
         self.assertEqual(widget._table.rowCount(), 2)
         self.assertEqual(widget._weather_height_table.rowCount(), 1)
         self.assertEqual(widget._ref_list.count(), 1)
+        self.assertTrue(widget._btn_check_ref.isEnabled())
+        self.assertTrue(widget._btn_edit.isEnabled())
+        self.assertTrue(widget._btn_delete.isEnabled())
+
+        # 无选中条目时，单项操作按钮应禁用
+        widget._table.clearSelection()
+        self.assertFalse(widget._btn_check_ref.isEnabled())
+        self.assertFalse(widget._btn_edit.isEnabled())
+        self.assertFalse(widget._btn_delete.isEnabled())
 
         # 隐藏内置样本筛选
         widget._hide_builtin_cb.setChecked(True)
@@ -120,6 +149,8 @@ class TestLibraryCatalogQt(unittest.TestCase):
 
         # 切换地理库 + 预览绘制 + 交互二维地图入口可用
         widget.set_domain(_cqt.DOMAIN_GEODATA)
+        self._drain_widget(widget)
+        self.assertIs(widget._kpi_geo["frame"].property("selectedDomain"), True)
         self.assertEqual(widget._viz_stack.currentIndex(), 1)
         self.assertIn("完全覆盖", widget._geo_preview._status_text)
         self.assertTrue(widget._btn_geo_2d.isEnabled())
@@ -132,6 +163,8 @@ class TestLibraryCatalogQt(unittest.TestCase):
 
         # 切换风机库 + QPainter Power/Ct 曲线渲染 + 鼠标悬浮读数
         widget.set_domain(_cqt.DOMAIN_TURBINE)
+        self._drain_widget(widget)
+        self.assertIs(widget._kpi_turbine["frame"].property("selectedDomain"), True)
         self.assertEqual(widget._viz_stack.currentIndex(), 2)
         self.assertEqual(widget._curve_chart.series_count(), 2)
         pix_curve = widget._curve_chart.grab()
@@ -161,10 +194,100 @@ class TestLibraryCatalogQt(unittest.TestCase):
         self.assertEqual(wb._tabs.count(), 4)
         self.assertTrue(wb._btn_run.isVisibleTo(wb))
 
-        cat_dlg = _cqt.LibraryCatalogDialogQt(None, default_db="MUPLocalDb_verify", auto_refresh=False)
+        cat_dlg = _cqt.LibraryCatalogDialogQt(
+            None, default_db="MUPLocalDb_verify", default_vault="D:\\VaultRoot", auto_refresh=False
+        )
         self.addCleanup(cat_dlg.close)
-        self.assertEqual(cat_dlg._db_combo.currentText(), "MUPLocalDb_verify")
-        self.assertFalse(cat_dlg._apply_cb.isChecked())
+        self.assertFalse(hasattr(cat_dlg, "_db_combo"))
+        self.assertFalse(hasattr(cat_dlg, "_apply_cb"))
+        self.assertIn("MUPLocalDb_verify", cat_dlg._context_lbl.text())
+        self.assertIn("D:\\VaultRoot", cat_dlg._context_lbl.text())
+        self.assertIs(cat_dlg._write_mode_combo.currentData(), False)
+        self.assertFalse(cat_dlg._allow_prod_cb.isEnabled())
+        self.assertEqual(cat_dlg._allow_prod_cb.styleSheet(), "")
+        cat_dlg._write_mode_combo.setCurrentIndex(1)
+        self.assertIs(cat_dlg._write_mode_combo.currentData(), True)
+        self.assertTrue(cat_dlg._allow_prod_cb.isEnabled())
+
+    def test_async_selection_discards_stale_and_search_debounced(self) -> None:
+        import threading
+        import time
+
+        w, g, t, s = self._sample_snapshot()
+        gate_first = threading.Event()
+
+        def fake_detail(db, cid):
+            if cid == "w1":
+                gate_first.wait(timeout=3.0)
+                return {
+                    "id": cid, "name": "Mast_Test_STALE",
+                    "heights": [{"id": "h1", "meter": 100.0, "discriminator": "MTDClimatologyHeight",
+                                 "stability_count": 1, "freq_count": 1, "ti_count": 1,
+                                 "tisd_count": 1, "ts_count": 1, "corrected_ts_count": 0}],
+                    "references": [mlc.ReferenceItem(source_type="wra_config", table="T", record_id="stale", label="STALE_REF", site_name="S")],
+                }
+            return {
+                "id": cid, "name": "Mast_Builtin_FRESH",
+                "heights": [
+                    {"id": "h2", "meter": 80.0, "discriminator": "MTDClimatologyHeight",
+                     "stability_count": 1, "freq_count": 1, "ti_count": 1,
+                     "tisd_count": 0, "ts_count": 0, "corrected_ts_count": 0},
+                    {"id": "h3", "meter": 120.0, "discriminator": "MTDClimatologyHeight",
+                     "stability_count": 1, "freq_count": 1, "ti_count": 1,
+                     "tisd_count": 0, "ts_count": 0, "corrected_ts_count": 0},
+                ],
+                "references": [],
+            }
+
+        backend = self._sample_backend()
+        backend.get_weather_detail = fake_detail
+        widget = _cqt.LibraryCatalogWidget(
+            db_getter=lambda: "MUPLocalDb_verify",
+            catalog_backend=backend,
+        )
+        self.addCleanup(widget.close)
+        widget.apply_loaded_snapshot(weather=w, geodata=g, turbines=t, stats=s)
+        # 快速切换到第 2 行，然后放行第 1 行慢返回
+        widget._table.selectRow(1)
+        gate_first.set()
+        self._drain_widget(widget)
+        self.assertEqual(widget._weather_height_table.rowCount(), 2)
+        self.assertEqual(widget._ref_list.item(0).text(), "✓ 库内无任何引用（自定义条目可安全删除）")
+
+        # 搜索防抖：立即触发 timer 而不阻塞主线程重建
+        widget._search_edit.setText("Builtin")
+        self.assertTrue(widget._search_timer.isActive())
+        deadline = time.monotonic() + 1.5
+        while widget._search_timer.isActive() and time.monotonic() < deadline:
+            self.app.processEvents()
+            time.sleep(0.02)
+        self.app.processEvents()
+        self.assertEqual(widget._table.rowCount(), 1)
+
+    def test_large_catalog_batched_population(self) -> None:
+        import time
+        weather = [
+            mlc.WeatherCatalogEntry(
+                id=f"w{i}", name=f"Mast_{i:03d}", heights=[100.0],
+                has_freq=True, has_ti=True, ref_count=0,
+            )
+            for i in range(450)
+        ]
+        stats = mlc.CatalogStatistics(db="MUPLocalDb_verify", weather_count=450, weather_complete_count=450)
+        widget = _cqt.LibraryCatalogWidget(
+            db_getter=lambda: "MUPLocalDb_verify",
+            catalog_backend=self._sample_backend(),
+        )
+        self.addCleanup(widget.close)
+        widget.apply_loaded_snapshot(weather=weather, geodata=[], turbines=[], stats=stats)
+        deadline = time.monotonic() + 3.0
+        while widget._table.item(449, 0) is None and time.monotonic() < deadline:
+            self.app.processEvents()
+            time.sleep(0.01)
+        self._drain_widget(widget)
+        self.assertEqual(widget._table.rowCount(), 450)
+        self.assertIsNotNone(widget._table.item(449, 0))
+        self.assertEqual(widget._table.item(449, 0).text(), "Mast_449")
 
     def test_refresh_defers_orphan_files_and_health_check_forces_precise(self) -> None:
         import time

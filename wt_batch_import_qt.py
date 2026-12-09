@@ -708,15 +708,14 @@ class BatchToolsWorkbenchQt(QDialog):
         self._vault_suggester = vault_suggester
         self._initial_gis_nature = initial_gis_nature
 
+        self._target_db = str(default_db or "").strip()
+        self._target_vault = str(default_vault or "").strip()
+        self._closing = False
         self._running = False
         self._cancel_event = threading.Event()
         self._event_q: queue.Queue = queue.Queue()
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._drain_events)
-        self._db_check_q: queue.Queue = queue.Queue()
-        self._db_check_timer = QTimer(self)
-        self._db_check_timer.setInterval(100)
-        self._db_check_timer.timeout.connect(self._drain_db_check)
         self._scanning_vault = False
         self._scan_q: queue.Queue = queue.Queue()
         self._scan_timer = QTimer(self)
@@ -755,45 +754,6 @@ class BatchToolsWorkbenchQt(QDialog):
 
         QShortcut(QKeySequence(Qt.Key.Key_Escape), self, activated=self._on_close_clicked)
 
-    def _resolve_vault_candidates(
-        self,
-        default_db: str,
-        default_vault: str,
-        passed_candidates: Optional[list[str]],
-    ) -> list[str]:
-        """收集并去重目标 Vault 下拉候选（同源 wt_wizard_defaults.vault_candidates）。"""
-        raw: list[str] = []
-        if default_vault:
-            raw.append(default_vault)
-        if self._vault_suggester is not None and default_db:
-            try:
-                suggested = str(self._vault_suggester(default_db.strip()) or "").strip()
-                if suggested:
-                    raw.append(suggested)
-            except Exception:  # noqa: BLE001
-                pass
-        if passed_candidates is not None:
-            raw.extend(passed_candidates)
-        else:
-            try:
-                import mup_paths
-                import mup_profiles
-                import wt_wizard_defaults as wdd
-
-                profiles = mup_profiles.effective_profiles()
-                active = mup_profiles.active_profile()
-                prod_root = str(mup_paths.production_vault_root() or "").strip()
-                rows = wdd.vault_candidates(profiles, active, prod_root, "")
-                raw.extend(str((r or {}).get("value") or "").strip() for r in rows)
-            except Exception:  # noqa: BLE001
-                pass
-        seen: list[str] = []
-        for item in raw:
-            text = str(item or "").strip()
-            if text and text not in seen:
-                seen.append(text)
-        return seen
-
     # ── 上下文卡片 ──
     def _build_context_card(
         self,
@@ -809,43 +769,20 @@ class BatchToolsWorkbenchQt(QDialog):
         lay.setSpacing(8)
 
         row1 = QHBoxLayout()
-        row1.setSpacing(8)
-        lbl_db = QLabel("目标库：", card)
-        lbl_db.setProperty("role", "fieldLabel")
-        row1.addWidget(lbl_db)
+        row1.setSpacing(10)
+        vault_disp = self._target_vault or "（未设置）"
+        self._context_lbl = QLabel(
+            f"目标库：{self._target_db or '（未设置）'}　Vault：{vault_disp}",
+            card,
+        )
+        self._context_lbl.setProperty("role", "fieldLabel")
+        self._context_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        row1.addWidget(self._context_lbl)
 
-        self._db_combo = QComboBox(card)
-        self._db_combo.setEditable(True)
-        self._db_combo.setMinimumWidth(260)
-        seen = []
-        for item in [default_db, *candidates]:
-            t = str(item or "").strip()
-            if t and t not in seen:
-                seen.append(t)
-        self._db_combo.addItems(seen)
-        if default_db:
-            self._db_combo.setCurrentText(default_db)
-        self._db_combo.currentTextChanged.connect(self._on_db_changed)
-        row1.addWidget(self._db_combo)
-
-        btn_chk = QPushButton("检查库", card)
-        btn_chk.clicked.connect(self._check_db)
-        self._btn_chk = btn_chk
-        row1.addWidget(btn_chk)
-
-        self._db_status_lbl = QLabel("未检查", card)
-        self._db_status_lbl.setProperty("role", "muted")
-        row1.addWidget(self._db_status_lbl)
+        ctx_hint = QLabel("（沿用「分步与批量」顶部设置）", card)
+        ctx_hint.setProperty("role", "muted")
+        row1.addWidget(ctx_hint)
         row1.addStretch(1)
-
-        self._allow_prod_cb = QCheckBox("允许写入主库", card)
-        self._allow_prod_cb.setStyleSheet("color: #dc2626; font-weight: 700;")
-        row1.addWidget(self._allow_prod_cb)
-
-        self._apply_cb = QCheckBox("真正写库 (Apply)", card)
-        self._apply_cb.setChecked(True)
-        self._apply_cb.setToolTip("取消勾选则为试运行：仅校验并生成 plan.json/sql，不写数据库和 Vault。")
-        row1.addWidget(self._apply_cb)
 
         lbl_pol = QLabel("同名处置：", card)
         lbl_pol.setProperty("role", "fieldLabel")
@@ -859,28 +796,19 @@ class BatchToolsWorkbenchQt(QDialog):
 
         row2 = QHBoxLayout()
         row2.setSpacing(8)
-        lbl_v = QLabel("目标 Vault：", card)
-        lbl_v.setProperty("role", "fieldLabel")
-        row2.addWidget(lbl_v)
-        self._vault_combo = QComboBox(card)
-        self._vault_combo.setEditable(True)
-        self._vault_combo.setMinimumWidth(260)
-        if self._vault_combo.lineEdit() is not None:
-            self._vault_combo.lineEdit().setPlaceholderText(
-                "地形/气象/导出共用 Vault（本地路径或 ftp://…）")
-        vault_items = self._resolve_vault_candidates(
-            default_db, default_vault, vault_candidates)
-        if vault_items:
-            self._vault_combo.addItems(vault_items)
-        if default_vault:
-            self._vault_combo.setCurrentText(default_vault)
-        else:
-            self._vault_combo.setCurrentIndex(-1)
-            self._vault_combo.clearEditText()
-        row2.addWidget(self._vault_combo, 1)
-        btn_v = QPushButton("浏览…", card)
-        btn_v.clicked.connect(self._pick_vault)
-        row2.addWidget(btn_v)
+        lbl_mode = QLabel("执行模式：", card)
+        lbl_mode.setProperty("role", "fieldLabel")
+        row2.addWidget(lbl_mode)
+        self._write_mode_combo = QComboBox(card)
+        self._write_mode_combo.addItem("仅试运行（生成计划与 rollback.sql，不写库）", False)
+        self._write_mode_combo.addItem("真正写库（Apply）", True)
+        self._write_mode_combo.setCurrentIndex(1)
+        self._write_mode_combo.currentIndexChanged.connect(self._sync_write_mode_controls)
+        row2.addWidget(self._write_mode_combo)
+
+        self._allow_prod_cb = QCheckBox("允许写入主库", card)
+        self._allow_prod_cb.setToolTip("生产主库的额外安全门；勾选后仍需逐字输入库名确认")
+        row2.addWidget(self._allow_prod_cb)
 
         lbl_out = QLabel("产物目录：", card)
         lbl_out.setProperty("role", "fieldLabel")
@@ -892,81 +820,20 @@ class BatchToolsWorkbenchQt(QDialog):
         btn_o.clicked.connect(self._pick_out_dir)
         row2.addWidget(btn_o)
         lay.addLayout(row2)
+        self._sync_write_mode_controls()
         return card
 
-    def _on_db_changed(self, text: str) -> None:
-        self._db_status_lbl.setText("未检查")
-        if self._vault_suggester is not None:
-            try:
-                suggested = str(self._vault_suggester(text.strip()) or "").strip()
-                if suggested:
-                    if self._vault_combo.findText(suggested) == -1:
-                        self._vault_combo.addItem(suggested)
-                    if not self._vault_combo.currentText().strip():
-                        self._vault_combo.setCurrentText(suggested)
-            except Exception:  # noqa: BLE001
-                pass
-
-    def _check_db(self) -> None:
-        db = self._db_combo.currentText().strip()
-        if not db:
-            self._db_status_lbl.setText("请先填写库名")
-            return
-        if self._db_checker is None:
-            self._db_status_lbl.setText("当前环境未注入库检查器")
-            return
-        allow = bool(self._allow_prod_cb.isChecked())
-        self._btn_chk.setEnabled(False)
-        self._db_status_lbl.setText("检查中…")
-
-        def _worker():
-            try:
-                health = self._db_checker(db, allow)
-                self._db_check_q.put((db, health, ""))
-            except Exception as exc:  # noqa: BLE001
-                self._db_check_q.put((db, None, str(exc)))
-
-        threading.Thread(target=_worker, daemon=True).start()
-        self._db_check_timer.start()
-
-    def _drain_db_check(self) -> None:
-        try:
-            db, health, err = self._db_check_q.get_nowait()
-        except queue.Empty:
-            return
-        self._db_check_timer.stop()
-        self._btn_chk.setEnabled(True)
-        if db != self._db_combo.currentText().strip():
-            # 过期结果（用户已改库名）：丢弃，不写状态
-            return
-        if err:
-            self._db_status_lbl.setText("检查失败：{}".format(err))
-            return
-        msg = str((health or {}).get("message") or (health or {}).get("state") or "未知")
-        self._db_status_lbl.setText(msg)
-
-    def _pick_vault(self) -> None:
-        cur = self._vault_combo.currentText().strip()
-        initial = cur if cur and os.path.isdir(cur) else ""
-        if not initial:
-            try:
-                import mup_paths
-                root = str(mup_paths.data_root() or "").strip()
-                if root and os.path.isdir(root):
-                    initial = root
-            except Exception:  # noqa: BLE001
-                initial = ""
-        chosen = QFileDialog.getExistingDirectory(
-            self,
-            "选择目标 Vault 目录",
-            initial,
-            QFileDialog.Option.DontUseNativeDialog,
-        )
-        if chosen:
-            self._vault_combo.setCurrentText(chosen)
+    def _sync_write_mode_controls(self) -> None:
+        is_apply = bool(self._write_mode_combo.currentData())
+        self._allow_prod_cb.setEnabled(is_apply)
 
     def _pick_out_dir(self) -> None:
-        chosen = QFileDialog.getExistingDirectory(self, "选择产物/输出目录", self._out_edit.text().strip())
+        chosen = QFileDialog.getExistingDirectory(
+            self,
+            "选择产物/输出目录",
+            self._out_edit.text().strip(),
+            QFileDialog.Option.DontUseNativeDialog,
+        )
         if chosen:
             self._out_edit.setText(chosen)
 
@@ -1302,7 +1169,7 @@ class BatchToolsWorkbenchQt(QDialog):
     def _export_scan_vault(self) -> None:
         if self._scanning_vault:
             return
-        vault = self._vault_combo.currentText().strip()
+        vault = self._target_vault
         self._scanning_vault = True
         self._btn_export_scan.setEnabled(False)
         self._summary_lbl.setText("正在扫描 Vault…")
@@ -1458,10 +1325,10 @@ class BatchToolsWorkbenchQt(QDialog):
         tab_idx = self._tabs.currentIndex()
         self._sync_edits_from_table(tab_idx)
 
-        db = self._db_combo.currentText().strip()
-        vault = self._vault_combo.currentText().strip()
+        db = self._target_db
+        vault = self._target_vault
         out_root = self._out_edit.text().strip() or os.path.abspath("batch_tools_out")
-        apply_flag = bool(self._apply_cb.isChecked())
+        apply_flag = bool(self._write_mode_combo.currentData())
         allow_prod = bool(self._allow_prod_cb.isChecked())
         on_existing = str(self._policy_combo.currentData() or "fail")
         export_overwrite = bool(self._export_overwrite_cb.isChecked())
@@ -1591,7 +1458,17 @@ class BatchToolsWorkbenchQt(QDialog):
         if self._running:
             QMessageBox.information(self, "正在运行", "批量任务正在运行，请先点「停止」或等待完成。")
             return
+        self._stop_timers()
         self.accept()
+
+    def _stop_timers(self) -> None:
+        self._closing = True
+        for t in (self._timer, self._scan_timer):
+            try:
+                if t.isActive():
+                    t.stop()
+            except Exception:  # noqa: BLE001
+                pass
 
     def closeEvent(self, event) -> None:
         """运行中不许直接销毁：后台线程仍在往控件写状态。"""
@@ -1600,6 +1477,7 @@ class BatchToolsWorkbenchQt(QDialog):
                 self, "正在运行", "批量任务正在运行，请先点「停止」或等待完成。")
             event.ignore()
             return
+        self._stop_timers()
         event.accept()
 
 
