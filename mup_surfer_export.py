@@ -395,6 +395,15 @@ def export_surfer_dat(
     """
     wrm = open_wrm(wrm_path)
 
+    # 身份校验（复核 P1-2）：文件名末尾的综合号必须与调用方请求一致，否则会
+    # 产出“名字写 S4、数据是 S3”的错误交付物。
+    if synthesis is not None:
+        _suffix = Path(wrm_path).stem.rsplit("_", 1)[-1]
+        if _suffix.isdigit() and int(_suffix) != int(synthesis):
+            raise SurferExportError(
+                f"{wrm_path}: 文件综合号为 {_suffix}，与请求的综合 {synthesis} 不一致"
+            )
+
     if height is None:
         hs = wrm.heights()
         height_val = hs[0] if hs else 0.0
@@ -423,8 +432,10 @@ def export_surfer_dat(
         if vals:
             xyz_cols.append((col_name, vals))
 
-    if len(xyz_cols) < 2:
-        raise SurferExportError(f"{wrm.path}: 缺少 X/Y 坐标块，无法导出 Surfer")
+    if len(xyz_cols) < 3:
+        raise SurferExportError(
+            f"{wrm.path}: 缺少 X/Y/Z 坐标块（Z 为地形，Surfer 固定三列），无法导出 Surfer"
+        )
 
     var_cols: List[Tuple[str, List[float]]] = []
     for var_name, ds in MAPPING_VAR_DATASENSE:

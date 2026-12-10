@@ -58,13 +58,17 @@ def _build_synthetic_wrm_v3(
     vmoy: list[float],
     tmoy: list[float],
     height: float = 185.0,
+    include_z: bool = True,
 ) -> Path:
     """按 MTDWRPDataSenseFileReader / MTDWRMSurfaceDataSenseFileReader 布局构造合成 WRM v3。"""
     npts = len(xs)
     blocks_spec = [
         (2, -1.0, -1, -1.0, 1, "<d", xs),
         (3, -1.0, -1, -1.0, 1, "<d", ys),
-        (4, -1.0, -1, -1.0, 1, "<d", zs),
+    ]
+    if include_z:
+        blocks_spec.append((4, -1.0, -1, -1.0, 1, "<d", zs))
+    blocks_spec += [
         (49, -1.0, -1, -1.0, 0, "<f", [height] * npts),
         (44, -1.0, -1, -1.0, 0, "<f", vmoy),
         (52, -1.0, -1, -1.0, 0, "<f", tmoy),
@@ -171,6 +175,30 @@ def test_surfer_export_from_synthetic_wrm_v2(tmp_path: Path):
     tbl = surfer.parse_surfer_dat(dat_p)
     assert tbl.columns == ["X", "Y", "Z", "Vmoy"]
     assert tbl.n_rows == 4
+
+
+def test_surfer_rejects_wrong_synthesis_suffix(tmp_path: Path):
+    """复核 P1-2：文件名综合号与请求不一致时必须拒绝，不能改名冒充。"""
+    xs = [500000.0, 500100.0]
+    ys = [4200000.0, 4200000.0]
+    wrm_p = _build_synthetic_wrm_v3(
+        tmp_path / "case_map_3.wrm", xs=xs, ys=ys, zs=[100.0, 101.0],
+        vmoy=[5.1, 5.2], tmoy=[0.04, 0.05], height=185.0,
+    )
+    with pytest.raises(surfer.SurferExportError, match="综合号"):
+        surfer.export_surfer_dat(wrm_p, tmp_path, site_name="Demo", synthesis=4)
+
+
+def test_surfer_rejects_missing_z_block(tmp_path: Path):
+    """复核 P1-3：MUP 固定 X/Y/Z 三列，缺 Z 不得静默导出 3 列文件。"""
+    xs = [500000.0, 500100.0]
+    ys = [4200000.0, 4200000.0]
+    wrm_p = _build_synthetic_wrm_v3(
+        tmp_path / "case_map_4.wrm", xs=xs, ys=ys, zs=[100.0, 101.0],
+        vmoy=[5.1, 5.2], tmoy=[0.04, 0.05], height=185.0, include_z=False,
+    )
+    with pytest.raises(surfer.SurferExportError, match="X/Y/Z"):
+        surfer.export_surfer_dat(wrm_p, tmp_path, site_name="Demo", synthesis=4)
 
 
 def test_surfer_rejects_wrp_fail_closed(tmp_path: Path):

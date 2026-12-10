@@ -862,6 +862,12 @@ EXPORT_COLUMNS = {
     # frequency；综合2/3 → excel,iec；综合4(Mapping) 不自动导出。
     "products": _col("str", note="逗号分隔的产物角色：excel,iec,turbulence,frequency,"
                                  "production（留空=五件套全导出；自动行按综合号显式写）"),
+    # 2026-12-10（W67-B 复核 P1-1）：Surfer/云图产物。true 时 server-result 行的
+    # fetch 会同时下载该综合的 .wrm（原链路固定 wrp_only=True，导致该功能永不触发）。
+    "surfer": _col("bool", note="true=同时导出综合结果 Surfer .dat（需要服务器库/本地 "
+                                "Vault 有该综合的 .wrm；与 .wrp 同批下载并校验综合号）"),
+    "cloudmap": _col("bool", note="true=在 Surfer .dat 基础上渲染云图 PNG（PySide6 离屏；"
+                                  "需项目目录内的风机/测风塔坐标；失败降级不阻断五件套）"),
 }
 
 SHEET_COLUMNS: dict[str, dict[str, dict]] = {
@@ -4981,6 +4987,31 @@ def _default_fetch_runner(job: dict, fetch_dir: Path) -> dict:
     receipt = mrf.fetch_results(
         wra, db=db, out_dir=str(fetch_dir), wrp_only=True, overwrite=True,
         query=query)
+    # 2026-12-10（W67-B 复核 P1-1）：Surfer/云图需要 .wrm，但主 fetch 固定
+    # wrp_only=True；这里按行开关补一次定向下载，失败只记告警、不阻断五件套。
+    if receipt.get("ok") and (job.get("include_surfer") or job.get("include_cloudmap")):
+        try:
+            wrm_receipt = mrf.fetch_results(
+                wra, db=db, out_dir=str(fetch_dir), wrm_only=True, overwrite=True,
+                query=query)
+        except Exception as exc:  # noqa: BLE001 —— 可选产物，降级记账
+            receipt.setdefault("warnings", []).append(
+                "Surfer/云图所需 .wrm 下载异常，已降级跳过：{}".format(exc))
+        else:
+            known = {str(item.get("localPath") or "")
+                     for item in receipt.get("files") or []}
+            for item in wrm_receipt.get("files") or []:
+                path = str(item.get("localPath") or "")
+                if path and path not in known:
+                    receipt.setdefault("files", []).append(item)
+            receipt.setdefault("warnings", []).extend(
+                wrm_receipt.get("warnings") or [])
+            receipt["wrmFetch"] = {
+                "ok": bool(wrm_receipt.get("ok")),
+                "reason": wrm_receipt.get("reason") or "",
+                "files": [item.get("displayName") or item.get("localPath")
+                          for item in wrm_receipt.get("files") or []],
+            }
     try:
         Path(fetch_dir).mkdir(parents=True, exist_ok=True)
         receipt_path = Path(fetch_dir) / "fetch_receipt.json"
@@ -5031,6 +5062,36 @@ def _pick_fetched_wrp(receipt: dict, synthesis: int) -> Path:
     raise ValueError(
         "下载到多份 .wrp，无法按 synthesis={} 唯一选择：{}".format(
             synthesis, "、".join(path.name for path in candidates)))
+
+
+def _pick_fetched_wrm(receipt: dict, synthesis: int) -> tuple[Optional[Path], str]:
+    """从 fetch receipt 挑本次 synthesis 的 .wrm（复核 P1-2：校验综合号）。
+
+    返回 ``(path, note)``；拿不到时 path=None，note 说明原因（由调用方记告警，
+    不阻断五件套）。文件末尾的综合号与请求不一致时拒绝——不允许把 S3 的
+    .wrm 导出成 S4 的文件名。
+    """
+    candidates = []
+    for record in receipt.get("files") or []:
+        path = str(record.get("localPath") or "")
+        if record.get("status") == "ok" and path.lower().endswith(".wrm"):
+            candidates.append(Path(path))
+    if not candidates:
+        return None, "server fetch 未下载到 .wrm（确认该综合结果包含 .wrm 文件）"
+
+    def _declared(path: Path) -> Optional[int]:
+        suffix = path.stem.rsplit("_", 1)[-1]
+        return int(suffix) if suffix.isdigit() else None
+
+    matched = [path for path in candidates
+               if _declared(path) in (None, int(synthesis))]
+    if len(matched) == 1:
+        return matched[0], ""
+    if not matched:
+        return None, "fetch 到的 .wrm 综合号与请求的 synthesis={} 不一致：{}".format(
+            synthesis, "、".join(path.name for path in candidates))
+    return None, "fetch 到多份 synthesis={} 的 .wrm，无法唯一选择：{}".format(
+        synthesis, "、".join(path.name for path in matched))
 
 
 def _dry_run_export_check(job: dict, fetch: Optional[dict] = None) -> dict:
@@ -5133,12 +5194,12 @@ def _default_export_runner(job: dict) -> dict:
         return _dry_run_export_check(job, fetch=fetch)
 
     surfer_wrm_path = job.get("surfer_wrm_path")
+    surfer_wrm_note = ""
     if not surfer_wrm_path and fetch:
-        for record in fetch.get("files") or []:
-            lp = str(record.get("localPath") or "")
-            if record.get("status") == "ok" and lp.lower().endswith(".wrm"):
-                surfer_wrm_path = lp
-                break
+        # 复核 P1-2：按 synthesis 收窄并校验文件名末尾综合号，不再“取第一个”。
+        picked, surfer_wrm_note = _pick_fetched_wrm(fetch, int(job["synthesis"]))
+        if picked:
+            surfer_wrm_path = str(picked)
     include_surfer = bool(job.get("include_surfer") or surfer_wrm_path)
     include_cloudmap = bool(job.get("include_cloudmap") or surfer_wrm_path)
     cloudmap_project_dir = job.get("project_dir")
@@ -5203,6 +5264,8 @@ def _default_export_runner(job: dict) -> dict:
     except Exception as exc:  # noqa: BLE001 — OfflineExportError/MatrixExpandError/ExportError/OSError 一律不明成功
         return {"ok": False, "exit_code": 2, "code": "export", "message": str(exc)}
     warnings = list(result.warnings)
+    if surfer_wrm_note:
+        warnings.append("Surfer/云图未生成：{}".format(surfer_wrm_note))
     # 产物选择收窄时（例如从五件套改成只导 Excel），旧选择写下的文件仍留在输出
     # 目录里。导出步不删未选产物（删是用户的决定），但必须在报告里说清楚：它们
     # 不是本次结果，别被当成这一轮的交付物。
@@ -5335,6 +5398,9 @@ def _export_job_from_row(row: dict, default_site: Optional[str],
         # 2026-11-23：服务器库路径。true 时导出通道先下载 .wrp（宿主 fetch），
         # 再以 wrp_path 解析；false 时维持本地 vault 的既有发现逻辑。
         "server_result": bool(row.get("server-result")),
+        # 2026-12-10（W67-B 复核 P1-1）：Surfer/云图随行开关；fetch 据此加下 .wrm。
+        "include_surfer": bool(row.get("surfer")),
+        "include_cloudmap": bool(row.get("cloudmap")),
         "sent_at": sent_at,
         # 2026-11-19：导出前的综合完成等待（可选；None/非正数=不等）。
         "wait_synthesis_timeout_min": row.get("wait-synthesis-timeout-min"),

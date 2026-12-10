@@ -665,7 +665,8 @@ def _draw_label_with_halo(
 ) -> None:
     painter.save()
     painter.setFont(font)
-    fm = QFontMetricsF(font)
+    # 绑定到当前绘制设备：--dpi 改变时文字度量随设备缩放（复核 P2-5）。
+    fm = QFontMetricsF(painter.fontMetrics())
     text_w = max(fm.boundingRect(text).width(), fm.horizontalAdvance(text)) + 4.0
     text_h = max(fm.boundingRect(text).height(), fm.height())
     pad_x, pad_y = 6.0, 2.0
@@ -871,8 +872,6 @@ def _paint_cloudmap(
     field_label, field_unit, field_prec = FIELD_METADATA.get(
         grid.field, (grid.field, "", 2)
     )
-    if grid.field == "Prodan" and data_max > 200.0:
-        field_unit = "MWh/year"
 
     dat_name = Path(dat_path).stem
     main_title = title or f"{dat_name} — {field_label}"
