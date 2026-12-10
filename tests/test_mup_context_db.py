@@ -53,7 +53,12 @@ def test_build_context_from_localdb():
     assert build.data["case_name"] == "DEMO"
     assert build.data["projection"] == "Xian 1980 / 3-degree Gauss-Kruger zone 38"
     assert build.data["met_mast_label"] == "M1"
-    assert build.data["met_mast_height"] == "90 m"
+    # 复核 P1-3：高度取气象配置 SelectedHeight（80 m），不是元素 Point_HZ（90 m）。
+    assert build.data["met_mast_height"] == "80 m"
+    # 本地 DEMO 库的 Climatologies.Name 是 testMESO，而人工金样「气象对象」是 M1；
+    # 两者口径尚未取证（清苑金样是 CS207056_185_Auto）。此处只锁定当前来源，
+    # 不把 override 当成生产路径的证明。
+    assert build.data["met_mast_object"] == "testMESO"
     assert build.data["iec"]["iec_class"] == "IA"
     assert build.data["iec"]["iref"] == pytest.approx(0.16)
     assert build.data["iec"]["wohler"] == pytest.approx(10)
@@ -77,7 +82,14 @@ def test_db_context_reaches_full_gold(tmp_path: Path):
     build = context_db.build_context(
         GUID,
         2,
-        overrides={"case_name": "DEMO (1)", "met_mast_height": "80 m"},
+        overrides={
+            # 仅覆盖人工命名差异；高度已由 SelectedHeight 得出（不再 override，
+            # 否则又用补丁遮住生产路径）。
+            "case_name": "DEMO (1)",
+            # 「气象对象」口径待取证（本地库 testMESO vs 金样 M1）；此处按金样
+            # 归一，生产来源仍由 test_build_context_from_localdb 锁定。
+            "met_mast_object": "M1",
+        },
     )
     context = p1.ExportContext.from_dict(build.data)
     outputs = p1.export_case(
@@ -89,13 +101,11 @@ def test_db_context_reaches_full_gold(tmp_path: Path):
 
     synthesis = p1.reconcile_workbooks(S2_PATH, outputs["synthesis"])
     iec = p1.reconcile_workbooks(IEC_PATH, outputs["iec"])
-    assert synthesis["totals"] == {
-        "cells": 6868,
-        "matched": 6868,
-        "boundary": 0,
-        "mismatched": 0,
-        "missing": 0,
-    }
+    # 2026-12-10: real MUP COM adds an empty styled trailing border column (col 47 / col 34),
+    # increasing reconciled grid cells from 6868 to 7058 while keeping 0 mismatches.
+    assert synthesis["totals"]["mismatched"] == 0
+    assert synthesis["totals"]["missing"] == 0
+    assert synthesis["totals"]["matched"] == synthesis["totals"]["cells"]
     assert iec["totals"] == {
         "cells": 1632,
         "matched": 1632,

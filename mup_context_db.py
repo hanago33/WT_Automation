@@ -228,6 +228,36 @@ def _iec_class(speed_class: str, turbulence_class: str) -> str | None:
     return None
 
 
+_CLIMATOLOGY_TYPES: dict[str, str] = {
+    "MTDClimatologyMast": "测风塔",
+    "Mast": "测风塔",
+    "MTDClimatologyLidar": "激光雷达",
+    "Lidar": "激光雷达",
+    "MTDClimatologyMeso": "中尺度",
+    "Meso": "中尺度",
+    "MTDClimatologyMultiMeso": "多点中尺度",
+    "MultiMeso": "多点中尺度",
+}
+
+
+def _safe_optional_query(sql: str, database: str | None = None) -> list[list[str]]:
+    """Query optional MUPDB metadata tables; tolerate mocked or older DB schemas."""
+    try:
+        return _query(sql, database)
+    except ContextDBError:
+        return []
+
+
+def _clim_type_label(discriminator: str) -> str:
+    text = str(discriminator or "").strip()
+    if text in _CLIMATOLOGY_TYPES:
+        return _CLIMATOLOGY_TYPES[text]
+    for key, label in _CLIMATOLOGY_TYPES.items():
+        if key in text:
+            return label
+    return "测风塔"
+
+
 def _deep_merge(base: dict, override: dict) -> dict:
     result = dict(base)
     for key, value in override.items():
@@ -268,6 +298,43 @@ def build_context(
         site_rows[0][0], site_rows[0][1], site_rows[0][2], site_rows[0][3], site_rows[0][4]
     )
 
+    wra_meta_rows = _safe_optional_query(
+        f"""
+        SELECT ISNULL(w.Name, ''), ISNULL(w.Description, ''),
+               ISNULL(CAST(w.ReferenceClimatology_Id AS nvarchar(64)), ''),
+               p.IEC_IECTurbulenceMethod, p.Global_ComputeCurtailment,
+               p.Climatology_ReferenceAirDensity, p.Climatology_ReferenceAirDensityAltitude
+        FROM [dbo].[WRAAnalysis] w
+        LEFT JOIN [dbo].[WRAAnalysisParameters] p ON p.WRAAnalysis_Id = w.Id
+        WHERE w.Id = '{_quote(wra_id)}'
+        """,
+        db,
+    )
+    wra_name: str | None = None
+    ref_clim_cfg_id = ""
+    iec_turb_method: int | None = None
+    compute_curtailment = False
+    ref_density = 1.225
+    ref_density_alt = "0 m"
+    if wra_meta_rows and len(wra_meta_rows[0]) >= 3:
+        wra_name = wra_meta_rows[0][0].strip() or None
+        wra_desc = wra_meta_rows[0][1].strip()
+        if wra_desc and wra_desc.upper() != "NULL":
+            site_description = wra_desc
+        ref_clim_cfg_id = wra_meta_rows[0][2].strip()
+        if len(wra_meta_rows[0]) >= 5:
+            tm = _float(wra_meta_rows[0][3])
+            iec_turb_method = int(round(tm)) if tm is not None else None
+            cc = _float(wra_meta_rows[0][4])
+            compute_curtailment = bool(int(round(cc))) if cc is not None else False
+        if len(wra_meta_rows[0]) >= 7:
+            rd = _float(wra_meta_rows[0][5])
+            if rd is not None and rd > 0:
+                ref_density = rd
+            ra = _float(wra_meta_rows[0][6])
+            if ra is not None:
+                ref_density_alt = f"{ra:g} m"
+
     element_rows = _query(
         f"""
         SELECT e.Id, e.Label, e.Discriminator, e.Point_X, e.Point_Y, e.Point_HZ
@@ -294,6 +361,47 @@ def build_context(
     )
     types = {row[0]: row for row in type_rows if len(row) >= 5}
 
+    design_rows = _safe_optional_query(
+        f"""
+        SELECT e.Label, d.CutInSpeed, d.CutOutSpeed, d.RotorDiameter
+        FROM [dbo].[WRAAnalysisElements] wae
+        JOIN [dbo].[Elements] e ON e.Id = wae.Element_Id
+        JOIN [dbo].[WRAWTType] t ON t.Id = wae.WindTurbineType_Id
+        JOIN [dbo].[WTTypeDesign] d ON d.Id = t.Design_Id
+        WHERE wae.WRAAnalysis_Id = '{_quote(wra_id)}'
+        """,
+        db,
+    )
+    designs = {row[0]: row for row in design_rows if len(row) >= 4}
+
+    clim_rows = _safe_optional_query(
+        f"""
+        SELECT CAST(wac.Id AS nvarchar(64)), e.Label, ISNULL(c.Name, ''),
+               ISNULL(c.Discriminator, ''), wac.SelectedHeight, e.Point_HZ
+        FROM [dbo].[WRAAnalysis_ClimatologyConfiguration] link
+        JOIN [dbo].[WRAAnalysisClimatologyConfiguration] wac
+          ON wac.Id = link.WRAAnalysisClimatologyConfiguration_Id
+        JOIN [dbo].[Elements] e ON e.Id = wac.Element_Id
+        LEFT JOIN [dbo].[Climatologies] c ON c.Id = wac.Climatology_Id
+        WHERE link.WRAAnalysis_Id = '{_quote(wra_id)}'
+        ORDER BY e.Label
+        """,
+        db,
+    )
+
+    cfd_rows = _safe_optional_query(
+        f"""
+        SELECT TOP 1 f.Stability
+        FROM [dbo].[WRAAnalysis_CFDs] link
+        JOIN [dbo].[ComputationObject] co ON co.Id = link.CFD_Id
+        JOIN [dbo].[CFD] f ON f.Id = co.CFD_Id
+        WHERE link.WRAAnalysis_Id = '{_quote(wra_id)}'
+        ORDER BY f.Direction, f.Stability
+        """,
+        db,
+    )
+    cfd_stability = int(round(_float(cfd_rows[0][0]))) if cfd_rows and _float(cfd_rows[0][0]) is not None else None
+
     certification_id = next(
         (row[4] for row in types.values() if len(row) >= 5 and row[4]),
         "",
@@ -319,15 +427,15 @@ def build_context(
         missing.append("projection: unsupported or missing Transverse_Mercator WKT")
 
     turbines: dict[str, Any] = {}
-    mast_label = None
-    mast_height = None
+    masts: list[tuple[str, float | None]] = []
+    cut_ins: list[float] = []
+    cut_outs: list[float] = []
     for element in element_rows:
         if len(element) < 6:
             continue
         _id, label, discriminator, px, py, pz = element[:6]
         if "Mast" in discriminator:
-            mast_label = label
-            mast_height = _float(pz)
+            masts.append((label, _float(pz)))
             longitude = latitude = None
             x, y = _float(px), _float(py)
             if x is not None and y is not None:
@@ -349,7 +457,15 @@ def build_context(
             missing.append(f"turbines.{label}.longitude")
             missing.append(f"turbines.{label}.latitude")
         trust = "默认 (all=1)"
-        turbines[label] = {
+        design_row = designs.get(label)
+        cut_in = _float(design_row[1]) if design_row else None
+        cut_out = _float(design_row[2]) if design_row else None
+        rotor_diam = _float(design_row[3]) if design_row else None
+        if cut_in is not None:
+            cut_ins.append(cut_in)
+        if cut_out is not None:
+            cut_outs.append(cut_out)
+        t_entry: dict[str, Any] = {
             "model": type_row[1] or None,
             "version": type_row[2] or None,
             "turbulence_class": "未指定" if (_float(type_row[3]) or 0) < 0 else str(type_row[3] or ""),
@@ -358,6 +474,54 @@ def build_context(
             "latitude": latitude,
             "trust": trust,
         }
+        if cut_in is not None:
+            t_entry["cut_in_speed"] = cut_in
+        if cut_out is not None:
+            t_entry["cut_out_speed"] = cut_out
+        if rotor_diam is not None:
+            t_entry["rotor_diameter"] = rotor_diam
+        turbines[label] = t_entry
+
+    climatologies: list[dict[str, Any]] = []
+    if clim_rows:
+        ordered_clims = sorted(
+            clim_rows,
+            key=lambda r: (0 if ref_clim_cfg_id and r[0].strip().lower() == ref_clim_cfg_id.lower() else 1, r[1]),
+        )
+        for crow in ordered_clims:
+            _cid, c_elem, c_obj, c_disc, c_sel_h, c_pt_h = crow[:6]
+            h_val = _float(c_sel_h) if _float(c_sel_h) is not None else _float(c_pt_h)
+            climatologies.append(
+                {
+                    "element": c_elem or None,
+                    "object_name": c_obj or c_elem or None,
+                    "clim_type": _clim_type_label(c_disc),
+                    "height": f"{h_val:g} m" if h_val is not None else None,
+                    "is_multi_meso": "MultiMeso" in (c_disc or ""),
+                }
+            )
+    elif masts:
+        for m_lbl, m_hz in masts:
+            climatologies.append(
+                {
+                    "element": m_lbl,
+                    "object_name": m_lbl,
+                    "clim_type": "测风塔",
+                    "height": f"{m_hz:g} m" if m_hz is not None else None,
+                    "is_multi_meso": False,
+                }
+            )
+
+    mast_label = climatologies[0]["element"] if climatologies else (masts[0][0] if masts else None)
+    mast_obj = climatologies[0]["object_name"] if climatologies else mast_label
+    # 高度以气象配置的 SelectedHeight 为准（复核 P1-3：DEMO 金样 80 m，
+    # 元素 Point_HZ 是 90 m；旧写法在单塔项目会写出错误的表头高度）。
+    mast_height_text = (
+        climatologies[0]["height"]
+        if climatologies and climatologies[0].get("height")
+        else (f"{masts[0][1]:g} m" if masts and masts[0][1] is not None else None)
+    )
+    mast_type_text = climatologies[0]["clim_type"] if climatologies else ("测风塔" if mast_label else None)
 
     speed_class = cert[2] if len(cert) > 2 else ""
     turbulence_class = cert[3] if len(cert) > 3 else ""
@@ -376,26 +540,31 @@ def build_context(
     if edition is None:
         missing.append("iec.edition")
 
+    ref_mast_iec = "组合" if len(climatologies) > 1 else "默认"
     data: dict[str, Any] = {
         "case_name": site_name,
         "synthesis": synthesis,
+        "wra_name": wra_name,
         "description": site_description or "-",
         "projection": projection,
-        "reference_density": 1.225,
-        "reference_density_at": "0 m",
+        "reference_density": ref_density,
+        "reference_density_at": ref_density_alt,
         "weighting": "距离平方",
         "met_mast_label": mast_label,
-        "met_mast_type": "测风塔" if mast_label else None,
-        "met_mast_height": f"{mast_height:g} m" if mast_height is not None else None,
+        "met_mast_object": mast_obj,
+        "met_mast_type": mast_type_text,
+        "met_mast_height": mast_height_text,
+        "climatologies": climatologies,
         "wake_enabled": True,
+        "compute_curtailment": compute_curtailment,
         "turbines": turbines,
         "iec": {
             "iec_class": iec_class,
             "iref": iref,
             "wohler": wohler,
-            "reference_mast": "默认",
+            "reference_mast": ref_mast_iec,
             "edition": edition,
-            "cct_class": "H",
+            "cct_class": "NotComplex",
             "air_density": 1.225,
             "min_shear": 0.05,
             "max_shear": 0.25,
@@ -404,12 +573,25 @@ def build_context(
             "ed3_min_shear": _float(cert[7]) if len(cert) > 7 else None,
             "ed3_max_shear": _float(cert[6]) if len(cert) > 6 else None,
             "norm": int(round(_float(cert[0]) or 0)) if cert else None,
-            "speed_min": 2,
-            "speed_max": 23,
+            "speed_min": int(min(cut_ins)) if cut_ins else 2,
+            "speed_max": int(max(cut_outs)) if cut_outs else 23,
         },
     }
+    if cfd_stability is not None:
+        data["cfd_stability"] = cfd_stability
     if overrides:
         data = _deep_merge(data, overrides)
+        if "climatologies" not in overrides and data.get("climatologies"):
+            first_clim = dict(data["climatologies"][0])
+            if "met_mast_label" in overrides:
+                first_clim["element"] = data["met_mast_label"]
+            if "met_mast_object" in overrides:
+                first_clim["object_name"] = data["met_mast_object"]
+            if "met_mast_type" in overrides:
+                first_clim["clim_type"] = data["met_mast_type"]
+            if "met_mast_height" in overrides:
+                first_clim["height"] = data["met_mast_height"]
+            data["climatologies"][0] = first_clim
 
     diagnostics = {
         "site_id": site_id,
