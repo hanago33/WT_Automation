@@ -393,8 +393,10 @@ def build_context(
         f"""
         SELECT TOP 1 f.Stability
         FROM [dbo].[WRAAnalysis_CFDs] link
-        JOIN [dbo].[CFD] f ON f.Id = link.CFD_Id
+        JOIN [dbo].[ComputationObject] co ON co.Id = link.CFD_Id
+        JOIN [dbo].[CFD] f ON f.Id = co.CFD_Id
         WHERE link.WRAAnalysis_Id = '{_quote(wra_id)}'
+        ORDER BY f.Direction, f.Stability
         """,
         db,
     )
@@ -512,10 +514,12 @@ def build_context(
 
     mast_label = climatologies[0]["element"] if climatologies else (masts[0][0] if masts else None)
     mast_obj = climatologies[0]["object_name"] if climatologies else mast_label
+    # 高度以气象配置的 SelectedHeight 为准（复核 P1-3：DEMO 金样 80 m，
+    # 元素 Point_HZ 是 90 m；旧写法在单塔项目会写出错误的表头高度）。
     mast_height_text = (
-        f"{masts[0][1]:g} m"
-        if (len(climatologies) <= 1 and masts and masts[0][1] is not None)
-        else (climatologies[0]["height"] if climatologies else None)
+        climatologies[0]["height"]
+        if climatologies and climatologies[0].get("height")
+        else (f"{masts[0][1]:g} m" if masts and masts[0][1] is not None else None)
     )
     mast_type_text = climatologies[0]["clim_type"] if climatologies else ("测风塔" if mast_label else None)
 

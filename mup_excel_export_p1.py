@@ -959,6 +959,10 @@ def _write_iec_turbine_sheet(
     ref_mast = _iec4_reference_mast(all_points, ctx)
     min_shear_val = _quantize(0.05000000074505806 if iec.min_shear is None else iec.min_shear, 2)
     max_shear_val = _quantize(0.25 if iec.max_shear is None else iec.max_shear, 2)
+    max_inflow_limit = (
+        int(round(iec.maximum_inflow_angle))
+        if iec.maximum_inflow_angle is not None else 8
+    )
     iec_air_density = _quantize(1.225000023841858 if iec.air_density is None else iec.air_density, 3)
 
     for offset, point in enumerate(turbines):
@@ -1015,9 +1019,13 @@ def _write_iec_turbine_sheet(
             fail_cols.add(15)
         if b_turb == "假":
             fail_cols.add(17)
-        if sense72 is not None and sense72 > 8.0:
+        # 判红阈值必须与同行展示的限值同源（复核 P1-4）：限值非默认时
+        # 不能再用 8.0 / 0.05 / 0.25 写死，否则显示与判定自相矛盾。
+        if sense72 is not None and sense72 > float(max_inflow_limit):
             fail_cols.add(19)
-        if sense73 is not None and not (0.05 <= sense73 <= 0.25):
+        if sense73 is not None and not (
+            float(min_shear_val) <= sense73 <= float(max_shear_val)
+        ):
             fail_cols.add(22)
         if b_density == "假":
             fail_cols.add(26)
