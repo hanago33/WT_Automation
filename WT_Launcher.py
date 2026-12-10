@@ -4527,6 +4527,7 @@ class LauncherApp:
         "btn_wizard_more": "wizard",
         "btn_wizard_preview": "wizard",
         "btn_wizard_env": "wizard",
+        "btn_wizard_cloudmap": "wizard",
         # simple
         "_simple_canvas": "simple",
         "_simple_scrollable": "simple",
@@ -6829,6 +6830,59 @@ class LauncherApp:
             padx=10, pady=3, cursor="hand2", font=("Microsoft YaHei UI", 9),
             activebackground=theme["secondary_active"]).pack(side=tk.RIGHT, padx=(0, 6))
         return max_btn
+
+    def _wizard_open_cloudmap_viewer(self):
+        """打开综合结果云图查看/编辑器（PySide6），自动带入当前项目目录。
+
+        先让用户选一个 Surfer ``.dat``（默认定位到项目的 04-WT输出），再以独立
+        子进程启动 ``mup_cloudmap_viewer.py --dat … --project …``，不占用主控台
+        的主循环；查看器内部仍可换 .dat、改点位并导出 PNG。
+        """
+        work_dir = str(getattr(self, "project_work_dir", "") or "").strip()
+        if not work_dir or not os.path.isdir(work_dir):
+            self._datalayer_dlg("showinfo", "云图查看/编辑",
+                                "请先在第 1 步选择项目文件夹。")
+            return
+        script = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "mup_cloudmap_viewer.py")
+        if not os.path.isfile(script):
+            self._datalayer_dlg(
+                "showerror", "云图查看/编辑",
+                "找不到云图查看器脚本：\n{}".format(script))
+            return
+        missing = []
+        try:
+            import importlib.util
+            missing = [name for name in ("PySide6", "numpy")
+                       if importlib.util.find_spec(name) is None]
+        except Exception:  # noqa: BLE001 —— 探测失败就交给子进程报错
+            missing = []
+        if missing:
+            self._datalayer_dlg(
+                "showerror", "云图查看/编辑",
+                "缺少依赖：{}。请用安装包自带的 Python 运行。".format("、".join(missing)))
+            return
+
+        initial = work_dir
+        candidate = os.path.join(work_dir, "04-WT输出")
+        if os.path.isdir(candidate):
+            initial = candidate
+        path = filedialog.askopenfilename(
+            title="选择综合结果 Surfer .dat",
+            initialdir=initial,
+            filetypes=[("Surfer 网格", "*.dat"), ("所有文件", "*.*")],
+            parent=getattr(self, "root", None),
+        )
+        if not path:
+            return
+        try:
+            subprocess.Popen(
+                [sys.executable, script, "--dat", path, "--project", work_dir],
+                cwd=os.path.dirname(script),
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._datalayer_dlg("showerror", "云图查看/编辑",
+                                "启动失败：{}".format(exc))
 
     def _wizard_open_project_preview(self, open_map=False):
         """项目参数设置：输入材料 / 解析结果 / 输出去向 + 可修改的运行参数。
@@ -10348,7 +10402,8 @@ class LauncherApp:
         self._wizard_update_mat_card(work_dir, summary=summary)
         has_project = bool(work_dir) and os.path.isdir(work_dir)
         for button in (getattr(self, "btn_wizard_preview", None),
-                       getattr(self, "btn_wizard_env", None)):
+                       getattr(self, "btn_wizard_env", None),
+                       getattr(self, "btn_wizard_cloudmap", None)):
             if button is not None:
                 try:
                     button.config(state=tk.NORMAL if has_project else tk.DISABLED)
@@ -11568,7 +11623,8 @@ class LauncherApp:
         """
         combos = ("wizard_db_combo", "wizard_vault_combo")
         buttons = ("btn_wizard_workdir", "btn_wizard_more", "btn_wizard_profile", "btn_wizard_preview",
-                   "btn_wizard_env", "btn_wizard_check_db", "btn_wizard_refresh_db", "btn_wizard_pick_vault")
+                   "btn_wizard_env", "btn_wizard_cloudmap", "btn_wizard_check_db",
+                   "btn_wizard_refresh_db", "btn_wizard_pick_vault")
         for name in combos:
             widget = getattr(self, name, None)
             if widget is None:

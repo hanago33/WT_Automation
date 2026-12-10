@@ -352,6 +352,19 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
         activebackground=theme["secondary_active"], state=tk.DISABLED,
     )
     app.btn_wizard_env.pack(side=tk.LEFT, padx=(10, 0))
+    app.btn_wizard_cloudmap = tk.Button(
+        app.wizard_action_row, text="🌤️ 云图查看/编辑",
+        command=app._wizard_open_cloudmap_viewer,
+        bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
+        padx=16, pady=6, cursor="hand2", font=("Microsoft YaHei UI", 10, "bold"),
+        activebackground=theme["secondary_active"], state=tk.DISABLED,
+    )
+    app.btn_wizard_cloudmap.pack(side=tk.LEFT, padx=(10, 0))
+    _attach_tooltip(
+        app.btn_wizard_cloudmap,
+        "打开综合结果的云图查看/编辑器：选择 Surfer .dat 后可切字段、调色标、\n"
+        "编辑风机/测风塔点位并导出 PNG；项目目录会自动带入。",
+    )
 
     # 保留变量与隐藏控件以兼容既有状态刷新与测试，不再在界面上重复占行展示
     app.wizard_project_summary_var = tk.StringVar(value="尚未选择项目文件夹。")

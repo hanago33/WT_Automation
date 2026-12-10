@@ -185,6 +185,60 @@ class TestUiNotesToggleWizard(unittest.TestCase):
             self.app.btn_wizard_env.invoke()
             mock_open.assert_called_once_with(open_map=True)
 
+    def test_wizard_cloudmap_button_launches_viewer_with_project(self):
+        """云图入口紧跟「查看地形/粗糙度覆盖」，随项目选择启用，并带上项目目录。"""
+        self.assertIn(
+            self.app.btn_wizard_cloudmap, self.app.wizard_action_row.winfo_children()
+        )
+        self.assertEqual(
+            self.app.btn_wizard_cloudmap.cget("text"), "🌤️ 云图查看/编辑"
+        )
+        self.assertEqual(str(self.app.btn_wizard_cloudmap.cget("state")), "disabled")
+        slaves = list(self.app.wizard_action_row.pack_slaves())
+        self.assertEqual(
+            slaves.index(self.app.btn_wizard_cloudmap),
+            slaves.index(self.app.btn_wizard_env) + 1,
+        )
+
+        work_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, work_dir, True)
+        os.makedirs(os.path.join(work_dir, "04-WT输出"), exist_ok=True)
+        self.app.project_work_dir = work_dir
+        self.app._wizard_refresh()
+        self.assertEqual(str(self.app.btn_wizard_cloudmap.cget("state")), "normal")
+
+        dat = os.path.join(work_dir, "04-WT输出",
+                           "demo_map_S4_surfer_Mapping(1)_H185.dat")
+        with patch.object(WT_Launcher.filedialog, "askopenfilename",
+                          return_value=dat) as ask, \
+                patch.object(WT_Launcher.subprocess, "Popen") as popen:
+            self.app.btn_wizard_cloudmap.invoke()
+        ask.assert_called_once()
+        self.assertEqual(ask.call_args.kwargs["initialdir"],
+                         os.path.join(work_dir, "04-WT输出"))
+        cmd = popen.call_args.args[0]
+        self.assertTrue(cmd[1].endswith("mup_cloudmap_viewer.py"))
+        self.assertEqual(cmd[2:], ["--dat", dat, "--project", work_dir])
+
+    def test_wizard_cloudmap_button_cancel_and_missing_project(self):
+        work_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, work_dir, True)
+        self.app.project_work_dir = work_dir
+        self.app._wizard_refresh()
+        with patch.object(WT_Launcher.filedialog, "askopenfilename",
+                          return_value="") as ask, \
+                patch.object(WT_Launcher.subprocess, "Popen") as popen:
+            self.app.btn_wizard_cloudmap.invoke()
+        ask.assert_called_once()
+        popen.assert_not_called()
+
+        # 未选项目时按钮禁用；直接调用方法仍给出明确提示（不静默）。
+        self.app.project_work_dir = ""
+        self.app._wizard_refresh()
+        self.assertEqual(str(self.app.btn_wizard_cloudmap.cget("state")), "disabled")
+        self.app._wizard_open_cloudmap_viewer()
+        self.assertEqual(self.app._datalayer_dlg.call_args.args[0], "showinfo")
+
     def test_preview_dialog_respects_ui_notes_and_has_header_viz_button(self):
         work_dir = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, work_dir, True)
