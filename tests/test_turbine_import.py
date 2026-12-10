@@ -35,11 +35,14 @@ def _write_wtg(path: Path, points="", air_density="1.225", rotor="220",
     return path
 
 
+# .wtg 的 PowerOutput 单位是 W（MUP 原生导入 ÷1000 成 kW），样例 6250 kW
+# 机型写作 6250000 W；解析后的 power_kw 仍是 kW。
 GOLDEN_POINTS = "".join(
     '      <DataPoint WindSpeed="{s}" PowerOutput="{p}" ThrustCoEfficient="{c}"/>\n'.format(
         s=3.0 + 0.5 * i,
-        p=[0.0, 42.0, 115.0, 235.0, 410.0, 645.0, 950.0, 1330.0, 1800.0, 2370.0, 3050.0,
-           3830.0, 4700.0, 5600.0, 6250.0][i] if i < 15 else 6250.0,
+        p=1000.0 * ([0.0, 42.0, 115.0, 235.0, 410.0, 645.0, 950.0, 1330.0, 1800.0,
+                     2370.0, 3050.0, 3830.0, 4700.0, 5600.0, 6250.0][i]
+                    if i < 15 else 6250.0),
         c=round(0.82 - 0.01 * i, 2))
     for i in range(35))
 

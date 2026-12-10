@@ -445,8 +445,8 @@ class TestMultiDensityBlobBatch(unittest.TestCase):
                 data = mds.read_dataset(inp.power_blob)
                 self.assertEqual(data.table_name, "curvevalues")
                 self.assertEqual(len(data.rows), 10)
-                # 第二行：wind=3.5，power=(idx+1)MW，thrust=0.8
-                self.assertEqual(data.rows[1], (t._f32(3.5), t._f32(1.0 + idx)))
+                # 第二行：wind=3.5，power=(idx+1)*1000 kW（库内曲线按 kW 存），thrust=0.8
+                self.assertEqual(data.rows[1], (t._f32(3.5), t._f32(1000.0 * (1 + idx))))
                 self.assertEqual(mds.read_dataset(inp.thrust_blob).rows[1],
                                  (t._f32(3.5), t._f32(0.8)))
             # 各套 blob 互不串（密度不同 → 内容不同）

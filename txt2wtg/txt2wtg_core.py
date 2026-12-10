@@ -214,10 +214,14 @@ def generate_wtg(data, rotor_diameter, rated_power, cut_in, cut_out,
 
     table = ET.SubElement(perf, "DataTable")
     for ws, power, ct in data:
+        # .wtg 的 PowerOutput 单位是 **W**（TXT 输入是 kW）。
+        # MUP 1.10.1 原生导入 `CreatePowerCurvesFromWTG` 会把它 ÷1000 成 kW
+        # 再四舍五入 3 位；若这里直接写 kW，MUP 曲线会整体小 1000 倍
+        # （内网 2026-12-10 实测：6250 kW 显示为 6.25 kW）。
         ET.SubElement(
             table, "DataPoint",
             WindSpeed=f"{ws:.1f}",
-            PowerOutput=f"{power:.1f}",
+            PowerOutput=f"{power * 1000.0:.1f}",
             ThrustCoEfficient=f"{ct:.3f}",
         )
 

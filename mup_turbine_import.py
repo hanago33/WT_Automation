@@ -66,6 +66,7 @@ import argparse
 import copy
 import hashlib
 import json
+import re
 import struct
 import sys
 import uuid
@@ -651,6 +652,33 @@ def _clear_wtg_cache() -> None:
     _WTG_CACHE.clear()
 
 
+_DESCRIPTION_POWER = re.compile(
+    r"([0-9]+(?:\.[0-9]+)?)\s*(kW|MW|千瓦|兆瓦)", re.IGNORECASE)
+
+
+def _legacy_kw_unit_warning(description: str, points: list[CurvePoint]) -> str:
+    """描述额定功率与曲线峰值差约 1000 倍 → 文件仍按旧 kW 口径写 PowerOutput。
+
+    .wtg 的 PowerOutput 按 W 解析（MUP 原生导入 ÷1000 成 kW）。旧版 txt2wtg
+    直接写 kW，MUP 里的曲线会小 1000 倍。这里只提示、不改写数据：无法可靠
+    区分“功率本来就很小的机型”和口径错误，静默换算反而危险。
+    """
+    match = _DESCRIPTION_POWER.search(description or "")
+    if not match or not points:
+        return ""
+    depicted = float(match.group(1))
+    if match.group(2).lower() in ("mw", "兆瓦"):
+        depicted *= 1000.0
+    if depicted <= 0:
+        return ""
+    peak = max(p.power_kw for p in points)
+    if peak > 0 and peak < depicted / 100.0:
+        return ("；警告：PowerOutput 疑似仍按旧 kW 口径写入（曲线峰值 {:.4g} kW，"
+                "描述额定 {:.4g} kW）。MUP 会把曲线再 ÷1000；"
+                "请用新版 txt2wtg 重新生成该文件".format(peak, depicted))
+    return ""
+
+
 def parse_wtg(path: Path) -> ImportResult:
     """解析 Windographer .wtg：根属性 + 每张 PerformanceTable 的 DataPoint。
 
@@ -725,9 +753,12 @@ def parse_wtg(path: Path) -> ImportResult:
         points: list[CurvePoint] = []
         for idx, dp in enumerate(data_tables[0].findall("./DataPoint")):
             try:
+                # .wtg 的 PowerOutput 单位是 W（MUP 原生导入 ÷1000 成 kW：
+                # CreatePowerCurvesFromWTG 的 IL：ldc.r4 1000.0 / div / Round(3)）。
+                # 曲线对象/库内 blob 全部按 kW 处理，所以这里统一折算成 kW。
                 points.append(CurvePoint(
                     wind_speed=float(dp.get("WindSpeed")),
-                    power_kw=float(dp.get("PowerOutput")),
+                    power_kw=float(dp.get("PowerOutput")) / 1000.0,
                     thrust_ct=float(dp.get("ThrustCoEfficient")),
                 ))
             except (TypeError, ValueError):
@@ -749,7 +780,9 @@ def parse_wtg(path: Path) -> ImportResult:
     # 单表形状：第一套即全部（老调用方读 points / air_density）。
     first = wtg.curves[0]
     wtg.air_density, wtg.points = first.air_density, first.points
-    res = ImportResult(True, ImportCode.OK, ".wtg 解析完成",
+    res = ImportResult(True, ImportCode.OK,
+                        ".wtg 解析完成" + _legacy_kw_unit_warning(
+                            wtg.description, wtg.points),
                         data={"wtg_meta": wtg.to_meta(),
                               "points": [{"wind_speed": p.wind_speed, "power_kw": p.power_kw,
                                           "thrust_ct": p.thrust_ct} for p in wtg.points],
@@ -794,10 +827,15 @@ _BLOB_COLUMNS = (mds.ColumnSpec("bin", "single"), mds.ColumnSpec("value", "singl
 
 
 def _blob_cells(points: list[CurvePoint], mode: str) -> tuple[tuple[float, float], ...]:
-    """与历史宿主 Convert-Point 同序：bin=wind_speed，value=power/1000 或 ct。"""
+    """与历史宿主 Convert-Point 同序：bin=wind_speed，value=power_kw 或 ct。
+
+    库内曲线值的单位是 **kW**（MUP 曲线编辑器按 kW 显示）；.wtg 里的 W 已在
+    ``parse_wtg`` 折算成 kW，这里不能再除 1000（旧实现多除一次，导致内网
+    自动化建出的功率曲线整体小 1000 倍）。
+    """
     rows: list[tuple[float, float]] = []
     for point in points:
-        value = (float(point.power_kw) / 1000.0) if mode == "power" else float(point.thrust_ct)
+        value = float(point.power_kw) if mode == "power" else float(point.thrust_ct)
         rows.append((float(point.wind_speed), value))
     return tuple(rows)
 
