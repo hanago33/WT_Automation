@@ -192,8 +192,18 @@ ValueType: string; ValueName: "{app}\python\WTOutput.exe"; ValueData: "~ RUNASAD
 
 - 按前缀自动识别 `db_*.txt`、`ftp_*.txt`、`hpc_*.txt`，复制到 `{app}\Password\`（保留原文件名）
 - 生成 `%LOCALAPPDATA%\WT_Automation\mup_profiles.json`，`db.sqlPasswordFile` / `vault.passwordFile` / `hpc.passwordFile` 指向这三个文件
+- 安装向导的「安装向导」配置写入 **`customProfiles`**（不是 `profiles`）。`profiles` 只是 MUP 命名连接的覆盖层；写成 `profiles` 时，没有同名 MUP 连接就会静默不显示，凭据和 TLS 选择都会失效
 - **已有 `mup_profiles.json` 时不覆盖**（保护现场既存配置）
-- 目录留空、或文件夹里没有匹配文件时跳过，并提示"凭据未导入"
+- 目录留空、或文件夹里没有匹配文件时跳过；只勾了 TLS 选项时仍会生成最小初始配置
+
+**3.1 内网自签证书（可选，默认不勾选）**
+
+凭据页之后新增一页「内网自签证书（可选）」：
+
+- 默认不勾选，保持 Python 默认的 TLS 证书校验；
+- 只有用户明确勾选「跳过 TLS 证书校验（仅内网自签证书）」时，安装器才把 `hpc.insecureTls=true` 写进初始连接配置；
+- 已有配置时安装器不覆盖，并提示到程序「连接配置」里显式勾选；
+- 该选项只影响发送到 HPC 的 TLS 校验，连接仍然加密，但不再验证服务器身份。仅在无法导入受信任根证书的封闭内网使用。
 
 **4. `payload\app\manifest.sha256`**
 

@@ -202,6 +202,66 @@ class TestStoreAndOverrides:
         _assert_no_secret_values(saved)
         assert saved["profiles"]["Sandbox SQL Server"]["db"]["database"] == "MUPDB_sandbox2"
 
+    def test_explicit_insecure_tls_choice_persists(self, tmp_path, monkeypatch):
+        """默认不跳过 TLS；连接配置显式勾选后必须落盘并在应用时生效。
+
+        2026-12-10 决策：不做「安装器无条件写 insecureTls:true」的默认降级，
+        只保留用户在连接配置里的显式选择。本用例锁住 false → true → 环境变量
+        的完整链路，防止以后又把勾选态丢掉（等于悄悄恢复默认校验）。
+        """
+        _no_install(monkeypatch)
+        _store_file(tmp_path, monkeypatch)
+        config = _write_mup_config(tmp_path / "user.config")
+
+        base = next(p for p in mp.effective_profiles(config_path=config)
+                    if p["name"] == "Sandbox SQL Server")
+        assert base["hpc"]["insecureTls"] is False
+
+        # 同时切成 Windows 认证，避免测试夹具里的 SQL 用户没有配对口令文件而
+        # 让 apply_profile 在 TLS 之前失败（与本用例无关）。
+        mp.save_profile("Sandbox SQL Server",
+                        {"db": {"connectionMode": "windows", "login": ""},
+                         "hpc": {"insecureTls": True}},
+                        config_path=config)
+        saved = next(p for p in mp.effective_profiles(config_path=config)
+                     if p["name"] == "Sandbox SQL Server")
+        assert saved["hpc"]["insecureTls"] is True
+
+        env = {}
+        mp.apply_profile(saved, env=env)
+        assert env["MUP_SEND_INSECURE_TLS"] == "1"
+
+    def test_installer_custom_profile_is_effective(self, tmp_path):
+        """安装器写 customProfiles 的「安装向导」必须真的出现在连接配置里。
+
+        2026-12-10 发现：安装器旧实现把 profile 写到 ``store.profiles``，而该
+        字典只是 MUP 命名连接的覆盖层；没有同名 MUP 连接时整个 profile（包括
+        凭据和 TLS 选择）都不会出现在 ``effective_profiles``，属于静默失效。
+        """
+        store = {
+            "version": 1,
+            "active": "安装向导",
+            "profiles": {},
+            "customProfiles": [{
+                "name": "安装向导",
+                "db": {"supported": True, "backend": "dotnet"},
+                "vault": {},
+                "hpc": {"insecureTls": True},
+                "mup": {},
+            }],
+            "mupLogins": [],
+        }
+        config = tmp_path / "missing.config"
+        profiles = mp.effective_profiles(store=store, config_path=config)
+        installer = next(p for p in profiles if p["name"] == "安装向导")
+        assert installer["source"] == "custom"
+        assert installer["hpc"]["insecureTls"] is True
+        assert mp.active_profile(store=store, config_path=config)["name"] == "安装向导"
+
+        env = {}
+        mp.apply_profile(installer, env=env)
+        assert env["MUP_SEND_INSECURE_TLS"] == "1"
+
     def test_rejects_password_material(self, tmp_path, monkeypatch):
         _no_install(monkeypatch)
         _store_file(tmp_path, monkeypatch)

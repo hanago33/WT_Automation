@@ -95,6 +95,7 @@ var
   MupDir: String;
   SqlcmdFound: String;
   CredPage: TInputDirWizardPage;
+  TlsPage: TInputOptionWizardPage;
 
 { --- MUP 安装探测：与 mup_profiles.py 的候选盘符保持一致 --- }
 function DetectMupDir(): String;
@@ -246,33 +247,47 @@ var
   SrcDir, PwDir, ProfileDir, ProfilePath: String;
   SaName, FtpName, HpcName: String;
   DbPathJ, FtpPathJ, HpcPathJ: String;
-  DbFields, VaultJson, HpcJson, Json: String;
+  DbFields, VaultJson, HpcFields, HpcJson, Json: String;
+  HasTls: Boolean;
 begin
   SrcDir := Trim(CredPage.Values[0]);
-  if (SrcDir = '') or (not DirExists(SrcDir)) then
-    Exit;
+  HasTls := TlsPage.Values[0];
+  SaName := ''; FtpName := ''; HpcName := '';
 
   PwDir := ExpandConstant('{app}\Password');
   if not DirExists(PwDir) then
     ForceDirectories(PwDir);
 
-  CopyByPrefix(SrcDir, PwDir, 'db', SaName);
-  CopyByPrefix(SrcDir, PwDir, 'ftp', FtpName);
-  CopyByPrefix(SrcDir, PwDir, 'hpc', HpcName);
-
-  if (SaName = '') and (FtpName = '') and (HpcName = '') then
+  if SrcDir <> '' then
   begin
-    MsgBox('所选文件夹里没有找到 db_*.txt / ftp_*.txt / hpc_*.txt，凭据未导入。' + #13#10 +
-           '可以稍后在程序内配置，或重新运行安装并选择正确目录。',
-           mbInformation, MB_OK);
+    if not DirExists(SrcDir) then
+      Exit;
+    CopyByPrefix(SrcDir, PwDir, 'db', SaName);
+    CopyByPrefix(SrcDir, PwDir, 'ftp', FtpName);
+    CopyByPrefix(SrcDir, PwDir, 'hpc', HpcName);
+  end;
+
+  if (SaName = '') and (FtpName = '') and (HpcName = '') and (not HasTls) then
+  begin
+    if SrcDir <> '' then
+      MsgBox('所选文件夹里没有找到 db_*.txt / ftp_*.txt / hpc_*.txt，凭据未导入。' + #13#10 +
+             '可以稍后在程序内配置，或重新运行安装并选择正确目录。',
+             mbInformation, MB_OK);
     Exit;
   end;
 
-  { 已有配置优先：安装器不覆盖用户既存的 profile }
+  { 已有配置优先：安装器不覆盖用户既存的 profile。此时即使勾了 TLS，
+    也请用户在程序的「连接配置」里显式勾选，避免静默改用户配置。 }
   ProfileDir := ExpandConstant('{localappdata}\WT_Automation');
   ProfilePath := ProfileDir + '\mup_profiles.json';
   if FileExists(ProfilePath) then
+  begin
+    if HasTls then
+      MsgBox('检测到已有连接配置，安装器不会覆盖。' + #13#10 +
+             '请打开程序「连接配置」，勾选「跳过 TLS 校验（仅内网自签证书）」并保存。',
+             mbInformation, MB_OK);
     Exit;
+  end;
 
   DbPathJ := ''; FtpPathJ := ''; HpcPathJ := '';
   if SaName <> '' then
@@ -300,22 +315,34 @@ begin
   if FtpPathJ <> '' then
     VaultJson := '{"kind": "ftp", "passwordFile": "' + FtpPathJ + '"}';
 
-  HpcJson := '{}';
+  HpcFields := '';
   if HpcPathJ <> '' then
-    HpcJson := '{"passwordFile": "' + HpcPathJ + '"}';
+    HpcFields := '"passwordFile": "' + HpcPathJ + '"';
+  if HasTls then
+  begin
+    if HpcFields <> '' then
+      HpcFields := HpcFields + ', ';
+    HpcFields := HpcFields + '"insecureTls": true';
+  end;
+  HpcJson := '{' + HpcFields + '}';
 
+  { 注意：必须写到 customProfiles。mup_profiles.effective_profiles 只把
+    store.profiles 当作 MUP 命名连接的覆盖层；若这里继续写 profiles 下的
+    「安装向导」，没有同名 MUP 连接时该 profile 根本不会出现在连接配置里，
+    凭据和 TLS 选择都会静默失效。 }
   Json := '{' + #13#10 +
           '  "version": 1,' + #13#10 +
           '  "active": "安装向导",' + #13#10 +
-          '  "profiles": {' + #13#10 +
-          '    "安装向导": {' + #13#10 +
+          '  "profiles": {},' + #13#10 +
+          '  "customProfiles": [' + #13#10 +
+          '    {' + #13#10 +
           '      "name": "安装向导",' + #13#10 +
           '      "db": {' + DbFields + '},' + #13#10 +
           '      "vault": ' + VaultJson + ',' + #13#10 +
-          '      "hpc": ' + HpcJson + #13#10 +
+          '      "hpc": ' + HpcJson + ',' + #13#10 +
+          '      "mup": {}' + #13#10 +
           '    }' + #13#10 +
-          '  },' + #13#10 +
-          '  "customProfiles": [],' + #13#10 +
+          '  ],' + #13#10 +
           '  "mupLogins": []' + #13#10 +
           '}';
 
@@ -343,6 +370,17 @@ begin
     'Password');
   // TInputDirWizardPage.Add 只接受一个提示参数
   CredPage.Add('Password 文件夹：');
+
+  // 内网自签证书：默认不勾选。只有用户明确勾选时，才把 insecureTls=true
+  // 写进安装器生成的初始连接配置；不在代码里做无条件默认降级。
+  TlsPage := CreateInputOptionPage(CredPage.ID,
+    '内网自签证书（可选）',
+    'TLS 证书校验',
+    '仅当 HPC/发送端使用自签证书、且无法导入受信任根证书时勾选。' +
+    '勾选后安装器会把 insecureTls=true 写入初始连接配置；取消勾选则保持默认校验。',
+    False,
+    False);
+  TlsPage.Add('跳过 TLS 证书校验（仅内网自签证书）');
 end;
 
 { --- 安装前：探测 MUP；缺失只警告不中止（允许先装工具后装 MUP） --- }
