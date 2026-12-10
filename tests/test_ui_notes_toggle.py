@@ -194,7 +194,10 @@ class TestUiNotesToggleWizard(unittest.TestCase):
             self.app.btn_wizard_cloudmap.cget("text"), "🌤️ 云图查看/编辑"
         )
         self.assertEqual(str(self.app.btn_wizard_cloudmap.cget("state")), "disabled")
-        slaves = list(self.app.wizard_action_row.pack_slaves())
+        slaves = sorted(
+            self.app.wizard_action_row.grid_slaves(),
+            key=lambda w: (int(w.grid_info()["row"]), int(w.grid_info()["column"])),
+        )
         self.assertEqual(
             slaves.index(self.app.btn_wizard_cloudmap),
             slaves.index(self.app.btn_wizard_env) + 1,

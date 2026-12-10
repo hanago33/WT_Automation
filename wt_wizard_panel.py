@@ -150,6 +150,130 @@ def wizard_card(app, parent, number, title, subtitle, tint=None, border=None):
     return card, body
 
 
+def _layout_step1_action_row(action_row, preview_btn, action_sep, env_btn, cloudmap_btn, mode):
+    """按宽/窄模式排布第 1 步主操作行，保持 1 主 + 2 次级层次与阅读顺序。"""
+    pad8 = wt_dpi.scale(8)
+    pad4 = wt_dpi.scale(4)
+    if mode == "narrow":
+        action_sep.grid_remove()
+        preview_btn.grid(row=0, column=0, columnspan=2, sticky="nsw", padx=0, pady=(0, pad8))
+        env_btn.grid(row=1, column=0, columnspan=1, sticky="nsw", padx=(0, pad8), pady=0)
+        cloudmap_btn.grid(row=1, column=1, columnspan=1, sticky="nsw", padx=0, pady=0)
+    else:
+        preview_btn.grid(row=0, column=0, columnspan=1, sticky="nsw", padx=(0, pad8), pady=0)
+        action_sep.grid(row=0, column=1, sticky="ns", padx=(0, pad8), pady=(pad4, pad4))
+        env_btn.grid(row=0, column=2, columnspan=1, sticky="nsw", padx=(0, pad8), pady=0)
+        cloudmap_btn.grid(row=0, column=3, columnspan=1, sticky="nsw", padx=0, pady=0)
+
+
+def _bind_step1_responsive_layout(
+    step1,
+    workdir_label,
+    mat_card,
+    mat_labels,
+    action_row,
+    preview_btn,
+    action_sep,
+    env_btn,
+    cloudmap_btn,
+    mat_padx,
+    mat_col_gap,
+):
+    """为第 1 步卡片绑定 120ms 去抖的宽度自适应（换行宽度与窄窗两行切换）。"""
+    state = {
+        "after_id": None,
+        "applied_width": None,
+        "mode": "wide",
+        "workdir_wrap": None,
+        "mat_wrap": None,
+    }
+
+    def _apply():
+        state["after_id"] = None
+        try:
+            if not step1.winfo_exists():
+                return
+            avail = int(step1.winfo_width() or 0)
+        except tk.TclError:
+            return
+        if avail <= 1 or avail == state["applied_width"]:
+            return
+        state["applied_width"] = avail
+
+        # 1. 工作目录标签随卡片可用宽度自动换行
+        workdir_wrap = max(wt_dpi.scale(240), avail - wt_dpi.scale(8))
+        if workdir_wrap != state["workdir_wrap"]:
+            state["workdir_wrap"] = workdir_wrap
+            try:
+                workdir_label.config(wraplength=workdir_wrap)
+            except tk.TclError:
+                pass
+
+        # 2. 材料体检卡 3 列等宽单元格随宽度换行，避免窄窗口截断
+        mat_inner = avail - 2 * mat_padx - 2 * mat_col_gap - wt_dpi.scale(12)
+        col_wrap = max(wt_dpi.scale(80), mat_inner // 3)
+        if col_wrap != state["mat_wrap"]:
+            state["mat_wrap"] = col_wrap
+            for lbl in mat_labels:
+                try:
+                    lbl.config(wraplength=col_wrap)
+                except tk.TclError:
+                    pass
+
+        # 3. 主操作行在窄窗口下切换为两行（主操作独行，2 个查看入口成组在第二行），带滞回防抖动
+        try:
+            needed_wide = (
+                int(preview_btn.winfo_reqwidth() or 0)
+                + int(env_btn.winfo_reqwidth() or 0)
+                + int(cloudmap_btn.winfo_reqwidth() or 0)
+                + wt_dpi.scale(28)
+            )
+        except tk.TclError:
+            return
+        hyst = wt_dpi.scale(24)
+        cur_mode = state["mode"]
+        new_mode = cur_mode
+        if cur_mode == "wide" and avail < needed_wide:
+            new_mode = "narrow"
+        elif cur_mode == "narrow" and avail >= needed_wide + hyst:
+            new_mode = "wide"
+        if new_mode != cur_mode:
+            state["mode"] = new_mode
+            try:
+                _layout_step1_action_row(
+                    action_row, preview_btn, action_sep, env_btn, cloudmap_btn, new_mode
+                )
+            except tk.TclError:
+                pass
+
+    def _on_configure(event):
+        new_w = int(getattr(event, "width", 0) or 0)
+        if new_w <= 1 or new_w == state["applied_width"]:
+            return
+        old_id = state["after_id"]
+        if old_id is not None:
+            try:
+                step1.after_cancel(old_id)
+            except tk.TclError:
+                pass
+        try:
+            state["after_id"] = step1.after(120, _apply)
+        except tk.TclError:
+            state["after_id"] = None
+
+    def _on_destroy(_event=None):
+        old_id = state["after_id"]
+        state["after_id"] = None
+        if old_id is not None:
+            try:
+                step1.after_cancel(old_id)
+            except tk.TclError:
+                pass
+
+    step1.bind("<Configure>", _on_configure, add="+")
+    step1.bind("<Destroy>", _on_destroy, add="+")
+
+
 def wizard_adv_entry(app, parent, row, label, variable, browse=False):
     theme = app.theme
     tk.Label(parent, text=label, bg=theme["card"], fg=theme["text"],
@@ -235,18 +359,20 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
     row1.pack(fill=tk.X)
     app.btn_wizard_workdir = tk.Button(
         row1, text="📁 选择项目文件夹…", command=app._wizard_pick_work_dir,
-        bg=theme["primary"], fg="#ffffff", relief=tk.FLAT, padx=16, pady=6,
+        bg=theme["primary"], fg="#ffffff", relief=tk.FLAT,
+        padx=wt_dpi.scale(16), pady=wt_dpi.scale(6),
         cursor="hand2", font=("Microsoft YaHei UI", 10, "bold"),
-        activebackground=theme["primary_hover"],
+        activebackground=theme["primary_hover"], activeforeground="#ffffff",
     )
     app.btn_wizard_workdir.pack(side=tk.LEFT)
     app.btn_wizard_more = tk.Button(
         row1, text="⋯ 更多", command=app._wizard_open_more_menu,
-        bg=theme["panel_soft"], fg=theme["text_secondary"], relief=tk.FLAT,
-        padx=10, pady=4, cursor="hand2", font=("Microsoft YaHei UI", 9),
-        activebackground=theme["secondary_active"],
+        bg=theme["secondary"], fg=theme["text_secondary"], relief=tk.FLAT,
+        padx=wt_dpi.scale(10), pady=wt_dpi.scale(3), cursor="hand2",
+        font=("Microsoft YaHei UI", 9),
+        activebackground=theme["secondary_active"], activeforeground=theme["text"],
     )
-    app.btn_wizard_more.pack(side=tk.LEFT, padx=(8, 0))
+    app.btn_wizard_more.pack(side=tk.LEFT, padx=(wt_dpi.scale(8), 0))
     app.wizard_more_menu = tk.Menu(app.btn_wizard_more, tearoff=0)
     app.wizard_more_menu.add_command(
         label="🔄 重新读取解析", command=lambda: app._wizard_reparse_project())
@@ -262,14 +388,14 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
     app.wizard_workdir_label = tk.Label(
         step1, textvariable=app.wizard_workdir_var, bg=theme["card"],
         fg=theme["muted"], font=("Microsoft YaHei UI", 9), anchor="w",
-        justify="left", wraplength=wt_dpi.scale(920),
+        justify="left", wraplength=wt_dpi.scale(680),
     )
-    app.wizard_workdir_label.pack(fill=tk.X, pady=(4, 0))
+    app.wizard_workdir_label.pack(fill=tk.X, pady=(wt_dpi.scale(2), 0))
 
     # 高级选项（站点名/输出目录）：由「⋯ 更多」菜单控制显示/收起，默认不占版面
     app._wizard_adv_visible = False
     app.wizard_advanced_frame = tk.Frame(
-        step1, bg=theme["card"], padx=14, pady=10,
+        step1, bg=theme["card"], padx=wt_dpi.scale(12), pady=wt_dpi.scale(8),
         highlightthickness=1, highlightbackground=theme["border"],
     )
     app.wizard_advanced_frame.columnconfigure(1, weight=1)
@@ -278,14 +404,20 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
     wizard_adv_entry(app, app.wizard_advanced_frame, 0, "站点名覆盖（可空）", app.wizard_site_var)
     wizard_adv_entry(app, app.wizard_advanced_frame, 1, "输出目录（可空）", app.wizard_out_var, browse=True)
 
-    # 材料就绪体检卡 (wizard_mat_card: 6 格指标展示，字号放大、排版更清晰)
+    # 材料就绪体检卡 (wizard_mat_card: 3 列 × 2 行等宽网格 + 行间细分隔线)
+    _mat_padx = wt_dpi.scale(16)
+    _mat_pady = wt_dpi.scale(12)
+    _mat_col_gap = wt_dpi.scale(16)
+    _mat_row_gap = wt_dpi.scale(8)
     app.wizard_mat_card = tk.Frame(
-        step1, bg=theme["panel_soft"], padx=12, pady=10,
+        step1, bg=theme["panel_soft"], padx=_mat_padx, pady=_mat_pady,
         highlightthickness=1, highlightbackground=theme["border"],
     )
-    app.wizard_mat_card.pack(fill=tk.X, pady=(10, 0))
-    for col_idx in range(3):
-        app.wizard_mat_card.columnconfigure(col_idx, weight=1)
+    app.wizard_mat_card.pack(fill=tk.X, pady=(wt_dpi.scale(12), 0))
+    for col_idx in (0, 2, 4):
+        app.wizard_mat_card.columnconfigure(col_idx, weight=1, uniform="mat_col")
+    for spacer_col in (1, 3):
+        app.wizard_mat_card.columnconfigure(spacer_col, weight=0, minsize=_mat_col_gap)
 
     app.wizard_mat_site_var = tk.StringVar(value="○ 站点工程: 未识别")
     app.wizard_mat_terrain_var = tk.StringVar(value="○ 地形 DEM: 未识别")
@@ -295,75 +427,127 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
     app.wizard_mat_coverage_var = tk.StringVar(value="○ 计算域覆盖: 在“项目参数设置”里查看")
 
     _mat_font = ("Microsoft YaHei UI", 10, "bold")
+    _mat_init_wrap = wt_dpi.scale(200)
     # Row 0 of mat card: 站点工程, 地形 DEM, 机组排布
     app.wizard_mat_site_label = tk.Label(
         app.wizard_mat_card, textvariable=app.wizard_mat_site_var,
-        bg=theme["panel_soft"], fg=theme["text"], font=_mat_font, anchor="w",
+        bg=theme["panel_soft"], fg=theme["text"], font=_mat_font,
+        anchor="nw", justify="left", wraplength=_mat_init_wrap,
     )
-    app.wizard_mat_site_label.grid(row=0, column=0, sticky="ew", padx=8, pady=4)
+    app.wizard_mat_site_label.grid(
+        row=0, column=0, sticky="nsew", padx=0, pady=(0, _mat_row_gap))
     app.wizard_mat_terrain_label = tk.Label(
         app.wizard_mat_card, textvariable=app.wizard_mat_terrain_var,
-        bg=theme["panel_soft"], fg=theme["text"], font=_mat_font, anchor="w",
+        bg=theme["panel_soft"], fg=theme["text"], font=_mat_font,
+        anchor="nw", justify="left", wraplength=_mat_init_wrap,
     )
-    app.wizard_mat_terrain_label.grid(row=0, column=1, sticky="ew", padx=8, pady=4)
+    app.wizard_mat_terrain_label.grid(
+        row=0, column=2, sticky="nsew", padx=0, pady=(0, _mat_row_gap))
     app.wizard_mat_turbines_label = tk.Label(
         app.wizard_mat_card, textvariable=app.wizard_mat_turbines_var,
-        bg=theme["panel_soft"], fg=theme["text"], font=_mat_font, anchor="w",
+        bg=theme["panel_soft"], fg=theme["text"], font=_mat_font,
+        anchor="nw", justify="left", wraplength=_mat_init_wrap,
     )
-    app.wizard_mat_turbines_label.grid(row=0, column=2, sticky="ew", padx=8, pady=4)
+    app.wizard_mat_turbines_label.grid(
+        row=0, column=4, sticky="nsew", padx=0, pady=(0, _mat_row_gap))
 
-    # Row 1 of mat card: 测风塔, 中心半径, 计算域覆盖
+    # 行间细分隔线，仅使用主题既有 border 键
+    tk.Frame(
+        app.wizard_mat_card, height=1, bg=theme["border"],
+    ).grid(row=1, column=0, columnspan=5, sticky="ew", pady=(0, _mat_row_gap))
+
+    # Row 2 of mat card: 测风塔, 中心半径, 计算域覆盖
     app.wizard_mat_masts_label = tk.Label(
         app.wizard_mat_card, textvariable=app.wizard_mat_masts_var,
-        bg=theme["panel_soft"], fg=theme["text"], font=_mat_font, anchor="w",
+        bg=theme["panel_soft"], fg=theme["text"], font=_mat_font,
+        anchor="nw", justify="left", wraplength=_mat_init_wrap,
     )
-    app.wizard_mat_masts_label.grid(row=1, column=0, sticky="ew", padx=8, pady=4)
+    app.wizard_mat_masts_label.grid(
+        row=2, column=0, sticky="nsew", padx=0, pady=0)
     app.wizard_mat_domain_label = tk.Label(
         app.wizard_mat_card, textvariable=app.wizard_mat_domain_var,
-        bg=theme["panel_soft"], fg=theme["text"], font=_mat_font, anchor="w",
+        bg=theme["panel_soft"], fg=theme["text"], font=_mat_font,
+        anchor="nw", justify="left", wraplength=_mat_init_wrap,
     )
-    app.wizard_mat_domain_label.grid(row=1, column=1, sticky="ew", padx=8, pady=4)
+    app.wizard_mat_domain_label.grid(
+        row=2, column=2, sticky="nsew", padx=0, pady=0)
     app.wizard_mat_coverage_label = tk.Label(
         app.wizard_mat_card, textvariable=app.wizard_mat_coverage_var,
-        bg=theme["panel_soft"], fg=theme["text"], font=_mat_font, anchor="w",
+        bg=theme["panel_soft"], fg=theme["text"], font=_mat_font,
+        anchor="nw", justify="left", wraplength=_mat_init_wrap,
     )
-    app.wizard_mat_coverage_label.grid(row=1, column=2, sticky="ew", padx=8, pady=4)
+    app.wizard_mat_coverage_label.grid(
+        row=2, column=4, sticky="nsew", padx=0, pady=0)
 
-    # 主操作行（突出展示参数设置与覆盖可视化入口）
+    # 主操作行（1 主入口 + 2 次级查看入口成组；窄窗口自适应两行，保持阅读顺序）
     app.wizard_action_row = tk.Frame(step1, bg=theme["card"])
-    app.wizard_action_row.pack(fill=tk.X, pady=(10, 0))
+    app.wizard_action_row.pack(fill=tk.X, pady=(wt_dpi.scale(12), 0))
     app.btn_wizard_preview = tk.Button(
         app.wizard_action_row, text="🔎 项目参数设置",
         command=app._wizard_open_project_preview,
         bg=theme["primary"], fg="#ffffff", relief=tk.FLAT,
-        padx=16, pady=6, cursor="hand2", font=("Microsoft YaHei UI", 10, "bold"),
-        activebackground=theme["primary_hover"], state=tk.DISABLED,
+        padx=wt_dpi.scale(16), pady=wt_dpi.scale(6), cursor="hand2",
+        font=("Microsoft YaHei UI", 10, "bold"),
+        activebackground=theme["primary_hover"], activeforeground="#ffffff",
+        state=tk.DISABLED,
     )
-    app.btn_wizard_preview.pack(side=tk.LEFT)
     _attach_tooltip(
         app.btn_wizard_preview,
         "查看输入材料、计算核数、分幅扫描/挂载与本地 tif 添加。",
+    )
+    _action_sep = tk.Frame(
+        app.wizard_action_row, width=1, bg=theme["border_dark"],
     )
     app.btn_wizard_env = tk.Button(
         app.wizard_action_row, text="🗺️ 查看地形/粗糙度覆盖",
         command=lambda: app._wizard_open_project_preview(open_map=True),
         bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
-        padx=16, pady=6, cursor="hand2", font=("Microsoft YaHei UI", 10, "bold"),
-        activebackground=theme["secondary_active"], state=tk.DISABLED,
+        padx=wt_dpi.scale(12), pady=wt_dpi.scale(6), cursor="hand2",
+        font=("Microsoft YaHei UI", 10),
+        activebackground=theme["secondary_active"], activeforeground=theme["text"],
+        state=tk.DISABLED,
     )
-    app.btn_wizard_env.pack(side=tk.LEFT, padx=(10, 0))
     app.btn_wizard_cloudmap = tk.Button(
         app.wizard_action_row, text="🌤️ 云图查看/编辑",
         command=app._wizard_open_cloudmap_viewer,
         bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
-        padx=16, pady=6, cursor="hand2", font=("Microsoft YaHei UI", 10, "bold"),
-        activebackground=theme["secondary_active"], state=tk.DISABLED,
+        padx=wt_dpi.scale(12), pady=wt_dpi.scale(6), cursor="hand2",
+        font=("Microsoft YaHei UI", 10),
+        activebackground=theme["secondary_active"], activeforeground=theme["text"],
+        state=tk.DISABLED,
     )
-    app.btn_wizard_cloudmap.pack(side=tk.LEFT, padx=(10, 0))
     _attach_tooltip(
         app.btn_wizard_cloudmap,
         "打开综合结果的云图查看/编辑器：选择 Surfer .dat 后可切字段、调色标、\n"
         "编辑风机/测风塔点位并导出 PNG；项目目录会自动带入。",
+    )
+    _layout_step1_action_row(
+        app.wizard_action_row,
+        app.btn_wizard_preview,
+        _action_sep,
+        app.btn_wizard_env,
+        app.btn_wizard_cloudmap,
+        "wide",
+    )
+    _bind_step1_responsive_layout(
+        step1,
+        app.wizard_workdir_label,
+        app.wizard_mat_card,
+        (
+            app.wizard_mat_site_label,
+            app.wizard_mat_terrain_label,
+            app.wizard_mat_turbines_label,
+            app.wizard_mat_masts_label,
+            app.wizard_mat_domain_label,
+            app.wizard_mat_coverage_label,
+        ),
+        app.wizard_action_row,
+        app.btn_wizard_preview,
+        _action_sep,
+        app.btn_wizard_env,
+        app.btn_wizard_cloudmap,
+        _mat_padx,
+        _mat_col_gap,
     )
 
     # 保留变量与隐藏控件以兼容既有状态刷新与测试，不再在界面上重复占行展示
