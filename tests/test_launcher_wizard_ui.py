@@ -1420,6 +1420,45 @@ class WizardPanelHarness(unittest.TestCase):
         self.root.update()
         self.assertEqual(_adv_dialogs(), [])
 
+    def test_outer_save_persists_embedded_advanced_edits_in_one_click(self):
+        """内嵌详细设置与外层保存同窗：只点「保存并用于构建」也要落详细设置。
+
+        2026-12-10 反馈：页签里改了详细设置后，还要先点页签内「保存详细设置」、
+        再点外层「保存并用于构建」，等于两次保存。外层保存现在一并收集页签值。
+        """
+        import wt_project_workdir_parser as wp
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.app.project_work_dir = tmp
+        self.app.wizard_db_var.set("")
+        self.app.project_params = {}
+        self.app._wizard_project_summary_or_none = MagicMock(
+            return_value=self._preview_summary(tmp))
+        self.app._wizard_open_project_preview()
+
+        # 在「CFD 设置」页把「天空顶高度 ZSkyMax」改成 999，但**不点**页签内的
+        # 「保存详细设置」，直接点外层「保存并用于构建」。
+        entry = None
+        for label in self._dialog_widgets(tk.Label):
+            if str(label.cget("text")) == "天空顶高度 ZSkyMax":
+                for child in label.master.winfo_children():
+                    if isinstance(child, tk.Entry):
+                        entry = child
+                        break
+        self.assertIsNotNone(entry)
+        entry.delete(0, tk.END)
+        entry.insert(0, "999")
+
+        save = [button for button in self._preview_buttons()
+                if "保存并用于构建" in str(button.cget("text"))]
+        self.assertEqual(len(save), 1)
+        save[0].invoke()
+
+        params = wp.load_project_params_from_work_dir(tmp)
+        self.assertEqual(params.get("cfdSkyMax"), "999")
+        self._close_dialogs()
+
     def test_advanced_dialog_rebuilds_when_project_changes(self):
         """详细设置窗只复用同一项目；换项目必须重建，避免保存写进上一个工程。"""
         first = tempfile.mkdtemp()

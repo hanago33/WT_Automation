@@ -8815,7 +8815,8 @@ class LauncherApp:
             _on_advanced_saved, embedded=True)
         detail_note = _note(
             detail_wrap,
-            text="保存后写入 <项目文件夹>/project.params.json，项目构建与分步执行共用同一份。",
+            text="保存后写入 <项目文件夹>/project.params.json，项目构建与分步执行共用同一份；"
+                 "也可以直接点下方「保存并用于构建」，一次保存全部。",
             bg=theme["bg"], fg=theme["muted"], font=("Microsoft YaHei UI", 8),
             anchor="w", justify="left", wraplength=wt_dpi.scale(860),
         )
@@ -8826,7 +8827,21 @@ class LauncherApp:
         actions.pack(fill=tk.X)
 
         def _save_and_close():
-            current = dict(getattr(self, "project_params", {}) or {})
+            base = dict(getattr(self, "project_params", {}) or {})
+            # 内嵌「详细设置」页签和外层保存按钮同屏：外层保存要把页签里尚未单独
+            # 保存的编辑一起带上，否则用户得先点页签内按钮、再点这里（两次保存）。
+            collect_embedded = getattr(
+                self, "_wizard_embedded_advanced_collect", None)
+            if collect_embedded is not None:
+                try:
+                    base, embedded_problems = collect_embedded(base)
+                except Exception:  # noqa: BLE001 —— 页签已销毁等，退回原值
+                    embedded_problems = []
+                if embedded_problems:
+                    self._datalayer_dlg(
+                        "showerror", "详细设置", "\n".join(embedded_problems))
+                    return
+            current = base
             # 机型库选择是**互斥来源**：未选中库内机型时整组键清掉（否则上一次的
             # 库内机型会压住本次 .wtg 解析）；选中时名字/Id 一律落盘（显式决定）。
             selection = getattr(self, "_wizard_library_selection", None)
@@ -9797,11 +9812,13 @@ class LauncherApp:
                      font=("Microsoft YaHei UI", 9), anchor="w",
                      ).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-        def _save():
-            # 以保存瞬间的 project_params 为底：内嵌页签与「参数与材料」同时可见，
-            # 期间「应用库内机型」等操作会立即落盘并更新 self.project_params；
-            # 不能拿打开页签时的快照把那些键覆盖掉。
-            current = dict(getattr(self, "project_params", {}) or {})
+        def _collect(base):
+            """把三页当前值合并进 ``base``，返回 ``(合并结果, 问题列表)``；不落盘。
+
+            内嵌页签与外层「保存并用于构建」共用：外层保存时一并带走页签里尚未
+            单独保存的编辑，用户不必先点页签内按钮再点外层按钮（两次保存）。
+            """
+            current = dict(base or {})
             values = {key: str(var.get() or "").strip()
                       for key, var in entries.items()}
             # 标签 → 写者数值（readonly 下拉；手输的旧数值/别名原样保留）。
@@ -9935,8 +9952,7 @@ class LauncherApp:
                 if token and "=" not in token:
                     problems.append("额外 CFD 参数必须是 键=值：{!r}".format(token))
             if problems:
-                self._datalayer_dlg("showerror", "详细设置", "\n".join(problems))
-                return
+                return current, problems
             for key, value in values.items():
                 if value:
                     current[key] = value
@@ -9958,6 +9974,16 @@ class LauncherApp:
                         list(_mapping_pick) + [_drawing_label]
                 else:
                     current.pop("synthesisMappingElements", None)
+            return current, problems
+
+        def _save():
+            # 以保存瞬间的 project_params 为底：内嵌页签与「参数与材料」同时可见，
+            # 期间「应用库内机型」等操作会立即落盘并更新 self.project_params；
+            # 不能拿打开页签时的快照把那些键覆盖掉。
+            current, problems = _collect(getattr(self, "project_params", {}) or {})
+            if problems:
+                self._datalayer_dlg("showerror", "详细设置", "\n".join(problems))
+                return
             ok, message = wt_project_workdir_parser.save_project_params_to_work_dir(
                 work_dir, current)
             if not ok:
@@ -9976,6 +10002,19 @@ class LauncherApp:
                     embedded_status_var.set("✓ 已保存到 project.params.json")
             else:
                 dialog.destroy()
+
+        if embedded:
+            # 外层「保存并用于构建」与这些页签同窗：把收集器挂给 launcher，外层
+            # 保存时一并落盘页签编辑，用户只点一次保存即可。
+            self._wizard_embedded_advanced_collect = _collect
+
+            def _drop_embedded_collect(event=None):
+                if event is not None and event.widget is not host:
+                    return
+                if getattr(self, "_wizard_embedded_advanced_collect", None) is _collect:
+                    self._wizard_embedded_advanced_collect = None
+
+            host.bind("<Destroy>", _drop_embedded_collect, add="+")
 
         tk.Button(actions, text="保存详细设置", command=_save,
                   bg=theme["primary"], fg="#ffffff", relief=tk.FLAT,
