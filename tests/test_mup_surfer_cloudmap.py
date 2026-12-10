@@ -1,0 +1,444 @@
+# encoding: utf-8
+"""Surfer (.dat) 导出与 PySide6 离屏云图渲染集成测试。"""
+
+from __future__ import annotations
+
+import json
+import os
+import struct
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import numpy as np
+import pytest
+from PySide6.QtGui import QImage
+
+import mup_cloudmap_render as cloudmap
+import mup_offline_export as offline
+import mup_paths
+import mup_result_fetch as result_fetch
+import mup_surfer_export as surfer
+
+ROOT = Path(__file__).resolve().parents[1]
+FIXTURE_DAT = ROOT / "tests" / "fixtures" / "surfer_sample_crop.dat"
+
+SAMPLE_PROJECT = (
+    Path.home() / "Desktop" / "202608_Test" / "清苑自动化测试反馈" / "清苑自动化测试反馈"
+)
+SAMPLE_DAT = SAMPLE_PROJECT / "手动输出" / "清苑自动化测试_map_S4_surfer_Mapping(1)_H185.dat"
+
+
+def _discover_vault_file(pattern: str) -> Path:
+    try:
+        vroot = mup_paths.vault_root()
+    except Exception:
+        return Path("__missing__")
+    if not vroot:
+        return Path("__missing__")
+    sdir = Path(vroot) / "SYNTHESIS_FILES"
+    if not sdir.is_dir():
+        return Path("__missing__")
+    matches = sorted(sdir.glob(pattern))
+    return matches[0] if matches else Path("__missing__")
+
+
+LOCAL_VAULT_WRM = _discover_vault_file("*.wrm")
+LOCAL_VAULT_WRP = _discover_vault_file("*_synthesis_2.wrp")
+if not LOCAL_VAULT_WRP.is_file():
+    LOCAL_VAULT_WRP = _discover_vault_file("*_synthesis_*.wrp")
+
+
+def _build_synthetic_wrm_v3(
+    path: Path,
+    *,
+    xs: list[float],
+    ys: list[float],
+    zs: list[float],
+    vmoy: list[float],
+    tmoy: list[float],
+    height: float = 185.0,
+    include_z: bool = True,
+) -> Path:
+    """按 MTDWRPDataSenseFileReader / MTDWRMSurfaceDataSenseFileReader 布局构造合成 WRM v3。"""
+    npts = len(xs)
+    blocks_spec = [
+        (2, -1.0, -1, -1.0, 1, "<d", xs),
+        (3, -1.0, -1, -1.0, 1, "<d", ys),
+    ]
+    if include_z:
+        blocks_spec.append((4, -1.0, -1, -1.0, 1, "<d", zs))
+    blocks_spec += [
+        (49, -1.0, -1, -1.0, 0, "<f", [height] * npts),
+        (44, -1.0, -1, -1.0, 0, "<f", vmoy),
+        (52, -1.0, -1, -1.0, 0, "<f", tmoy),
+    ]
+    nb_blk = len(blocks_spec)
+    data_start = surfer.WRM_HEADER_BYTES + nb_blk * surfer.WRM_BLOCK_BYTES
+
+    header = bytearray(surfer.WRM_HEADER_BYTES)
+    struct.pack_into("<HHBB", header, 0, 1001, 3, 1, 1)
+    struct.pack_into("<HHIH", header, 36, 16, 60, npts, nb_blk)
+
+    blk_table = bytearray()
+    payload = bytearray()
+    for dm, bh, bdir, bws, dt, fmt, vals in blocks_spec:
+        off = data_start + len(payload)
+        blk = struct.pack("<HfhfdIqBBH", dm, bh, bdir, bws, 0.0, 0, off, dt, 0, 30)
+        blk = blk.ljust(surfer.WRM_BLOCK_BYTES, b"\x00")
+        blk_table += blk
+        for v in vals:
+            payload += struct.pack(fmt, v)
+
+    path.write_bytes(bytes(header) + bytes(blk_table) + bytes(payload))
+    return path
+
+
+def _build_synthetic_wrm_v2(
+    path: Path,
+    *,
+    xmin: float,
+    xmax: float,
+    ymin: float,
+    ymax: float,
+    step: float,
+    height: float,
+    zs: list[float],
+    vmoy: list[float],
+) -> Path:
+    """按 MTDWRMMappingDataSenseFileReader (WRM v2) 布局构造合成 WRM v2。"""
+    blocks_spec = [
+        (4, -1.0, -1, -1.0, 1, "<d", zs),
+        (44, height, -1, -1.0, 0, "<f", vmoy),
+    ]
+    nb_blk = len(blocks_spec)
+    hdr_bytes = surfer._WRM_V2_HDR.pack(
+        1001, 2, 1, 1, b"".ljust(30, b"\x00"),
+        16, 1, 60,
+        xmin, xmax, ymin, ymax, step, step,
+        nb_blk, 1, 60, b"\x00" * 6,
+    )
+    data_start = len(hdr_bytes) + nb_blk * surfer.WRM_BLOCK_BYTES
+    blk_table = bytearray()
+    payload = bytearray()
+    for dm, bh, bdir, bws, dt, fmt, vals in blocks_spec:
+        off = data_start + len(payload)
+        blk = struct.pack("<HfhfdIqBBH", dm, bh, bdir, bws, 0.0, 0, off, dt, 0, 30)
+        blk = blk.ljust(surfer.WRM_BLOCK_BYTES, b"\x00")
+        blk_table += blk
+        for v in vals:
+            payload += struct.pack(fmt, v)
+    path.write_bytes(hdr_bytes + bytes(blk_table) + bytes(payload))
+    return path
+
+
+# --------------------------------------------------------------------------
+# 1. Surfer .dat 导出与样例逐字节校验
+# --------------------------------------------------------------------------
+
+
+def test_surfer_export_from_synthetic_wrm_v3(tmp_path: Path):
+    xs = [500000.0, 500100.0, 500000.0, 500100.0]
+    ys = [4200000.0, 4200000.0, 4200100.0, 4200100.0]
+    zs = [120.5, 121.25, 119.0, 122.125]
+    vmoy = [5.1234, 5.2, float("nan"), 5.4321]
+    tmoy = [0.04, 0.0412, 0.0398, 0.045]
+
+    wrm_p = _build_synthetic_wrm_v3(
+        tmp_path / "case_map_4.wrm", xs=xs, ys=ys, zs=zs, vmoy=vmoy, tmoy=tmoy, height=185.0
+    )
+    res = surfer.export_surfer_dat(
+        wrm_p, tmp_path, site_name="TestSite", synthesis=4, mapping_label="Mapping(1)"
+    )
+    dat_p = Path(res["dat_path"])
+    assert dat_p.name == "TestSite_map_S4_surfer_Mapping(1)_H185.dat"
+    raw = dat_p.read_bytes()
+    assert raw.count(b"\r\n") == raw.count(b"\n")
+    lines = raw.decode("ascii").split("\r\n")[:-1]
+    assert len(lines) == 5
+    assert all(len(ln) == 5 * 15 for ln in lines)
+    assert lines[0].split() == ["X", "Y", "Z", "Vmoy", "Tmoy"]
+    assert "Nan" in lines[3].split()
+
+
+def test_surfer_export_from_synthetic_wrm_v2(tmp_path: Path):
+    zs = [100.0, 101.0, 102.0, 103.0]
+    vmoy = [6.1, 6.2, 6.3, 6.4]
+    wrm_p = _build_synthetic_wrm_v2(
+        tmp_path / "v2.wrm",
+        xmin=500000.0, xmax=500100.0, ymin=4200000.0, ymax=4200100.0,
+        step=100.0, height=185.0, zs=zs, vmoy=vmoy,
+    )
+    res = surfer.export_surfer_dat(wrm_p, tmp_path, site_name="Demo", synthesis=4)
+    dat_p = Path(res["dat_path"])
+    assert dat_p.name == "Demo_map_S4_surfer_H185.dat"
+    tbl = surfer.parse_surfer_dat(dat_p)
+    assert tbl.columns == ["X", "Y", "Z", "Vmoy"]
+    assert tbl.n_rows == 4
+
+
+def test_surfer_rejects_wrong_synthesis_suffix(tmp_path: Path):
+    """复核 P1-2：文件名综合号与请求不一致时必须拒绝，不能改名冒充。"""
+    xs = [500000.0, 500100.0]
+    ys = [4200000.0, 4200000.0]
+    wrm_p = _build_synthetic_wrm_v3(
+        tmp_path / "case_map_3.wrm", xs=xs, ys=ys, zs=[100.0, 101.0],
+        vmoy=[5.1, 5.2], tmoy=[0.04, 0.05], height=185.0,
+    )
+    with pytest.raises(surfer.SurferExportError, match="综合号"):
+        surfer.export_surfer_dat(wrm_p, tmp_path, site_name="Demo", synthesis=4)
+
+
+def test_surfer_rejects_missing_z_block(tmp_path: Path):
+    """复核 P1-3：MUP 固定 X/Y/Z 三列，缺 Z 不得静默导出 3 列文件。"""
+    xs = [500000.0, 500100.0]
+    ys = [4200000.0, 4200000.0]
+    wrm_p = _build_synthetic_wrm_v3(
+        tmp_path / "case_map_4.wrm", xs=xs, ys=ys, zs=[100.0, 101.0],
+        vmoy=[5.1, 5.2], tmoy=[0.04, 0.05], height=185.0, include_z=False,
+    )
+    with pytest.raises(surfer.SurferExportError, match="X/Y/Z"):
+        surfer.export_surfer_dat(wrm_p, tmp_path, site_name="Demo", synthesis=4)
+
+
+def test_surfer_rejects_wrp_fail_closed(tmp_path: Path):
+    fake_wrp = tmp_path / "abc_synthesis_1.wrp"
+    fake_wrp.write_bytes(b"dummy")
+    with pytest.raises(surfer.SurferExportError, match=r"\.wrm"):
+        surfer.open_wrm(fake_wrp)
+
+
+@pytest.mark.skipif(not SAMPLE_DAT.is_file(), reason="桌面人工输出样例 .dat 不可用")
+def test_sample_surfer_dat_byte_exact_roundtrip(tmp_path: Path):
+    tbl = surfer.parse_surfer_dat(SAMPLE_DAT)
+    assert tbl.columns == [
+        "X", "Y", "Z", "Vmoy", "Tmoy", "Incmoy", "Potan",
+        "Prodan", "Fact", "At", "Kt", "vxmoy50", "vxpte50", "Shear",
+    ]
+    assert tbl.n_rows == 12321
+
+    rt = tmp_path / SAMPLE_DAT.name
+    lines = ["".join(surfer._pad15(c) for c in tbl.columns)]
+    for i in range(tbl.n_rows):
+        row = [surfer._pad15(surfer.format_dotnet_double(tbl.column_map[c][i])) for c in tbl.columns[:3]]
+        row += [surfer._pad15(surfer.format_dotnet_single(tbl.column_map[c][i])) for c in tbl.columns[3:]]
+        lines.append("".join(row))
+    rt.write_bytes(("\r\n".join(lines) + "\r\n").encode("ascii"))
+
+    cmp = surfer.compare_surfer_files(rt, SAMPLE_DAT)
+    assert cmp["exact_bytes"] is True
+    assert cmp["header_exact"] is True
+    assert cmp["line_count_match"] is True
+    assert cmp["crlf_gen"] is True
+    assert cmp["gen_line_lengths"] == [210]
+    assert cmp["max_abs_diff"] == 0.0
+
+
+@pytest.mark.skipif(not LOCAL_VAULT_WRM.is_file(), reason="本机 Vault .wrm 样本不可用")
+def test_local_vault_wrm_export_and_render(tmp_path: Path):
+    res = surfer.export_surfer_dat(
+        LOCAL_VAULT_WRM, tmp_path, site_name="LocalVault", synthesis=3, mapping_label="Mapping(1)"
+    )
+    dat_p = Path(res["dat_path"])
+    assert dat_p.is_file()
+    assert res["row_count"] == 7688
+    assert res["columns"][:4] == ["X", "Y", "Z", "Vmoy"]
+
+    png_p = tmp_path / "vault_vmoy.png"
+    r = cloudmap.render_cloudmap_png(dat_p, png_p, field="Vmoy")
+    assert png_p.is_file()
+    assert r["grid_shape"] == [62, 124]
+
+
+# --------------------------------------------------------------------------
+# 2. 云图渲染集成测试（裁剪 fixture + 桌面实样）
+# --------------------------------------------------------------------------
+
+
+def test_cloudmap_render_cropped_fixture_with_overlays(tmp_path: Path):
+    assert FIXTURE_DAT.is_file()
+    tbl = surfer.parse_surfer_dat(FIXTURE_DAT)
+    xs, ys = tbl.column_map["X"], tbl.column_map["Y"]
+    cx = 0.5 * (min(xs) + max(xs))
+    cy = 0.5 * (min(ys) + max(ys))
+
+    pts_json = tmp_path / "points.json"
+    pts_json.write_text(json.dumps([
+        {"kind": "turbine", "label": "WT01", "x": cx - 80.0, "y": cy + 60.0},
+        {"kind": "mast", "label": "M1", "x": cx + 70.0, "y": cy - 50.0},
+    ]), encoding="utf-8")
+
+    out_png = tmp_path / "crop_vmoy.png"
+    res = cloudmap.render_cloudmap_png(
+        FIXTURE_DAT, out_png, points_json=pts_json, field="Vmoy",
+        title="裁剪样本云图测试", width=900, height=700, dpi=120,
+    )
+    assert out_png.is_file()
+    assert out_png.stat().st_size > 5000
+
+    img = QImage(str(out_png))
+    assert not img.isNull()
+    assert img.width() == 900 and img.height() == 700
+
+    # 检查图像非全白
+    ptr = img.constBits()
+    arr = np.frombuffer(ptr, dtype=np.uint8, count=img.sizeInBytes()).reshape((700, 900, 4))
+    assert float(arr[..., :3].std()) > 15.0
+
+    # 检查风机与测风塔像素位置准确落入地图矩形内且周围非纯白
+    rect = res["map_rect_px"]
+    for pt in res["points"]:
+        assert pt["in_bounds"] is True
+        assert rect["left"] <= pt["px"] <= rect["left"] + rect["width"]
+        assert rect["top"] <= pt["py"] <= rect["top"] + rect["height"]
+        px_i, py_i = int(round(pt["px"])), int(round(pt["py"]))
+        patch = arr[max(0, py_i - 4):py_i + 5, max(0, px_i - 4):px_i + 5, :3]
+        assert int(patch.min()) < 245
+
+
+@pytest.mark.skipif(
+    not (SAMPLE_DAT.is_file() and SAMPLE_PROJECT.is_dir()),
+    reason="桌面清苑样例 .dat 或项目目录不可用",
+)
+def test_cloudmap_render_sample_project_full(tmp_path: Path):
+    out_png = tmp_path / "qingyuan_vmoy.png"
+    res = cloudmap.render_cloudmap_png(
+        SAMPLE_DAT,
+        out_png,
+        project_dir=SAMPLE_PROJECT,
+        field="Vmoy",
+        title="清苑自动化测试 平均风速云图 (H=185m)",
+    )
+    assert out_png.is_file()
+    assert res["turbines_count"] == 8
+    assert res["masts_count"] == 2
+    assert all(pt["in_bounds"] for pt in res["points"])
+
+    img = QImage(str(out_png))
+    assert img.width() == 1400 and img.height() == 1080
+    arr = np.frombuffer(img.constBits(), dtype=np.uint8, count=img.sizeInBytes()).reshape((1080, 1400, 4))
+    assert float(arr[..., :3].std()) > 20.0
+
+    # 校验等比例（11km x 11km 区域 -> map_rect_px 宽高相等）
+    rect = res["map_rect_px"]
+    assert abs(rect["width"] - rect["height"]) <= 1.0
+
+
+# --------------------------------------------------------------------------
+# 3. 导出编排接入与降级测试
+# --------------------------------------------------------------------------
+
+
+def test_result_fetch_select_wrm_only():
+    files = [
+        result_fetch.ResultFile("id1", "site_synthesis_4.wrp", "site_synthesis_4.wrp", 100, 0, ""),
+        result_fetch.ResultFile("id2", "site_map_4.wrm", "site_map_4.wrm", 200, 0, ""),
+    ]
+    wrps = result_fetch._select(files, [], wrp_only=True)
+    assert [f.file_id for f in wrps] == ["id1"]
+    wrms = result_fetch._select(files, [], wrp_only=False, wrm_only=True)
+    assert [f.file_id for f in wrms] == ["id2"]
+
+
+@pytest.mark.skipif(not LOCAL_VAULT_WRP.is_file(), reason="本机 Vault .wrp 样本不可用")
+def test_offline_export_with_surfer_and_degradation(tmp_path: Path):
+    # 3a. 存在合法 .wrm 时，产出五件套 + Surfer .dat + 云图 PNG，且写入 manifest
+    tbl = surfer.parse_surfer_dat(FIXTURE_DAT)
+    wrm_p = _build_synthetic_wrm_v3(
+        tmp_path / "src.wrm",
+        xs=tbl.column_map["X"],
+        ys=tbl.column_map["Y"],
+        zs=tbl.column_map["Z"],
+        vmoy=tbl.column_map["Vmoy"],
+        tmoy=tbl.column_map["Tmoy"],
+        height=185.0,
+    )
+    out_ok = tmp_path / "out_ok"
+    res = offline.export_case(
+        out_ok,
+        wrp_path=LOCAL_VAULT_WRP,
+        synthesis=2,
+        name="DEMO (1)",
+        include_excel=False,
+        include_iec=False,
+        surfer_wrm_path=wrm_p,
+        include_surfer=True,
+        include_cloudmap=True,
+        overwrite=True,
+    )
+    assert "surfer" in res.files and res.files["surfer"].is_file()
+    assert "cloudmap" in res.files and res.files["cloudmap"].is_file()
+    manifest = json.loads(res.manifest_path.read_text(encoding="utf-8"))
+    roles = {item["role"] for item in manifest["outputs"]}
+    assert {"frequency", "turbulence", "production", "surfer", "cloudmap"} <= roles
+    assert manifest["surfer_cloudmap"]["ok"] is True
+
+    # 3b. 缺失/损坏 .wrm 时明确降级，不阻断其它交付物
+    out_deg = tmp_path / "out_deg"
+    res_deg = offline.export_case(
+        out_deg,
+        wrp_path=LOCAL_VAULT_WRP,
+        synthesis=2,
+        name="DEMO (1)",
+        include_excel=False,
+        include_iec=False,
+        surfer_wrm_path=tmp_path / "nonexistent.wrm",
+        include_surfer=True,
+        include_cloudmap=True,
+        overwrite=True,
+    )
+    assert res_deg.files["frequency"].is_file()
+    manifest_deg = json.loads(res_deg.manifest_path.read_text(encoding="utf-8"))
+    assert manifest_deg["surfer_cloudmap"]["ok"] is False
+    assert "nonexistent.wrm" in manifest_deg["surfer_cloudmap"]["error"]
+    assert any("降级" in w for w in manifest_deg["warnings"])
+
+
+@pytest.mark.skipif(not LOCAL_VAULT_WRP.is_file(), reason="本机 Vault .wrp 样本不可用")
+def test_excel_build_export_runner_registers_surfer_cloudmap(tmp_path: Path):
+    import mup_excel_build as meb
+
+    tbl = surfer.parse_surfer_dat(FIXTURE_DAT)
+    wrm_p = _build_synthetic_wrm_v3(
+        tmp_path / "fetch" / "site_map_2.wrm",
+        xs=tbl.column_map["X"],
+        ys=tbl.column_map["Y"],
+        zs=tbl.column_map["Z"],
+        vmoy=tbl.column_map["Vmoy"],
+        tmoy=tbl.column_map["Tmoy"],
+        height=185.0,
+    ) if (tmp_path / "fetch").mkdir(parents=True, exist_ok=True) or True else tmp_path
+    out_dir = tmp_path / "04-WT输出"
+    job = {
+        "case_token": "DEMO",
+        "case": LOCAL_VAULT_WRP.name.split("_synthesis_")[0],
+        "synthesis": 2,
+        "name": "DEMO_TEST",
+        "output_dir": str(out_dir),
+        "context_path": None,
+        "production_kind": "with_wake",
+        "products": ["frequency"],
+        "overwrite": True,
+        "dry_run": False,
+        "vault_root": None,
+        "sent_at": None,
+        "server_result": True,
+        "fetch": {
+            "ok": True,
+            "wra": "00000000-0000-0000-0000-000000000001",
+            "files": [
+                {"status": "ok", "localPath": str(LOCAL_VAULT_WRP), "displayName": LOCAL_VAULT_WRP.name, "localSize": LOCAL_VAULT_WRP.stat().st_size, "hashStatus": "match"},
+                {"status": "ok", "localPath": str(wrm_p), "displayName": wrm_p.name, "localSize": wrm_p.stat().st_size, "hashStatus": "match"},
+            ],
+            "warnings": [],
+        },
+    }
+    res = meb._default_export_runner(job)
+    assert res["ok"] is True
+    assert "surfer_cloudmap" in res
+    sc = res["surfer_cloudmap"]
+    assert sc["ok"] is True
+    assert Path(sc["dat"]["path"]).is_file()
+    assert Path(sc["png"]["path"]).is_file()
+    assert len(sc["dat"]["sha256"]) == 64
+    assert len(sc["png"]["sha256"]) == 64

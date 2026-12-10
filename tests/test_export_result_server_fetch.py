@@ -421,5 +421,37 @@ class TestExportPrecheckFileIsolation(unittest.TestCase):
         self.assertEqual(checks, [])
 
 
+class TestPickFetchedWrm(unittest.TestCase):
+    """复核 P1-2：.wrm 选择必须校验综合号，多份/错综合都不得静默使用。"""
+
+    @staticmethod
+    def _receipt(*names):
+        return {"ok": True, "files": [
+            {"status": "ok", "localPath": str(Path(tempfile.mkdtemp()) / name)}
+            for name in names
+        ]}
+
+    def test_single_matching_synthesis_is_selected(self):
+        path, note = eb._pick_fetched_wrm(self._receipt("case_map_4.wrm"), 4)
+        self.assertIsNotNone(path)
+        self.assertEqual(note, "")
+
+    def test_wrong_synthesis_is_rejected(self):
+        path, note = eb._pick_fetched_wrm(self._receipt("case_map_3.wrm"), 4)
+        self.assertIsNone(path)
+        self.assertIn("不一致", note)
+
+    def test_multiple_matching_synthesis_is_rejected(self):
+        path, note = eb._pick_fetched_wrm(
+            self._receipt("a_map_4.wrm", "b_map_4.wrm"), 4)
+        self.assertIsNone(path)
+        self.assertIn("多份", note)
+
+    def test_missing_wrm_degrades_with_note(self):
+        path, note = eb._pick_fetched_wrm({"ok": True, "files": []}, 4)
+        self.assertIsNone(path)
+        self.assertIn(".wrm", note)
+
+
 if __name__ == "__main__":
     unittest.main()
