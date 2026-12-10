@@ -15,9 +15,14 @@ from pywinauto import Desktop
 from pywinauto_recorder.player import send_keys
 
 try:
-    from fuzzywuzzy import fuzz
+    # rapidfuzz 是内网便携 Python 随包带的依赖（同作者、fuzz.ratio 语义一致）；
+    # 外部开发环境若只有 fuzzywuzzy 也能跑，两个都没有时降级为不做模糊打分。
+    from rapidfuzz import fuzz
 except ImportError:
-    fuzz = None
+    try:
+        from fuzzywuzzy import fuzz
+    except ImportError:
+        fuzz = None
 
 from wt_flow_editor_utils import uipath_is_main_window_root
 import wt_logging

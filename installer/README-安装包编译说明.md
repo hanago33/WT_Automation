@@ -77,7 +77,14 @@ installer\
 │   └── sqlcmd\          <- 你手动放两个 MSI
 ```
 
-打开 `wt_setup.iss` → **Build → Compile**。
+编译前先跑两道自检（都必须 PASS）：
+
+```powershell
+python installer\检查payload.py       # 必含清单 + 敏感项反查
+python installer\检查运行依赖.py      # import 闭包：本地模块 + 便携 Python 三方包
+```
+
+然后打开 `wt_setup.iss` → **Build → Compile**。
 
 产物：`installer\dist\WT_Automation_Setup_5.10.0.exe`（预计 550~650 MB，编译 20~40 分钟）。
 

@@ -8375,12 +8375,14 @@ class LauncherApp:
         index_edit_state["ready"] = True
 
         def _sync_roughness_index_requirement():
-            """选中库内粗糙度层后，把索引文件从“默认值”改为“必须人工确认”。
+            """库内文件型粗糙度层：默认填 ESA2020.txt，并在保存时显式落盘。
 
-            填充器对库内条目只认人工显式覆盖；如果这里继续显示 ESA2020.txt 却
-            不落盘，用户会以为已经带上了对照表（内网 2026-12-08 的 apply 失败）。
-            已经保存/已经手改的值不动，只清掉纯预填值，并把初始值改成空，让
-            “用户重新输入 ESA2020.txt”也能作为显式覆盖落盘。
+            填充器对库内条目只认人工显式覆盖（不套解析默认值），所以显示值必须
+            真的写进 project.params.json，否则会出现「界面显示已选、运行时写者
+            报未给 index-file」（内网 2026-12-10 实测）。绝大多数项目用
+            ESA2020.txt，默认直接填好；来源不是 ESA2020 族时点「库内索引…」改选。
+            OGC 流由写者按官方 ini 自动配对，可留空，保持原预填状态不动。
+            已经保存/已经手改的值不覆盖。
             """
             _sync_index_tools()
             if not entries or not defaults:
@@ -8390,20 +8392,24 @@ class LauncherApp:
                 return
             if str(params.get("roughnessIndexFile") or "").strip():
                 return
-            label, initial, _hint = defaults["roughnessIndexFile"]
-            new_hint = ("库内粗糙度层：OGC 源按官方 ini 自动配对，可留空；"
-                        "文件型条目（MTDFileRoughness）必须显式填与源匹配的"
-                        "对照表（例如 ESA2020.txt），默认值不会自动套用")
-            defaults["roughnessIndexFile"] = (label, "", new_hint)
+            if not _library_file_type_roughness():
+                return
+            label = defaults["roughnessIndexFile"][0]
+            default_index = wwd.PREVIEW_DEFAULT_ROUGHNESS_INDEX
+            new_hint = ("文件型库内粗糙度：默认 {}（绝大多数项目用它）；"
+                        "保存时会把这个值显式写入 project.params.json。"
+                        "来源不是 ESA2020 族时请点「库内索引…」改选匹配的对照表"
+                        .format(default_index))
+            defaults["roughnessIndexFile"] = (label, default_index, new_hint)
             try:
                 hint_labels["roughnessIndexFile"].config(
                     text=new_hint, fg=theme.get("warning", "#92400e"))
             except Exception:  # noqa: BLE001 —— 展示标签异常不阻断保存
                 pass
             if not index_edit_state["edited"] \
-                    and entries["roughnessIndexFile"].get() == initial:
+                    and entries["roughnessIndexFile"].get() != default_index:
                 index_edit_state["ready"] = False
-                entries["roughnessIndexFile"].set("")
+                entries["roughnessIndexFile"].set(default_index)
                 index_edit_state["ready"] = True
 
         _sync_roughness_index_requirement()
@@ -8870,10 +8876,17 @@ class LauncherApp:
                     current.pop("cpVersion", None)
             initial_values = {key: defaults[key][1] for key in defaults}
             baseline_values = {key: baseline[key]["value"] for key in defaults}
-            current = wwd.merge_param_values(
-                current, wwd.preview_override_values(
-                    {key: entries[key].get() for key in defaults},
-                    initial_values, baseline_values))
+            overrides = wwd.preview_override_values(
+                {key: entries[key].get() for key in defaults},
+                initial_values, baseline_values)
+            # 文件型库内粗糙度：写者的库内分支只认显式 index-file，不会套解析默认值。
+            # 页面上显示的索引（含默认 ESA2020.txt）必须显式落盘，否则保存后界面
+            # 有值、运行时却报「未给 index-file」（内网 2026-12-10 实测）。
+            if _library_file_type_roughness():
+                shown_index = str(entries["roughnessIndexFile"].get() or "").strip()
+                if shown_index:
+                    overrides["roughnessIndexFile"] = shown_index
+            current = wwd.merge_param_values(current, overrides)
             if selection:
                 current.update(selection)
             # 逐元素机型/版本混排（P1-4）：统一机型 = 清掉五个键（含绘图机型，
@@ -9726,9 +9739,16 @@ class LauncherApp:
                 ("synthesisComputeWake", "计算尾流"),
                 ("synthesisComputeCurtailment", "计算限功率"),
                 ("synthesisComputeTemporal", "时序合成")):
+            # 尾流默认「计算」：写者 seed 默认不计算，但全链验收通常需要尾流结果
+            # （用户 2026-12-10 反馈）；其余三项保持默认不计算。
+            if key == "synthesisComputeWake":
+                default_choice = "计算尾流：计算"
+                choice_hint = "默认计算（写者 seed 默认不计算，可按需改为不计算）"
+            else:
+                default_choice = "{}：不计算".format(label)
+                choice_hint = "MUP seed 默认不计算；留空 = 写者默认"
             _field(syn_tab, key, label, "combo",
-                   "{}：不计算".format(label),
-                   "MUP seed 默认不计算；留空 = 写者默认",
+                   default_choice, choice_hint,
                    COMPUTE_CHOICES[key], readonly=True)
         _field(syn_tab, "synthesisComputeIec", "计算 IEC", "combo", "计算（1）",
                "IEC 结果必须计算（导出 IEC 总结的前提）；留空 = 写者默认 1；"

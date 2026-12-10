@@ -2067,6 +2067,95 @@ class WizardPanelHarness(unittest.TestCase):
             self.assertNotIn(key, params)
         self._close_dialogs()
 
+    def test_preview_file_type_library_roughness_defaults_esa2020_and_persists(self):
+        """库内文件型粗糙度：默认显示 ESA2020.txt，保存时必须显式落盘。
+
+        填充器的库内分支只认显式 index-file（不套解析默认值）；如果界面显示但
+        未落盘，运行时会报“未给 index-file”（内网 2026-12-10 实测）。
+        """
+        import wt_project_workdir_parser as wp
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.app.project_work_dir = tmp
+        self.app.wizard_db_var.set("")
+        self.app.project_params = {
+            "roughnessLayers": [{
+                "kind": "library", "selector": "CLC100m_2018",
+                "title": "CLC100m 2018", "file_kind": "file",
+            }],
+        }
+        self.app._wizard_project_summary_or_none = MagicMock(
+            return_value=self._preview_summary(tmp))
+        self.app._wizard_open_project_preview()
+
+        shown = [str(entry.get() or "") for entry in self._dialog_widgets(tk.Entry)]
+        self.assertIn("ESA2020.txt", shown)
+
+        save = [button for button in self._preview_buttons()
+                if "保存并用于构建" in str(button.cget("text"))]
+        save[0].invoke()
+        params = wp.load_project_params_from_work_dir(tmp)
+        self.assertEqual(params.get("roughnessIndexFile"), "ESA2020.txt")
+        self.assertEqual(params["roughnessLayers"][0]["selector"], "CLC100m_2018")
+        self._close_dialogs()
+
+    def test_preview_library_index_selection_persists_even_if_equals_default(self):
+        """库内索引选择框回填后保存 → 显式落盘（即使名字等于默认 ESA2020.txt）。"""
+        import wt_project_workdir_parser as wp
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.app.project_work_dir = tmp
+        self.app.wizard_db_var.set("")
+        self.app.project_params = {
+            "roughnessLayers": [{
+                "kind": "library", "selector": "CLC100m_2018",
+                "title": "CLC100m 2018", "file_kind": "file",
+            }],
+        }
+        self.app._wizard_project_summary_or_none = MagicMock(
+            return_value=self._preview_summary(tmp))
+        self.app._wizard_open_project_preview()
+
+        index_entries = [entry for entry in self._dialog_widgets(tk.Entry)
+                         if str(entry.get() or "").strip() == "ESA2020.txt"]
+        self.assertTrue(index_entries)
+        index_entries[0].delete(0, tk.END)
+        index_entries[0].insert(0, "CLC2018.txt")
+
+        save = [button for button in self._preview_buttons()
+                if "保存并用于构建" in str(button.cget("text"))]
+        save[0].invoke()
+        params = wp.load_project_params_from_work_dir(tmp)
+        self.assertEqual(params.get("roughnessIndexFile"), "CLC2018.txt")
+        self._close_dialogs()
+
+    def test_preview_ogc_only_library_roughness_keeps_index_empty(self):
+        """OGC 流库内层由官方 ini 自动配对：不强制写索引，保持可留空。"""
+        import wt_project_workdir_parser as wp
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.app.project_work_dir = tmp
+        self.app.wizard_db_var.set("")
+        self.app.project_params = {
+            "roughnessLayers": [{
+                "kind": "library", "selector": "OGC_ROUGH",
+                "title": "OGC 粗糙度", "file_kind": "ogc",
+            }],
+        }
+        self.app._wizard_project_summary_or_none = MagicMock(
+            return_value=self._preview_summary(tmp))
+        self.app._wizard_open_project_preview()
+
+        saved = [button for button in self._preview_buttons()
+                 if "保存并用于构建" in str(button.cget("text"))]
+        saved[0].invoke()
+        params = wp.load_project_params_from_work_dir(tmp)
+        self.assertNotIn("roughnessIndexFile", params)
+        self._close_dialogs()
+
     def test_preview_edited_parsed_value_persists(self):
         """人工改解析值字段才写覆盖；清空则删键回到解析。"""
         import wt_project_workdir_parser as wp
@@ -2399,7 +2488,7 @@ class WizardPanelHarness(unittest.TestCase):
             "synthesisAltitude": "0",
             "synthesisSectorStep": "22.5",
             "synthesisComputeProfiles": "false",
-            "synthesisComputeWake": "false",
+            "synthesisComputeWake": "true",
             "synthesisComputeCurtailment": "false",
             "synthesisComputeTemporal": "false",
             "synthesisComputeIec": "1",

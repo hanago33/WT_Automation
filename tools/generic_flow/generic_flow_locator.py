@@ -15,9 +15,14 @@ from pywinauto import Desktop
 from pywinauto_recorder.player import send_keys
 
 try:
-    from fuzzywuzzy import fuzz
+    # rapidfuzz 是内网便携 Python 随包带的依赖（同作者、fuzz.ratio 语义一致）；
+    # 外部开发环境若只有 fuzzywuzzy 也能跑，两个都没有时降级为不做模糊打分。
+    from rapidfuzz import fuzz
 except ImportError:
-    fuzz = None
+    try:
+        from fuzzywuzzy import fuzz
+    except ImportError:
+        fuzz = None
 
 from wt_flow_editor_utils import uipath_is_main_window_root
 import wt_logging
@@ -10332,9 +10337,10 @@ def wait_for_flow_control_condition(
                 held_control = None
         # 周期性补唤醒：preScrollToTop 的"点击'风电场参数'标题"只执行一次
         # （_PRESCROLL_TOP_DONE_GLOBAL 保证），若新副本编辑器始终未实体化则会一直
-        # 找不到目标控件（实测 wait 空转至超时）。人工在编辑器区域点一下即恢复，
-        # 故按 ~4 秒间隔补一次"编辑器空白点击"强制唤醒；仅对配置了 preScrollToTop
-        # 的等待步骤生效（如 step_copy_wait_editor），不影响普通等待步骤。
+        # 找不到目标控件（实测 wait 空转至超时）。故按 ~4 秒间隔补一次唤醒点击——
+        # 点击编辑器真实控件（当前页签头）而非空白带：实测只有点实体控件才能唤醒
+        # 左侧配置区控件树；仅对配置了 preScrollToTop 的等待步骤生效（如
+        # step_copy_wait_editor），不影响普通等待步骤。
         try:
             if _step_config_bool(step_id, "preScrollToTop") and (time.time() - _wait_wake_last) >= 4.0:
                 _wait_wake_last = time.time()

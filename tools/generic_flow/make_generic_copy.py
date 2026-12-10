@@ -114,10 +114,10 @@ def make_locator(src):
         '        keyword = str(process_name or "").lower()  # 为空则不按类名过滤（交给调用方先激活顶层窗）',
     )
 
-    # 6) 硬编码调用点
-    out = _replace_checked(out, 
-        '            _activate_process_main_window("MUPSmartClient")',
-        "            _activate_process_main_window(_TARGET_ACTIVATE_PROCESS_NAME)",
+    # 6) 硬编码调用点（按子串替换，不绑定缩进——母版调用点缩进变过）
+    out = _replace_checked(out,
+        '_activate_process_main_window("MUPSmartClient")',
+        "_activate_process_main_window(_TARGET_ACTIVATE_PROCESS_NAME)",
     )
 
     # 7) 模块注释里的 MUP 主窗说明 -> 通用说明
