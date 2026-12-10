@@ -144,9 +144,9 @@ begin
   end;
 end;
 
-{ --- 按文件名前缀安装 sqlcmd 相关 MSI（先 ODBC 驱动，再命令行工具）
-      返回值：0=成功，非0=MSI 退出码，-1=未找到该 MSI，-2=Exec 本身失败
-      日志固定写到 {app}\logs\install\msi_<前缀>.log，失败可事后排查 --- }
+// 按文件名前缀安装 sqlcmd 相关 MSI（先 ODBC 驱动，再命令行工具）
+// 返回值：0=成功，非0=MSI 退出码，-1=未找到该 MSI，-2=Exec 本身失败
+// 日志固定写到 安装目录\logs\install\msi_<前缀>.log，失败可事后排查
 function InstallMsiByPrefix(const Prefix, ExtraParams: String): Integer;
 var
   FindRec: TFindRec;
@@ -217,7 +217,7 @@ begin
   Src := ExpandConstant('{app}\python\pythonw.exe');
   Dst := ExpandConstant('{app}\python\WTOutput.exe');
   if FileExists(Src) and (not FileExists(Dst)) then
-    FileCopy(Src, Dst, False);
+    CopyFile(Src, Dst, False);
 end;
 
 { --- 从所选 Password 文件夹复制三端密码，并生成 MUP 配置（已有配置不覆盖） --- }
@@ -233,7 +233,7 @@ begin
       if not DirExists(SrcDir + '\' + FindRec.Name) then
       begin
         FoundName := FindRec.Name;
-        FileCopy(SrcDir + '\' + FoundName, DstDir + '\' + FoundName, False);
+        CopyFile(SrcDir + '\' + FoundName, DstDir + '\' + FoundName, False);
       end;
     until not FindNext(FindRec);
   finally
@@ -332,13 +332,17 @@ end;
 { --- 自定义向导页：选一次 Password 文件夹，自动识别三端密码文件 --- }
 procedure InitializeWizard();
 begin
+  // 签名：CreateInputDirPage(PreviousPage, Caption, Description, SubCaption,
+  //                        AppendDefaultDirName, NewFolderName)
   CredPage := CreateInputDirPage(wpSelectDir,
     '服务器凭据（可选）',
     '选择包含三端密码文件的 Password 文件夹',
-    '文件夹内需包含 db_*.txt、ftp_*.txt、hpc_*.txt（首行即密码），' +
-    '安装器会按前缀自动识别并复制到 <安装目录>\Password\。' +
-    '留空则跳过，之后可在程序内配置。');
-  CredPage.Add('Password 文件夹：', False, '');
+    '文件夹内需包含 db_*.txt / ftp_*.txt / hpc_*.txt（首行即密码），' +
+    '安装器按前缀自动识别并复制到安装目录的 Password 子目录；留空则跳过。',
+    False,
+    'Password');
+  // TInputDirWizardPage.Add 只接受一个提示参数
+  CredPage.Add('Password 文件夹：');
 end;
 
 { --- 安装前：探测 MUP；缺失只警告不中止（允许先装工具后装 MUP） --- }
