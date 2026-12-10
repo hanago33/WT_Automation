@@ -273,9 +273,10 @@ class OfflineExportResult:
     labels: list[str]
     warnings: list[str]
     skipped_products: list[str] = field(default_factory=list)
+    surfer_cloudmap: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload = {
             "case": self.case,
             "synthesis": self.synthesis,
             "name": self.name,
@@ -288,6 +289,9 @@ class OfflineExportResult:
             "warnings": self.warnings,
             "skipped_products": list(self.skipped_products),
         }
+        if self.surfer_cloudmap:
+            payload["surfer_cloudmap"] = self.surfer_cloudmap
+        return payload
 
 
 # --------------------------------------------------------------------------
@@ -315,6 +319,12 @@ def export_case(
     vault: str | Path | None = None,
     file_journal: Any = None,
     journal_root: str | Path | None = None,
+    surfer_wrm_path: str | Path | None = None,
+    include_surfer: bool = False,
+    include_cloudmap: bool = False,
+    cloudmap_field: str = "Vmoy",
+    cloudmap_project_dir: str | Path | None = None,
+    mapping_label: str | None = None,
 ) -> OfflineExportResult:
     """把一份 ``.wrp`` 导出为 MUP 基准格式的五件套并写 manifest。
 
@@ -497,6 +507,27 @@ def export_case(
                     os.replace(staged, target)
                     written[role] = target
 
+        surfer_cloudmap_info: dict[str, Any] = {}
+        if include_surfer or include_cloudmap or surfer_wrm_path is not None:
+            surfer_cloudmap_info = _run_surfer_and_cloudmap_degraded(
+                out=out,
+                source_wrp=source,
+                case=case,
+                synthesis=synthesis,
+                name=name,
+                vault=vault,
+                surfer_wrm_path=surfer_wrm_path,
+                include_surfer=bool(include_surfer or surfer_wrm_path is not None),
+                include_cloudmap=bool(include_cloudmap or surfer_wrm_path is not None),
+                cloudmap_field=cloudmap_field,
+                cloudmap_project_dir=cloudmap_project_dir,
+                mapping_label=mapping_label,
+                overwrite=overwrite,
+                written=written,
+                warnings=warnings,
+                record_fn=_record,
+            )
+
         manifest = {
             "generator": "mup_offline_export",
             "manifest_version": 1,
@@ -539,6 +570,8 @@ def export_case(
             ],
             "warnings": warnings,
         }
+        if surfer_cloudmap_info:
+            manifest["surfer_cloudmap"] = surfer_cloudmap_info
         manifest_path = out / names["manifest"]
         manifest_text = json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"
         manifest_payload = manifest_text.encode("utf-8")
@@ -567,7 +600,153 @@ def export_case(
         labels=turbine_labels,
         warnings=warnings,
         skipped_products=products_for_output_roles(skipped),
+        surfer_cloudmap=surfer_cloudmap_info,
     )
+
+
+def _discover_wrm_for_case(
+    *,
+    source_wrp: Path,
+    case: str | None,
+    synthesis: int,
+    vault: str | Path | None,
+) -> Path | None:
+    """尝试在 .wrp 同目录或 Vault SYNTHESIS_FILES 查找对应综合的 .wrm 文件。"""
+    import re
+    search_dirs: list[Path] = [source_wrp.parent]
+    try:
+        import mup_vault_export
+        v_dir = mup_vault_export.vault_dir(vault, "SYNTHESIS_FILES")
+        if v_dir:
+            search_dirs.append(Path(v_dir))
+    except Exception:
+        pass
+    case_prefix = str(case or "").strip()
+    if not _looks_like_guid(case_prefix):
+        m = re.match(r"^([0-9a-fA-F-]{36})_", source_wrp.name)
+        if m:
+            case_prefix = m.group(1)
+    pat = re.compile(
+        rf"^{re.escape(case_prefix)}_.*_{int(synthesis)}\.wrm$" if case_prefix
+        else rf".*_{int(synthesis)}\.wrm$",
+        re.IGNORECASE,
+    )
+    for d in search_dirs:
+        if not d.is_dir():
+            continue
+        for entry in sorted(d.iterdir()):
+            if entry.is_file() and pat.match(entry.name):
+                return entry
+    return None
+
+
+def _run_surfer_and_cloudmap_degraded(
+    *,
+    out: Path,
+    source_wrp: Path,
+    case: str | None,
+    synthesis: int,
+    name: str,
+    vault: str | Path | None,
+    surfer_wrm_path: str | Path | None,
+    include_surfer: bool,
+    include_cloudmap: bool,
+    cloudmap_field: str,
+    cloudmap_project_dir: str | Path | None,
+    mapping_label: str | None,
+    overwrite: bool,
+    written: dict[str, Path],
+    warnings: list[str],
+    record_fn: Callable[[Path, bytes], None],
+) -> dict[str, Any]:
+    """执行 Surfer .dat 导出与云图 PNG 渲染；任何异常只降级记账，绝不阻断其余交付物。"""
+    info: dict[str, Any] = {
+        "ok": False,
+        "wrm_path": str(surfer_wrm_path) if surfer_wrm_path else "",
+        "dat": None,
+        "png": None,
+        "error": "",
+    }
+    try:
+        wrm_p = Path(surfer_wrm_path) if surfer_wrm_path else _discover_wrm_for_case(
+            source_wrp=source_wrp, case=case, synthesis=synthesis, vault=vault,
+        )
+        if wrm_p is None or not wrm_p.is_file():
+            if surfer_wrm_path:
+                msg = f"未找到指定的 .wrm 文件（{surfer_wrm_path}），已降级跳过 Surfer .dat 与云图渲染"
+            else:
+                msg = f"未找到综合 {synthesis} 对应的 .wrm 文件，已降级跳过 Surfer .dat 与云图渲染"
+            info["error"] = msg
+            warnings.append(msg)
+            return info
+        info["wrm_path"] = str(wrm_p)
+
+        import mup_surfer_export as surfer
+        with tempfile.TemporaryDirectory(prefix=".mup_surfer_stage_", dir=str(out)) as stage:
+            dat_res = surfer.export_surfer_dat(
+                wrm_p,
+                stage,
+                site_name=name,
+                synthesis=synthesis,
+                mapping_label=mapping_label,
+                overwrite=True,
+            )
+            staged_dat = Path(dat_res["dat_path"])
+            target_dat = out / staged_dat.name
+            if target_dat.exists() and not overwrite:
+                raise surfer.SurferExportError(f"目标 Surfer 文件已存在且未允许覆盖: {target_dat}")
+            dat_bytes = staged_dat.read_bytes()
+            record_fn(target_dat, dat_bytes)
+            os.replace(staged_dat, target_dat)
+
+        written["surfer"] = target_dat
+        info["dat"] = {
+            "ok": True,
+            "path": str(target_dat),
+            "name": target_dat.name,
+            "size": target_dat.stat().st_size,
+            "sha256": sha256_file(target_dat),
+            "row_count": dat_res["row_count"],
+            "columns": dat_res["columns"],
+        }
+
+        if include_cloudmap:
+            import mup_cloudmap_render as cloudmap
+            png_name = f"{target_dat.stem}_{cloudmap_field}.png"
+            target_png = out / png_name
+            if target_png.exists() and not overwrite:
+                raise cloudmap.CloudmapRenderError(f"目标云图 PNG 已存在且未允许覆盖: {target_png}")
+            with tempfile.TemporaryDirectory(prefix=".mup_png_stage_", dir=str(out)) as stage:
+                staged_png = Path(stage) / png_name
+                render_res = cloudmap.render_cloudmap_png(
+                    target_dat,
+                    staged_png,
+                    project_dir=cloudmap_project_dir,
+                    wrp_path=source_wrp,
+                    field=cloudmap_field,
+                    title=f"{name} - {cloudmap_field}",
+                )
+                png_bytes = staged_png.read_bytes()
+                record_fn(target_png, png_bytes)
+                os.replace(staged_png, target_png)
+            written["cloudmap"] = target_png
+            info["png"] = {
+                "ok": True,
+                "path": str(target_png),
+                "name": target_png.name,
+                "size": target_png.stat().st_size,
+                "sha256": sha256_file(target_png),
+                "field": render_res["field"],
+                "turbines_count": render_res["turbines_count"],
+                "masts_count": render_res["masts_count"],
+            }
+        info["ok"] = True
+        return info
+    except Exception as exc:  # noqa: BLE001 — 明确降级，不阻断其它交付物
+        info["ok"] = False
+        info["error"] = f"{type(exc).__name__}: {exc}"
+        warnings.append(f"Surfer/云图产物降级失败（不阻断其它交付物）: {info['error']}")
+        return info
 
 
 # --------------------------------------------------------------------------

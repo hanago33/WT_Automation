@@ -5132,6 +5132,21 @@ def _default_export_runner(job: dict) -> dict:
     if job.get("dry_run"):
         return _dry_run_export_check(job, fetch=fetch)
 
+    surfer_wrm_path = job.get("surfer_wrm_path")
+    if not surfer_wrm_path and fetch:
+        for record in fetch.get("files") or []:
+            lp = str(record.get("localPath") or "")
+            if record.get("status") == "ok" and lp.lower().endswith(".wrm"):
+                surfer_wrm_path = lp
+                break
+    include_surfer = bool(job.get("include_surfer") or surfer_wrm_path)
+    include_cloudmap = bool(job.get("include_cloudmap") or surfer_wrm_path)
+    cloudmap_project_dir = job.get("project_dir")
+    if not cloudmap_project_dir and job.get("output_dir"):
+        out_parent = Path(job["output_dir"]).parent
+        if (out_parent / "project.params.json").is_file() or (out_parent / "03-WT输入").is_dir():
+            cloudmap_project_dir = str(out_parent)
+
     context = job.get("context_path")
     context_note = ""
     if not context:
@@ -5146,8 +5161,7 @@ def _default_export_runner(job: dict) -> dict:
             context = None
             context_note = "；LocalDB 元数据不可用（{}）".format(exc)
     try:
-        result = mup_offline_export.export_case(
-            job["output_dir"],
+        export_kwargs = dict(
             # 服务器结果行：wrp 已由宿主 fetch 落到 _server_fetch；本地行交给
             # export_case 按 case/vault 自行发现（wrp_path=None）。
             wrp_path=wrp_path,
@@ -5173,7 +5187,19 @@ def _default_export_runner(job: dict) -> dict:
             # P0-4：五件套+manifest 每次写盘前记进 journal（编排器派生的路径）；
             # 失败时由 run_chain 的自动回滚按段撤销，不再只靠局部 sweep。
             file_journal=job.get("file_journal"),
-            journal_root=job.get("journal_root") or job["output_dir"])
+            journal_root=job.get("journal_root") or job["output_dir"],
+        )
+        if include_surfer or include_cloudmap or surfer_wrm_path:
+            export_kwargs.update(
+                surfer_wrm_path=surfer_wrm_path,
+                include_surfer=include_surfer,
+                include_cloudmap=include_cloudmap,
+                cloudmap_project_dir=cloudmap_project_dir,
+            )
+        result = mup_offline_export.export_case(
+            job["output_dir"],
+            **export_kwargs,
+        )
     except Exception as exc:  # noqa: BLE001 — OfflineExportError/MatrixExpandError/ExportError/OSError 一律不明成功
         return {"ok": False, "exit_code": 2, "code": "export", "message": str(exc)}
     warnings = list(result.warnings)
@@ -5226,6 +5252,9 @@ def _default_export_runner(job: dict) -> dict:
                "products": actual_products,
                "skipped_products": list(skipped) if isinstance(skipped, (list, tuple)) else [],
                "warnings": warnings}
+    surfer_cm = getattr(result, "surfer_cloudmap", None)
+    if isinstance(surfer_cm, dict) and surfer_cm:
+        payload["surfer_cloudmap"] = surfer_cm
     if fetch_info is not None:
         payload["fetch"] = fetch_info
     return payload
@@ -5543,6 +5572,8 @@ def _run_export_result_step(step: dict, rows: list[dict], *, db: str, apply: boo
             entry["products_skipped"] = list(result["skipped_products"])
         if job.get("server_result") and fetch_result:
             entry["fetch"] = result.get("fetch") or _fetch_entry_summary(fetch_result)
+        if result.get("surfer_cloudmap"):
+            entry["surfer_cloudmap"] = result["surfer_cloudmap"]
         if call_journal is not None:
             entry["file_journal"] = str(call_journal)
         if result.get("warnings"):

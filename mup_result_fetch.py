@@ -265,7 +265,7 @@ def _inside(path, root):
         return False
 
 
-def _select(files, file_ids, wrp_only):
+def _select(files, file_ids, wrp_only, wrm_only=False):
     """按调用方选择缩小集合；显式 FileId 必须属于结果集合。"""
     by_id = {item.file_id.lower(): item for item in files}
     if file_ids:
@@ -276,10 +276,16 @@ def _select(files, file_ids, wrp_only):
         selected = [by_id[fid.lower()] for fid in file_ids]
     else:
         selected = list(files)
+    if wrp_only and wrm_only:
+        raise ValueError("--wrp-only 与 --wrm-only 不能同时指定")
     if wrp_only:
         selected = [item for item in selected
                     if item.display_name.lower().endswith(".wrp")
                     or item.remote_path.lower().endswith(".wrp")]
+    elif wrm_only:
+        selected = [item for item in selected
+                    if item.display_name.lower().endswith(".wrm")
+                    or item.remote_path.lower().endswith(".wrm")]
     return selected
 
 
@@ -293,6 +299,8 @@ def _build_parser():
                    help="只下载指定 FileId（可重复；必须属于该综合的结果集合）")
     p.add_argument("--wrp-only", action="store_true",
                    help="只下载 .wrp（解析五件套只需要它）")
+    p.add_argument("--wrm-only", action="store_true",
+                   help="只下载 .wrm（Surfer 导出与云图渲染需要它）")
     p.add_argument("--parse", action="store_true",
                    help="对下载到的 .wrp 调用 mup_offline_export 产出五件套")
     p.add_argument("--parse-out", default=None,
@@ -326,11 +334,11 @@ def _build_parser():
 
 
 def fetch_results(wra, *, db, out_dir, file_ids=None, wrp_only=False,
-                  parse=False, parse_out=None, name=None, synthesis=None,
-                  overwrite=False, verify_hash=True, include_excel=True,
-                  query=None, host_cmd=None, host_exe=None, env_extra=None,
-                  vault_uri=None, timeout_sec=600.0, mup_dir=None,
-                  settings=None, log_path=None, events_path=None,
+                  wrm_only=False, parse=False, parse_out=None, name=None,
+                  synthesis=None, overwrite=False, verify_hash=True,
+                  include_excel=True, query=None, host_cmd=None, host_exe=None,
+                  env_extra=None, vault_uri=None, timeout_sec=600.0,
+                  mup_dir=None, settings=None, log_path=None, events_path=None,
                   transport="auto"):
     """下载（可选解析）一个综合的结果文件；返回脱敏 receipt dict。
 
@@ -404,7 +412,7 @@ def fetch_results(wra, *, db, out_dir, file_ids=None, wrp_only=False,
 
     # ---- 2. 选择 + 活跃性预检 ----
     try:
-        selected = _select(files, file_ids, wrp_only)
+        selected = _select(files, file_ids, wrp_only, wrm_only=wrm_only)
     except ValueError as exc:
         receipt["checks"].append(_chk("selection", False, str(exc)))
         warnings.append(str(exc))
@@ -1004,7 +1012,8 @@ def main(argv=None):
     args = _build_parser().parse_args(argv)
     receipt = fetch_results(
         args.wra, db=args.db, out_dir=args.out, file_ids=args.file_id,
-        wrp_only=args.wrp_only, parse=args.parse, parse_out=args.parse_out,
+        wrp_only=args.wrp_only, wrm_only=args.wrm_only, parse=args.parse,
+        parse_out=args.parse_out,
         name=args.name, synthesis=args.synthesis, overwrite=args.overwrite,
         verify_hash=not args.no_verify_hash, include_excel=not args.no_excel,
         host_exe=args.host_exe, timeout_sec=args.timeout_sec,
