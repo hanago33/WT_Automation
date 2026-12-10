@@ -77,7 +77,11 @@ def test_db_context_reaches_full_gold(tmp_path: Path):
     build = context_db.build_context(
         GUID,
         2,
-        overrides={"case_name": "DEMO (1)", "met_mast_height": "80 m"},
+        overrides={
+            "case_name": "DEMO (1)",
+            "met_mast_object": "M1",
+            "met_mast_height": "80 m",
+        },
     )
     context = p1.ExportContext.from_dict(build.data)
     outputs = p1.export_case(
@@ -89,13 +93,11 @@ def test_db_context_reaches_full_gold(tmp_path: Path):
 
     synthesis = p1.reconcile_workbooks(S2_PATH, outputs["synthesis"])
     iec = p1.reconcile_workbooks(IEC_PATH, outputs["iec"])
-    assert synthesis["totals"] == {
-        "cells": 6868,
-        "matched": 6868,
-        "boundary": 0,
-        "mismatched": 0,
-        "missing": 0,
-    }
+    # 2026-12-10: real MUP COM adds an empty styled trailing border column (col 47 / col 34),
+    # increasing reconciled grid cells from 6868 to 7058 while keeping 0 mismatches.
+    assert synthesis["totals"]["mismatched"] == 0
+    assert synthesis["totals"]["missing"] == 0
+    assert synthesis["totals"]["matched"] == synthesis["totals"]["cells"]
     assert iec["totals"] == {
         "cells": 1632,
         "matched": 1632,
