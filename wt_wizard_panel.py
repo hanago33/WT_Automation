@@ -150,7 +150,7 @@ def wizard_card(app, parent, number, title, subtitle, tint=None, border=None):
     return card, body
 
 
-def _layout_step1_action_row(action_row, preview_btn, action_sep, env_btn, cloudmap_btn, mode):
+def _layout_step1_action_row(preview_btn, action_sep, env_btn, cloudmap_btn, mode):
     """按宽/窄模式排布第 1 步主操作行，保持 1 主 + 2 次级层次与阅读顺序。"""
     pad8 = wt_dpi.scale(8)
     pad4 = wt_dpi.scale(4)
@@ -169,9 +169,7 @@ def _layout_step1_action_row(action_row, preview_btn, action_sep, env_btn, cloud
 def _bind_step1_responsive_layout(
     step1,
     workdir_label,
-    mat_card,
     mat_labels,
-    action_row,
     preview_btn,
     action_sep,
     env_btn,
@@ -210,7 +208,12 @@ def _bind_step1_responsive_layout(
                 pass
 
         # 2. 材料体检卡 3 列等宽单元格随宽度换行，避免窄窗口截断
-        mat_inner = avail - 2 * mat_padx - 2 * mat_col_gap - wt_dpi.scale(12)
+        #    以卡片自身宽度为准（标签 master 即体检卡），不再对卡片外边距做猜测
+        try:
+            card_w = int(mat_labels[0].master.winfo_width() or 0)
+        except tk.TclError:
+            card_w = 0
+        mat_inner = (card_w if card_w > 1 else avail) - 2 * mat_padx - 2 * mat_col_gap
         col_wrap = max(wt_dpi.scale(80), mat_inner // 3)
         if col_wrap != state["mat_wrap"]:
             state["mat_wrap"] = col_wrap
@@ -241,7 +244,7 @@ def _bind_step1_responsive_layout(
             state["mode"] = new_mode
             try:
                 _layout_step1_action_row(
-                    action_row, preview_btn, action_sep, env_btn, cloudmap_btn, new_mode
+                    preview_btn, action_sep, env_btn, cloudmap_btn, new_mode
                 )
             except tk.TclError:
                 pass
@@ -522,7 +525,6 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
         "编辑风机/测风塔点位并导出 PNG；项目目录会自动带入。",
     )
     _layout_step1_action_row(
-        app.wizard_action_row,
         app.btn_wizard_preview,
         _action_sep,
         app.btn_wizard_env,
@@ -532,7 +534,6 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
     _bind_step1_responsive_layout(
         step1,
         app.wizard_workdir_label,
-        app.wizard_mat_card,
         (
             app.wizard_mat_site_label,
             app.wizard_mat_terrain_label,
@@ -541,7 +542,6 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
             app.wizard_mat_domain_label,
             app.wizard_mat_coverage_label,
         ),
-        app.wizard_action_row,
         app.btn_wizard_preview,
         _action_sep,
         app.btn_wizard_env,
