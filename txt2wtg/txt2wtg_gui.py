@@ -16,7 +16,11 @@ import os
 import sys
 import json
 import tkinter as tk
-from tkinter import ttk, filedialog, scrolledtext, messagebox
+from tkinter import ttk, filedialog, scrolledtext
+try:
+    import wt_msgbox as messagebox
+except ImportError:  # 独立运行时（脚本目录不在仓库根）回退原生消息框
+    from tkinter import messagebox
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PARENT_DIR = os.path.dirname(HERE)

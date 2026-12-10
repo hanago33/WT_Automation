@@ -16,7 +16,11 @@ import os
 import queue
 import threading
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, ttk
+try:
+    import wt_msgbox as messagebox
+except ImportError:  # 独立运行时（脚本目录不在仓库根）回退原生消息框
+    from tkinter import messagebox
 
 # 尝试引入工程基础设施模块（高 DPI 与统一设计系统），若缺失则自动降级内联实现
 try:

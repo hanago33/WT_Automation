@@ -14,7 +14,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, ttk
+try:
+    import wt_msgbox as messagebox
+except ImportError:  # 独立运行时（脚本目录不在仓库根）回退原生消息框
+    from tkinter import messagebox
 
 import wt_theme
 import wt_logging

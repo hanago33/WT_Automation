@@ -50,7 +50,24 @@ def ensure_qapplication() -> "QApplication":
     app = QApplication.instance()
     if app is None:
         app = QApplication(sys.argv[:1] or ["wt_automation"])
+    _install_msgbox_wrapper()
     return app
+
+
+_MSGBOX_WRAPPER_READY = False
+
+
+def _install_msgbox_wrapper() -> None:
+    """为 QMessageBox 装上可读性包装（只做一次，失败不影响业务）。"""
+    global _MSGBOX_WRAPPER_READY
+    if _MSGBOX_WRAPPER_READY:
+        return
+    _MSGBOX_WRAPPER_READY = True
+    try:
+        import wt_msgbox_qt
+        wt_msgbox_qt.install()
+    except Exception:  # noqa: BLE001 —— 包装失败时继续用原生消息框
+        pass
 
 
 def resolve_palette(theme: Optional[dict] = None) -> dict:

@@ -94,15 +94,22 @@ MUP_DEFAULT_PALETTE: Tuple[Tuple[int, int, int], ...] = (
     (156, 0, 0),
 )
 
+FIELD_ALIASES: Dict[str, str] = {
+    "A": "At", "a": "At",
+    "K": "Kt", "k": "Kt",
+    "TI": "Tmoy", "ti": "Tmoy",
+    "Vm": "Vmoy", "ws": "Vmoy",
+}
+
 FIELD_METADATA: Dict[str, Tuple[str, str, int]] = {
     "Vmoy": ("平均风速 Vmoy", "m/s", 2),
-    "Tmoy": ("平均湍流 Tmoy", "", 3),
+    "Tmoy": ("平均湍流强度 Tmoy", "", 3),
     "Incmoy": ("平均入流角 Incmoy", "°", 2),
     "Potan": ("风功率密度 Potan", "W/m²", 1),
     "Prodan": ("年发电量 Prodan", "GWh/year", 2),
     "Fact": ("容量系数 Fact", "", 3),
-    "At": ("Weibull 尺度参数 At", "m/s", 2),
-    "Kt": ("Weibull 形状参数 Kt", "", 3),
+    "At": ("Weibull A（尺度参数）", "m/s", 2),
+    "Kt": ("Weibull k（形状参数）", "", 3),
     "vxmoy50": ("50年一遇最大风速 vxmoy50", "m/s", 2),
     "vxpte50": ("50年一遇极大风速 vxpte50", "m/s", 2),
     "Shear": ("风切变指数 Shear", "", 3),
@@ -182,6 +189,10 @@ def _pick_cjk_font_family() -> str:
 
 def surfer_table_to_grid(table: surfer.SurferTable, field_name: str = "Vmoy") -> CloudmapGrid:
     """将 SurferTable 转为规则二维网格 (ny, nx)。"""
+    if field_name not in table.column_map:
+        alias = FIELD_ALIASES.get(field_name)
+        if alias and alias in table.column_map:
+            field_name = alias
     if field_name not in table.column_map:
         # 大小写不敏感匹配
         by_lower = {c.lower(): c for c in table.columns}
@@ -600,57 +611,136 @@ def _bilinear_resample_grid(grid: CloudmapGrid, out_w: int, out_h: int) -> np.nd
 
 
 def _draw_turbine_marker(painter: QPainter, px: float, py: float, radius: float = 9.0) -> None:
-    """绘制高对比风力发电机标记（轮毂位于 (px, py)）。"""
+    """绘制 MUP 风格风力发电机线稿标记（轮毂位于 (px, py)）。
+
+    视觉参照 MUP 桌面端机位图：黑色细线 + 白色填充的三叶片风机、锥形塔筒、
+    黑色底座，塔筒右侧一枚绿色定位圆点。白色外描边用于保证在深色云图上
+    仍然清晰，但主体保持黑白线稿，与 MUP 截图一致。
+    """
+    r = float(radius)
+    hub_x, hub_y = float(px), float(py) - r * 0.15
+    base_y = float(py) + r * 1.05
+    black = QColor(24, 24, 24)
+    white = QColor(255, 255, 255)
+
     painter.save()
     painter.setRenderHint(QPainter.Antialiasing, True)
 
-    # 塔筒（轻微向下）+ 三叶片（0°, 120°, 240°）
-    angles_deg = (-90.0, 30.0, 150.0)
-    # 白色外描边（确保在深蓝/深红云图背景下清晰可辨）
-    halo_pen = QPen(QColor(255, 255, 255, 235), 3.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
-    painter.setPen(halo_pen)
-    painter.drawLine(QPointF(px, py), QPointF(px, py + radius * 1.15))
-    for deg in angles_deg:
-        rad = math.radians(deg)
-        painter.drawLine(QPointF(px, py), QPointF(px + radius * math.cos(rad), py + radius * math.sin(rad)))
-    painter.setBrush(QBrush(QColor(255, 255, 255, 240)))
-    painter.drawEllipse(QPointF(px, py), 3.6, 3.6)
+    # 塔筒：上窄下宽的梯形，白底黑边（比叶片短，保持 MUP 的转子/塔筒比例）。
+    tower = QPolygonF([
+        QPointF(hub_x - r * 0.07, hub_y + r * 0.08),
+        QPointF(hub_x + r * 0.07, hub_y + r * 0.08),
+        QPointF(hub_x + r * 0.16, base_y - r * 0.10),
+        QPointF(hub_x - r * 0.16, base_y - r * 0.10),
+    ])
+    painter.setPen(QPen(white, 3.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    painter.setBrush(Qt.NoBrush)
+    painter.drawPolygon(tower)
+    painter.setPen(QPen(black, 1.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    painter.setBrush(QBrush(white))
+    painter.drawPolygon(tower)
 
-    # 深靛青主体（区分测风塔的洋红/琥珀色）
-    main_pen = QPen(QColor(15, 35, 70), 1.8, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
-    painter.setPen(main_pen)
-    painter.drawLine(QPointF(px, py), QPointF(px, py + radius * 1.15))
+    # 三叶片：从轮毂向外逐渐收窄的圆角叶片。
+    angles_deg = (-90.0, 30.0, 150.0)
     for deg in angles_deg:
         rad = math.radians(deg)
-        painter.drawLine(QPointF(px, py), QPointF(px + radius * math.cos(rad), py + radius * math.sin(rad)))
-    painter.setBrush(QBrush(QColor(0, 180, 230)))
-    painter.drawEllipse(QPointF(px, py), 2.5, 2.5)
+        cos_a, sin_a = math.cos(rad), math.sin(rad)
+
+        def _local(length: float, offset: float) -> QPointF:
+            return QPointF(
+                hub_x + length * cos_a - offset * sin_a,
+                hub_y + length * sin_a + offset * cos_a,
+            )
+
+        blade = QPainterPath()
+        blade.moveTo(_local(r * 0.12, -r * 0.08))
+        blade.quadTo(_local(r * 0.45, -r * 0.14), _local(r * 0.84, -r * 0.075))
+        blade.quadTo(_local(r * 1.06, -r * 0.045), _local(r * 1.12, 0.0))
+        blade.quadTo(_local(r * 1.06, r * 0.045), _local(r * 0.84, r * 0.075))
+        blade.quadTo(_local(r * 0.45, r * 0.14), _local(r * 0.12, r * 0.08))
+        blade.closeSubpath()
+        painter.setPen(QPen(white, 2.8, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        painter.setBrush(QBrush(white))
+        painter.drawPath(blade)
+        painter.setPen(QPen(black, 1.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        painter.setBrush(QBrush(white))
+        painter.drawPath(blade)
+
+    # 轮毂与黑色底座。
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(QBrush(black))
+    painter.drawEllipse(QPointF(hub_x, hub_y), r * 0.15, r * 0.15)
+    painter.drawRoundedRect(
+        QRectF(hub_x - r * 0.24, base_y - r * 0.05, r * 0.48, r * 0.14),
+        r * 0.05, r * 0.05,
+    )
+
+    # 绿色定位点（MUP 机位图同款）：放在塔筒右侧，避免压住下风向叶片。
+    painter.setPen(QPen(QColor(22, 101, 52), 0.6))
+    painter.setBrush(QBrush(QColor(46, 204, 113)))
+    painter.drawEllipse(QPointF(hub_x + r * 0.52, hub_y + r * 0.62), r * 0.18, r * 0.18)
     painter.restore()
 
 
 def _draw_mast_marker(painter: QPainter, px: float, py: float, size: float = 9.5) -> None:
-    """绘制高对比测风塔标记（三角铁塔 + 顶部十字风向标，定位中心在 (px, py)）。"""
+    """绘制 MUP 风格测风塔线稿标记（格构塔 + 顶部平台，定位中心在 (px, py)）。"""
+    s = float(size)
+    top_y = float(py) - s * 0.98
+    bottom_y = float(py) + s * 0.92
+    top_hw, bottom_hw = s * 0.20, s * 0.62
+    black = QColor(24, 24, 24)
+    white = QColor(255, 255, 255)
+
     painter.save()
     painter.setRenderHint(QPainter.Antialiasing, True)
 
-    tri = QPolygonF([
-        QPointF(px, py - size),
-        QPointF(px - size * 0.72, py + size * 0.72),
-        QPointF(px + size * 0.72, py + size * 0.72),
+    legs = QPolygonF([
+        QPointF(px - top_hw, top_y),
+        QPointF(px + top_hw, top_y),
+        QPointF(px + bottom_hw, bottom_y),
+        QPointF(px - bottom_hw, bottom_y),
     ])
-    # 白色光晕外框
-    painter.setPen(QPen(QColor(255, 255, 255, 240), 3.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    painter.setPen(QPen(white, 3.2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
     painter.setBrush(Qt.NoBrush)
-    painter.drawPolygon(tri)
-    painter.drawLine(QPointF(px - size * 0.45, py - size * 0.55), QPointF(px + size * 0.45, py - size * 0.55))
+    painter.drawPolygon(legs)
+    painter.setPen(QPen(black, 1.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    painter.setBrush(QBrush(white))
+    painter.drawPolygon(legs)
 
-    # 醒目洋红填充 + 深色边框
-    painter.setPen(QPen(QColor(40, 10, 30), 1.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-    painter.setBrush(QBrush(QColor(235, 30, 130)))
-    painter.drawPolygon(tri)
-    painter.drawLine(QPointF(px - size * 0.45, py - size * 0.55), QPointF(px + size * 0.45, py - size * 0.55))
-    painter.setBrush(QBrush(QColor(255, 255, 255)))
-    painter.drawEllipse(QPointF(px, py + size * 0.15), 2.0, 2.0)
+    # 横撑与交叉斜撑：格构塔的识别特征。
+    levels = (0.0, 0.28, 0.56, 0.82, 1.0)
+    points: List[Tuple[float, float, float]] = []
+    for t in levels:
+        y = top_y + (bottom_y - top_y) * t
+        hw = top_hw + (bottom_hw - top_hw) * t
+        points.append((y, px - hw, px + hw))
+    painter.setPen(QPen(black, 0.8, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    for y, left, right in points:
+        painter.drawLine(QPointF(left, y), QPointF(right, y))
+    for idx in range(len(points) - 1):
+        y1, l1, r1 = points[idx]
+        y2, l2, r2 = points[idx + 1]
+        painter.drawLine(QPointF(l1, y1), QPointF(r2, y2))
+        painter.drawLine(QPointF(r1, y1), QPointF(l2, y2))
+
+    # 顶部平台与两根小风向杆。
+    painter.setPen(QPen(black, 1.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    painter.drawLine(QPointF(px - s * 0.52, top_y), QPointF(px + s * 0.52, top_y))
+    painter.drawLine(QPointF(px - s * 0.38, top_y), QPointF(px - s * 0.38, top_y - s * 0.18))
+    painter.drawLine(QPointF(px + s * 0.38, top_y), QPointF(px + s * 0.38, top_y - s * 0.18))
+
+    # 底座。
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(QBrush(black))
+    painter.drawRoundedRect(
+        QRectF(px - s * 0.36, bottom_y - s * 0.04, s * 0.72, s * 0.14),
+        s * 0.04, s * 0.04,
+    )
+
+    # 绿色定位点。
+    painter.setPen(QPen(QColor(22, 101, 52), 0.6))
+    painter.setBrush(QBrush(QColor(46, 204, 113)))
+    painter.drawEllipse(QPointF(px + s * 0.78, py + s * 0.02), s * 0.17, s * 0.17)
     painter.restore()
 
 
@@ -660,23 +750,92 @@ def _draw_label_with_halo(
     y: float,
     text: str,
     font: QFont,
-    text_color: QColor,
-    bg_color: QColor = QColor(255, 255, 255, 205),
+    text_color: QColor = QColor(20, 20, 20),
+    bg_color: QColor = QColor(255, 255, 255, 242),
 ) -> None:
+    """绘制 MUP 同款点位标签：白底、细黑边、黑色文字，中心锚定在 (x, y)。"""
     painter.save()
     painter.setFont(font)
     # 绑定到当前绘制设备：--dpi 改变时文字度量随设备缩放（复核 P2-5）。
     fm = QFontMetricsF(painter.fontMetrics())
-    text_w = max(fm.boundingRect(text).width(), fm.horizontalAdvance(text)) + 4.0
+    text_w = max(fm.boundingRect(text).width(), fm.horizontalAdvance(text)) + 2.0
     text_h = max(fm.boundingRect(text).height(), fm.height())
-    pad_x, pad_y = 6.0, 2.0
-    box = QRectF(x, y - text_h / 2.0 - pad_y, text_w + 2 * pad_x, text_h + 2 * pad_y)
-    painter.setPen(QPen(QColor(180, 185, 195, 195), 0.8))
+    pad_x, pad_y = 4.0, 1.5
+    box_w, box_h = text_w + 2 * pad_x, text_h + 2 * pad_y
+    box = QRectF(x - box_w / 2.0, y - box_h / 2.0, box_w, box_h)
+    painter.setPen(QPen(QColor(20, 20, 20), 1.0))
     painter.setBrush(QBrush(bg_color))
-    painter.drawRoundedRect(box, 3.0, 3.0)
+    painter.drawRect(box)
     painter.setPen(text_color)
     painter.drawText(box, Qt.AlignCenter | Qt.TextDontClip, text)
     painter.restore()
+
+
+def _place_point_labels(
+    painter: QPainter,
+    entries: List[Dict[str, Any]],
+    map_rect: QRectF,
+    font: QFont,
+) -> Dict[int, QRectF]:
+    """为点位标签做确定性避让：优先放在图标上方，冲突时尝试左右/下方。
+
+    MUP 在密集机位区也会自动错开标签。这里不引额外依赖，只做矩形碰撞 +
+    边界检查；所有候选都失败时退回原始上方位置，保证标签一定可见。
+    """
+    painter.save()
+    painter.setFont(font)
+    fm = QFontMetricsF(painter.fontMetrics())
+    icon_rects: List[QRectF] = []
+    for entry in entries:
+        r = float(entry["icon_r"])
+        icon_rects.append(QRectF(
+            entry["px"] - r * 1.10, entry["py"] - r * 1.20,
+            r * 2.20, r * 2.45,
+        ))
+
+    placed: List[QRectF] = []
+    boxes: Dict[int, QRectF] = {}
+    for idx, entry in enumerate(entries):
+        text = str(entry["label"])
+        text_w = max(fm.horizontalAdvance(text), fm.boundingRect(text).width())
+        text_h = max(fm.height(), fm.boundingRect(text).height())
+        box_w, box_h = text_w + 8.0, text_h + 3.0
+        px, py = float(entry["px"]), float(entry["py"])
+        r = float(entry["icon_r"])
+
+        above_y = py - r * 1.55 - box_h / 2.0 - 3.0
+        below_y = py + r * 1.25 + box_h / 2.0 + 3.0
+        right_x = px + r * 1.15 + box_w / 2.0 + 5.0
+        left_x = px - r * 1.15 - box_w / 2.0 - 5.0
+        candidates = (
+            (px, above_y),
+            (px - box_w * 0.55, above_y),
+            (px + box_w * 0.55, above_y),
+            (right_x, py - r * 0.30),
+            (left_x, py - r * 0.30),
+            (px, below_y),
+        )
+
+        chosen: Optional[QRectF] = None
+        inner = map_rect.adjusted(2.0, 2.0, -2.0, -2.0)
+        for cx, cy in candidates:
+            rect = QRectF(cx - box_w / 2.0, cy - box_h / 2.0, box_w, box_h)
+            if not inner.contains(rect):
+                continue
+            if any(rect.adjusted(-1.0, -1.0, 1.0, 1.0).intersects(other)
+                   for other in placed):
+                continue
+            if any(rect.intersects(icon_rects[j])
+                   for j in range(len(entries)) if j != idx):
+                continue
+            chosen = rect
+            break
+        if chosen is None:
+            chosen = QRectF(px - box_w / 2.0, above_y - box_h / 2.0, box_w, box_h)
+        placed.append(chosen)
+        boxes[idx] = chosen
+    painter.restore()
+    return boxes
 
 
 def _draw_north_arrow(painter: QPainter, cx: float, cy: float, size: float = 18.0, font: Optional[QFont] = None) -> None:
@@ -842,7 +1001,7 @@ def _paint_cloudmap(
     title_font = QFont(font_family, 14, QFont.Bold)
     sub_font = QFont(font_family, 9.5)
     axis_font = QFont(font_family, 8.5)
-    label_font = QFont(font_family, 8.5, QFont.DemiBold)
+    label_font = QFont(font_family, 8.5)
     legend_title_font = QFont(font_family, 10, QFont.Bold)
 
     painter.setRenderHint(QPainter.Antialiasing, True)
@@ -957,26 +1116,45 @@ def _paint_cloudmap(
     rendered_points: List[Dict[str, Any]] = []
     painter.save()
     painter.setClipRect(map_rect.adjusted(-2.0, -2.0, 2.0, 2.0))
-    # 先画风机，再画测风塔（测风塔数量少，置顶避免被遮挡）
+    entries: List[Dict[str, Any]] = []
     for pt in turbines:
         px, py = _to_px(pt.x, pt.y)
-        in_bounds = map_rect.contains(QPointF(px, py))
-        if in_bounds:
-            _draw_turbine_marker(painter, px, py)
-            _draw_label_with_halo(painter, px + 11.0, py - 6.0, pt.label, label_font, QColor(15, 35, 70))
-        rendered_points.append({
+        entries.append({
             "kind": pt.kind, "label": pt.label, "x": pt.x, "y": pt.y,
-            "px": round(px, 2), "py": round(py, 2), "in_bounds": in_bounds,
+            "px": px, "py": py, "icon_r": 17.0,
+            "in_bounds": map_rect.contains(QPointF(px, py)),
         })
     for pt in masts:
         px, py = _to_px(pt.x, pt.y)
-        in_bounds = map_rect.contains(QPointF(px, py))
-        if in_bounds:
-            _draw_mast_marker(painter, px, py)
-            _draw_label_with_halo(painter, px + 14.0, py - 8.0, pt.label, label_font, QColor(165, 15, 85))
-        rendered_points.append({
+        entries.append({
             "kind": pt.kind, "label": pt.label, "x": pt.x, "y": pt.y,
-            "px": round(px, 2), "py": round(py, 2), "in_bounds": in_bounds,
+            "px": px, "py": py, "icon_r": 11.5,
+            "in_bounds": map_rect.contains(QPointF(px, py)),
+        })
+    visible_entries = [entry for entry in entries if entry["in_bounds"]]
+    label_boxes = _place_point_labels(painter, visible_entries, map_rect, label_font)
+
+    # 先画所有图标（测风塔置顶），再画所有标签，避免后画的图标盖住先画的标签。
+    for entry in visible_entries:
+        if entry["kind"] == "turbine":
+            _draw_turbine_marker(painter, entry["px"], entry["py"], radius=17.0)
+    for entry in visible_entries:
+        if entry["kind"] == "mast":
+            _draw_mast_marker(painter, entry["px"], entry["py"], size=11.5)
+    for idx, entry in enumerate(visible_entries):
+        box = label_boxes.get(idx)
+        if box is None:
+            continue
+        _draw_label_with_halo(
+            painter, box.center().x(), box.center().y(),
+            entry["label"], label_font,
+        )
+    for entry in entries:
+        rendered_points.append({
+            "kind": entry["kind"], "label": entry["label"],
+            "x": entry["x"], "y": entry["y"],
+            "px": round(entry["px"], 2), "py": round(entry["py"], 2),
+            "in_bounds": entry["in_bounds"],
         })
 
     # 指北针（右上角）与比例尺（右下角）

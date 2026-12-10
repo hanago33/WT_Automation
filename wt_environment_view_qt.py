@@ -286,6 +286,11 @@ def _ensure_qapplication() -> "QApplication":
     app = QApplication.instance()
     if app is None:
         app = QApplication(sys.argv[:1] or ["wt_environment_view"])
+    try:  # 与其它 Qt 工具共用可读消息框（失败时退回原生 QMessageBox）
+        import wt_msgbox_qt
+        wt_msgbox_qt.install()
+    except Exception:  # noqa: BLE001
+        pass
     return app
 
 

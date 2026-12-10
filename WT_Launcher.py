@@ -20,7 +20,11 @@ import ctypes
 import contextlib
 import io
 from datetime import datetime
-from tkinter import filedialog, messagebox, simpledialog, ttk
+from tkinter import filedialog, simpledialog, ttk
+try:
+    import wt_msgbox as messagebox
+except ImportError:  # 独立运行时（脚本目录不在仓库根）回退原生消息框
+    from tkinter import messagebox
 import tkinter.font as tkfont
 
 # --splash-ipc：开屏动画子进程入口，必须在业务模块导入前处理。

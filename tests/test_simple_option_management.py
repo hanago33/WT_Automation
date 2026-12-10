@@ -16,7 +16,7 @@
 import os
 import sys
 import unittest
-from tkinter import messagebox, simpledialog
+from tkinter import simpledialog
 from unittest.mock import patch
 
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -25,7 +25,8 @@ if PROJECT_DIR not in sys.path:
     sys.path.insert(0, PROJECT_DIR)
 
 import wt_simple_options as opt
-from WT_Launcher import LauncherApp
+# 断言/替换要挂在被测模块实际使用的 messagebox 上（现为 wt_msgbox 统一对话框）
+from WT_Launcher import LauncherApp, messagebox
 
 
 # ── 测试替身 ────────────────────────────────────────────────────────────

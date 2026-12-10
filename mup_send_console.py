@@ -36,7 +36,11 @@ import mup_sql
 # tkinter 只用于 main()；导入失败（无 GUI 的服务器/测试环境）不影响纯逻辑。
 try:
     import tkinter as tk
-    from tkinter import filedialog, messagebox
+    from tkinter import filedialog
+    try:
+        import wt_msgbox as messagebox
+    except ImportError:  # 独立运行时（脚本目录不在仓库根）回退原生消息框
+        from tkinter import messagebox
 except Exception:  # noqa: BLE001 —— 无 Tk 时模块仍可被测试 import
     tk = None
     filedialog = None

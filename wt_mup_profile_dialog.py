@@ -22,7 +22,11 @@ import re
 import threading
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, messagebox, simpledialog, ttk
+from tkinter import filedialog, simpledialog, ttk
+try:
+    import wt_msgbox as messagebox
+except ImportError:  # 独立运行时（脚本目录不在仓库根）回退原生消息框
+    from tkinter import messagebox
 from typing import Any, Callable
 from urllib.parse import urlsplit
 

@@ -65,7 +65,7 @@ class TestTxt2WtgGuiHeadless(unittest.TestCase):
 
         # Run conversion (mock messagebox to prevent modal block in headless tests)
         from unittest.mock import patch
-        with patch("tkinter.messagebox.showinfo"):
+        with patch.object(twg.messagebox, "showinfo"):
             self.app._run()
 
         self.assertTrue(os.path.isfile(out_file), "WTG file was not generated")

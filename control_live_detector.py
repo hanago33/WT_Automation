@@ -15,7 +15,11 @@ import time
 import threading
 import tkinter as tk
 from types import SimpleNamespace
-from tkinter import ttk, scrolledtext, messagebox, filedialog
+from tkinter import ttk, scrolledtext, filedialog
+try:
+    import wt_msgbox as messagebox
+except ImportError:  # 独立运行时（脚本目录不在仓库根）回退原生消息框
+    from tkinter import messagebox
 
 
 # ============================================================================

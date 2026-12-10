@@ -10,7 +10,11 @@ notes、等待条件、标签、控件明细等）。
 import json
 import os
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import ttk
+try:
+    import wt_msgbox as messagebox
+except ImportError:  # 独立运行时（脚本目录不在仓库根）回退原生消息框
+    from tkinter import messagebox
 
 # SIMPLE 板块 key -> 流程文件中文名（用于 flow_definition_<名>.json）
 SECTION_FLOW_MAP = {

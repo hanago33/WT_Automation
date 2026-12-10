@@ -255,6 +255,14 @@ def test_local_vault_wrm_export_and_render(tmp_path: Path):
 # --------------------------------------------------------------------------
 
 
+def test_field_aliases_resolve_to_surfer_columns():
+    """用户口语里的 A / k / TI 要能直接映射到 .dat 的 At / Kt / Tmoy。"""
+    table = surfer.parse_surfer_dat(FIXTURE_DAT)
+    assert cloudmap.surfer_table_to_grid(table, "A").field == "At"
+    assert cloudmap.surfer_table_to_grid(table, "k").field == "Kt"
+    assert cloudmap.surfer_table_to_grid(table, "TI").field == "Tmoy"
+
+
 def test_cloudmap_render_cropped_fixture_with_overlays(tmp_path: Path):
     assert FIXTURE_DAT.is_file()
     tbl = surfer.parse_surfer_dat(FIXTURE_DAT)

@@ -50,7 +50,11 @@ sys.coinit_flags = 0
 
 from ctypes import wintypes
 from datetime import datetime
-from tkinter import filedialog, messagebox, scrolledtext, ttk
+from tkinter import filedialog, scrolledtext, ttk
+try:
+    import wt_msgbox as messagebox
+except ImportError:  # 独立运行时（脚本目录不在仓库根）回退原生消息框
+    from tkinter import messagebox
 
 import wt_dpi
 import wt_flow_editor_utils

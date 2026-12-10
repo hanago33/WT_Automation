@@ -18,7 +18,11 @@ import wt_dpi
 import wt_theme
 import wt_ui_state
 import wt_wheel_router
-from tkinter import filedialog, messagebox, scrolledtext, ttk
+from tkinter import filedialog, scrolledtext, ttk
+try:
+    import wt_msgbox as messagebox
+except ImportError:  # 独立运行时（脚本目录不在仓库根）回退原生消息框
+    from tkinter import messagebox
 
 from flow_recorder_converter import convert_recorder_script_to_flow
 from wt_action_schema import (

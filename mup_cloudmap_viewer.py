@@ -1,0 +1,618 @@
+# encoding: utf-8
+"""MUP 综合结果云图查看/编辑器（PySide6）。
+
+与 ``mup_cloudmap_render.py`` 的关系：
+  - 渲染内核仍是 ``render_cloudmap_png``，保证导出的 PNG 与批处理完全一致；
+  - 本模块只加交互层：切换字段、调色标范围/分档、编辑机位与测风塔、
+    缩放/平移、鼠标读数、导出 PNG。
+
+用法::
+
+    py -3.11 mup_cloudmap_viewer.py --dat "....dat" --project "项目目录"
+
+默认打开平均风速 ``Vmoy``；字段下拉框列出 .dat 中所有可用数值列（平均风速、
+湍流、A、k、功率密度等）。点位可在表格里增删改，也可以直接在图上双击添加
+一个风机点。
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence
+
+import numpy as np
+
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QPainter, QPixmap
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFormLayout,
+    QGraphicsPixmapItem,
+    QGraphicsScene,
+    QGraphicsView,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+import mup_cloudmap_render as cloudmap
+import mup_surfer_export as surfer
+
+
+class CloudmapView(QGraphicsView):
+    """支持滚轮缩放、拖拽平移、鼠标读数与双击加点。"""
+
+    cursorMoved = Signal(QPointF)
+    pointDoubleClicked = Signal(QPointF)
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setScene(QGraphicsScene(self))
+        self.setDragMode(QGraphicsView.ScrollHandDrag)
+        self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
+        self.setResizeAnchor(QGraphicsView.AnchorViewCenter)
+        self.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
+        self.setBackgroundBrush(QColor(238, 241, 245))
+        self._pixmap_item: Optional[QGraphicsPixmapItem] = None
+        self._fit_next = True
+
+    def set_pixmap(self, pixmap: QPixmap, *, keep_view: bool) -> None:
+        scene = self.scene()
+        scene.clear()
+        self._pixmap_item = scene.addPixmap(pixmap)
+        scene.setSceneRect(QRectF(pixmap.rect()))
+        if self._fit_next or not keep_view:
+            self.fitInView(scene.sceneRect(), Qt.KeepAspectRatio)
+            self._fit_next = False
+
+    def fit(self) -> None:
+        if self.scene() is not None:
+            self.fitInView(self.scene().sceneRect(), Qt.KeepAspectRatio)
+
+    def wheelEvent(self, event) -> None:  # noqa: ANN001
+        factor = 1.18 if event.angleDelta().y() > 0 else 1.0 / 1.18
+        current = self.transform().m11()
+        if 0.15 <= current * factor <= 16.0:
+            self.scale(factor, factor)
+        event.accept()
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: ANN001
+        self.cursorMoved.emit(self.mapToScene(event.position().toPoint()))
+        super().mouseMoveEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: ANN001
+        self.pointDoubleClicked.emit(self.mapToScene(event.position().toPoint()))
+        super().mouseDoubleClickEvent(event)
+
+
+class CloudmapWindow(QMainWindow):
+    def __init__(self, dat_path: Optional[str] = None,
+                 project_dir: Optional[str] = None,
+                 field: Optional[str] = None):
+        super().__init__()
+        self.initial_field = field
+        self.setWindowTitle("MUP 云图查看/编辑器")
+        self.resize(1500, 980)
+
+        self.dat_path: Optional[Path] = None
+        self.project_dir: Optional[Path] = Path(project_dir) if project_dir else None
+        self.table: Optional[surfer.SurferTable] = None
+        self.grid: Optional[cloudmap.CloudmapGrid] = None
+        self.points: List[cloudmap.MapPoint] = []
+        self.point_warnings: List[str] = []
+        self.last_result: Dict[str, Any] = {}
+        self._updating_table = False
+        self._preview_path = Path(tempfile.gettempdir()) / "mup_cloudmap_viewer_preview.png"
+
+        self._build_ui()
+
+        self._render_timer = QTimer(self)
+        self._render_timer.setSingleShot(True)
+        self._render_timer.setInterval(160)
+        self._render_timer.timeout.connect(self._render)
+
+        if dat_path:
+            self.load_dat(dat_path)
+            if self.initial_field:
+                index = self.cmb_field.findText(self.initial_field)
+                if index < 0:
+                    alias = cloudmap.FIELD_ALIASES.get(self.initial_field)
+                    if alias:
+                        index = self.cmb_field.findText(alias)
+                if index >= 0:
+                    self.cmb_field.setCurrentIndex(index)
+            if self.project_dir:
+                self.load_project_points(self.project_dir)
+
+    def showEvent(self, event) -> None:  # noqa: ANN001
+        super().showEvent(event)
+        # 首次 show 之前 view 还没有最终尺寸；等布局完成后再 fit，
+        # 否则 1400×1080 的预览会被裁掉右侧图例。
+        QTimer.singleShot(0, self.view.fit)
+
+    # ------------------------------------------------------------------
+    # UI
+    # ------------------------------------------------------------------
+    def _build_ui(self) -> None:
+        splitter = QSplitter(Qt.Horizontal, self)
+        self.setCentralWidget(splitter)
+
+        panel = QWidget()
+        panel.setMaximumWidth(430)
+        panel.setMinimumWidth(380)
+        panel_layout = QVBoxLayout(panel)
+        panel_layout.setContentsMargins(10, 10, 10, 10)
+        panel_layout.setSpacing(8)
+
+        # 数据
+        data_box = QGroupBox("数据")
+        data_layout = QVBoxLayout(data_box)
+        row = QHBoxLayout()
+        self.btn_open = QPushButton("打开 .dat…")
+        self.btn_open.clicked.connect(self._choose_dat)
+        row.addWidget(self.btn_open)
+        data_layout.addLayout(row)
+        self.lbl_dat = QLabel("（未打开）")
+        self.lbl_dat.setWordWrap(True)
+        self.lbl_dat.setStyleSheet("color:#475569;")
+        data_layout.addWidget(self.lbl_dat)
+        form = QFormLayout()
+        self.cmb_field = QComboBox()
+        self.cmb_field.currentIndexChanged.connect(self._on_field_changed)
+        form.addRow("字段：", self.cmb_field)
+        data_layout.addLayout(form)
+        panel_layout.addWidget(data_box)
+
+        # 色标
+        legend_box = QGroupBox("色标 / 图例")
+        legend_layout = QVBoxLayout(legend_box)
+        self.chk_auto_range = QCheckBox("自动范围（最小/最大值）")
+        self.chk_auto_range.setChecked(True)
+        self.chk_auto_range.toggled.connect(self._on_auto_range_toggled)
+        legend_layout.addWidget(self.chk_auto_range)
+        range_form = QFormLayout()
+        self.spin_vmin = self._make_range_spin()
+        self.spin_vmax = self._make_range_spin()
+        self.spin_vmin.valueChanged.connect(self._schedule_render)
+        self.spin_vmax.valueChanged.connect(self._schedule_render)
+        self.spin_vmin.setEnabled(not self.chk_auto_range.isChecked())
+        self.spin_vmax.setEnabled(not self.chk_auto_range.isChecked())
+        range_form.addRow("最小值：", self.spin_vmin)
+        range_form.addRow("最大值：", self.spin_vmax)
+        legend_layout.addLayout(range_form)
+        self.chk_zoned = QCheckBox("离散分级（MUP 17 色带）")
+        self.chk_zoned.toggled.connect(self._schedule_render)
+        legend_layout.addWidget(self.chk_zoned)
+        panel_layout.addWidget(legend_box)
+
+        # 点位
+        points_box = QGroupBox("机位点 / 测风塔")
+        points_layout = QVBoxLayout(points_box)
+        point_row = QHBoxLayout()
+        self.btn_load_project = QPushButton("从项目目录加载…")
+        self.btn_load_project.clicked.connect(self._choose_project)
+        point_row.addWidget(self.btn_load_project)
+        self.btn_load_json = QPushButton("加载点位 JSON…")
+        self.btn_load_json.clicked.connect(self._choose_points_json)
+        point_row.addWidget(self.btn_load_json)
+        points_layout.addLayout(point_row)
+
+        self.chk_show_turbines = QCheckBox("显示风机")
+        self.chk_show_turbines.setChecked(True)
+        self.chk_show_turbines.toggled.connect(self._schedule_render)
+        self.chk_show_masts = QCheckBox("显示测风塔")
+        self.chk_show_masts.setChecked(True)
+        self.chk_show_masts.toggled.connect(self._schedule_render)
+        toggle_row = QHBoxLayout()
+        toggle_row.addWidget(self.chk_show_turbines)
+        toggle_row.addWidget(self.chk_show_masts)
+        points_layout.addLayout(toggle_row)
+
+        self.table_points = QTableWidget(0, 4)
+        self.table_points.setHorizontalHeaderLabels(["类型", "名称", "X (m)", "Y (m)"])
+        header = self.table_points.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        self.table_points.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table_points.setEditTriggers(
+            QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed
+        )
+        self.table_points.itemChanged.connect(self._on_table_item_changed)
+        points_layout.addWidget(self.table_points, 1)
+
+        edit_row = QHBoxLayout()
+        self.btn_add_point = QPushButton("添加点")
+        self.btn_add_point.clicked.connect(self._add_point_row)
+        edit_row.addWidget(self.btn_add_point)
+        self.btn_del_point = QPushButton("删除选中")
+        self.btn_del_point.clicked.connect(self._delete_selected_points)
+        edit_row.addWidget(self.btn_del_point)
+        points_layout.addLayout(edit_row)
+        hint = QLabel("提示：在图上双击可直接添加一个风机点。")
+        hint.setStyleSheet("color:#64748b;")
+        hint.setWordWrap(True)
+        points_layout.addWidget(hint)
+        panel_layout.addWidget(points_box, 1)
+
+        # 导出
+        export_box = QGroupBox("导出")
+        export_layout = QVBoxLayout(export_box)
+        self.btn_export = QPushButton("导出 PNG…")
+        self.btn_export.clicked.connect(self._export_png)
+        export_layout.addWidget(self.btn_export)
+        panel_layout.addWidget(export_box)
+
+        splitter.addWidget(panel)
+
+        right = QWidget()
+        right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        toolbar = QHBoxLayout()
+        self.btn_fit = QPushButton("适应窗口")
+        self.btn_fit.clicked.connect(lambda: self.view.fit())
+        toolbar.addWidget(self.btn_fit)
+        toolbar.addStretch(1)
+        self.lbl_hint = QLabel("滚轮缩放 · 拖拽平移 · 双击加点")
+        self.lbl_hint.setStyleSheet("color:#64748b;")
+        toolbar.addWidget(self.lbl_hint)
+        right_layout.addLayout(toolbar)
+        self.view = CloudmapView()
+        self.view.cursorMoved.connect(self._on_cursor_moved)
+        self.view.pointDoubleClicked.connect(self._on_map_double_click)
+        right_layout.addWidget(self.view, 1)
+        splitter.addWidget(right)
+        splitter.setStretchFactor(1, 1)
+
+        self.statusBar().showMessage("就绪")
+
+    @staticmethod
+    def _make_range_spin() -> QDoubleSpinBox:
+        spin = QDoubleSpinBox()
+        spin.setDecimals(5)
+        spin.setRange(-1e9, 1e9)
+        spin.setSingleStep(0.01)
+        spin.setKeyboardTracking(False)
+        return spin
+
+    # ------------------------------------------------------------------
+    # 数据加载
+    # ------------------------------------------------------------------
+    def _choose_dat(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择 Surfer .dat", str(self.dat_path.parent if self.dat_path else ""),
+            "Surfer 数据 (*.dat);;所有文件 (*.*)",
+        )
+        if path:
+            self.load_dat(path)
+
+    def load_dat(self, path: str | Path) -> None:
+        try:
+            table = surfer.parse_surfer_dat(path)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(self, "打开失败", str(exc))
+            return
+        self.dat_path = Path(path)
+        self.table = table
+        self.lbl_dat.setText(str(self.dat_path))
+        self._populate_fields(table)
+        self._update_auto_range()
+
+    def _populate_fields(self, table: surfer.SurferTable) -> None:
+        columns = [c for c in table.columns if c.upper() not in ("X", "Y", "Z")]
+        preferred = [name for name in cloudmap.FIELD_METADATA if name in columns]
+        extras = [name for name in columns if name not in preferred]
+        ordered = preferred + extras
+        self._updating_table = True
+        self.cmb_field.blockSignals(True)
+        try:
+            self.cmb_field.clear()
+            self.cmb_field.addItems(ordered)
+            default = "Vmoy" if "Vmoy" in ordered else (ordered[0] if ordered else "")
+            if default:
+                self.cmb_field.setCurrentText(default)
+        finally:
+            self.cmb_field.blockSignals(False)
+            self._updating_table = False
+        self._on_field_changed()
+
+    def _current_field(self) -> str:
+        return str(self.cmb_field.currentText() or "Vmoy")
+
+    def _on_field_changed(self) -> None:
+        if self.table is None or not self._current_field():
+            return
+        try:
+            self.grid = cloudmap.surfer_table_to_grid(self.table, self._current_field())
+        except Exception as exc:  # noqa: BLE001
+            self.statusBar().showMessage("字段解析失败：{}".format(exc))
+            return
+        self._update_auto_range()
+        self._schedule_render()
+
+    def _update_auto_range(self) -> None:
+        if self.grid is None:
+            return
+        valid = self.grid.values[np.isfinite(self.grid.values)]
+        if valid.size == 0:
+            return
+        self._updating_table = True
+        try:
+            self.spin_vmin.setValue(float(np.min(valid)))
+            self.spin_vmax.setValue(float(np.max(valid)))
+        finally:
+            self._updating_table = False
+
+    def _on_auto_range_toggled(self, checked: bool) -> None:
+        self.spin_vmin.setEnabled(not checked)
+        self.spin_vmax.setEnabled(not checked)
+        if checked:
+            self._update_auto_range()
+        self._schedule_render()
+
+    # ------------------------------------------------------------------
+    # 点位
+    # ------------------------------------------------------------------
+    def _choose_project(self) -> None:
+        path = QFileDialog.getExistingDirectory(
+            self, "选择项目目录（含 project.params.json / 03-WT输入）",
+            str(self.project_dir or ""),
+        )
+        if path:
+            self.load_project_points(path)
+
+    def load_project_points(self, project_dir: str | Path) -> None:
+        self.project_dir = Path(project_dir)
+        try:
+            points, warnings = cloudmap.load_project_points(project_dir=self.project_dir)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(self, "点位加载失败", str(exc))
+            return
+        self.points = list(points)
+        self.point_warnings = list(warnings)
+        self._refresh_point_table()
+        self._schedule_render()
+
+    def _choose_points_json(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择点位 JSON", "", "JSON (*.json);;所有文件 (*.*)",
+        )
+        if not path:
+            return
+        try:
+            points, warnings = cloudmap.load_project_points(points_json=path)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(self, "点位加载失败", str(exc))
+            return
+        self.points = list(points)
+        self.point_warnings = list(warnings)
+        self._refresh_point_table()
+        self._schedule_render()
+
+    def _refresh_point_table(self) -> None:
+        self._updating_table = True
+        try:
+            self.table_points.setRowCount(0)
+            for pt in self.points:
+                self._append_point_row(pt)
+        finally:
+            self._updating_table = False
+
+    def _append_point_row(self, pt: cloudmap.MapPoint) -> None:
+        row = self.table_points.rowCount()
+        self.table_points.insertRow(row)
+        self.table_points.setItem(row, 0, QTableWidgetItem("风机" if pt.kind == "turbine" else "测风塔"))
+        self.table_points.setItem(row, 1, QTableWidgetItem(str(pt.label)))
+        self.table_points.setItem(row, 2, QTableWidgetItem("{:.1f}".format(pt.x)))
+        self.table_points.setItem(row, 3, QTableWidgetItem("{:.1f}".format(pt.y)))
+
+    def _add_point_row(self) -> None:
+        if self.grid is None:
+            return
+        label = "自定义{}".format(len([p for p in self.points if p.kind == "turbine"]) + 1)
+        point = cloudmap.MapPoint(
+            kind="turbine", label=label,
+            x=(self.grid.xmin + self.grid.xmax) / 2.0,
+            y=(self.grid.ymin + self.grid.ymax) / 2.0,
+            source="viewer",
+        )
+        self.points.append(point)
+        self._refresh_point_table()
+        self._schedule_render()
+
+    def _delete_selected_points(self) -> None:
+        rows = sorted({idx.row() for idx in self.table_points.selectedIndexes()}, reverse=True)
+        for row in rows:
+            if 0 <= row < len(self.points):
+                del self.points[row]
+        self._refresh_point_table()
+        self._schedule_render()
+
+    def _on_table_item_changed(self, _item: QTableWidgetItem) -> None:
+        if self._updating_table:
+            return
+        points: List[cloudmap.MapPoint] = []
+        for row in range(self.table_points.rowCount()):
+            try:
+                kind_text = self.table_points.item(row, 0).text().strip()
+                label = self.table_points.item(row, 1).text().strip()
+                x = float(self.table_points.item(row, 2).text())
+                y = float(self.table_points.item(row, 3).text())
+            except (AttributeError, ValueError):
+                continue
+            kind = "mast" if "塔" in kind_text else "turbine"
+            points.append(cloudmap.MapPoint(kind=kind, label=label, x=x, y=y, source="viewer"))
+        self.points = points
+        self._schedule_render()
+
+    def _visible_points(self) -> List[cloudmap.MapPoint]:
+        out: List[cloudmap.MapPoint] = []
+        for pt in self.points:
+            if pt.kind == "turbine" and not self.chk_show_turbines.isChecked():
+                continue
+            if pt.kind == "mast" and not self.chk_show_masts.isChecked():
+                continue
+            out.append(pt)
+        return out
+
+    # ------------------------------------------------------------------
+    # 渲染与导出
+    # ------------------------------------------------------------------
+    def _schedule_render(self, *_args) -> None:
+        if self.dat_path is not None:
+            self._render_timer.start()
+
+    def _render(self) -> None:
+        if self.dat_path is None:
+            return
+        vmin = None if self.chk_auto_range.isChecked() else float(self.spin_vmin.value())
+        vmax = None if self.chk_auto_range.isChecked() else float(self.spin_vmax.value())
+        if vmin is not None and vmax is not None and vmax <= vmin:
+            self.statusBar().showMessage("色标最大值必须大于最小值")
+            return
+        try:
+            result = cloudmap.render_cloudmap_png(
+                self.dat_path, self._preview_path,
+                points=self._visible_points(),
+                field=self._current_field(),
+                title=None,
+                zoned=self.chk_zoned.isChecked(),
+                vmin=vmin, vmax=vmax,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.statusBar().showMessage("渲染失败：{}".format(exc))
+            return
+        self.last_result = result
+        pixmap = QPixmap(str(self._preview_path))
+        self.view.set_pixmap(pixmap, keep_view=True)
+        stats = result.get("stats") or {}
+        warnings = result.get("warnings") or []
+        msg = "字段 {} · 最小 {:.4g} · 最大 {:.4g} · 平均 {:.4g}".format(
+            result.get("field", ""), stats.get("min", float("nan")),
+            stats.get("max", float("nan")), stats.get("mean", float("nan")),
+        )
+        if warnings:
+            msg += " · " + "；".join(str(w) for w in warnings)
+        self.statusBar().showMessage(msg)
+
+    def _export_png(self) -> None:
+        if self.dat_path is None:
+            QMessageBox.information(self, "导出", "请先打开 .dat")
+            return
+        default = self.dat_path.with_name(
+            "{}_{}.png".format(self.dat_path.stem, self._current_field())
+        )
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出云图 PNG", str(default), "PNG (*.png)",
+        )
+        if not path:
+            return
+        vmin = None if self.chk_auto_range.isChecked() else float(self.spin_vmin.value())
+        vmax = None if self.chk_auto_range.isChecked() else float(self.spin_vmax.value())
+        try:
+            result = cloudmap.render_cloudmap_png(
+                self.dat_path, path,
+                points=self._visible_points(),
+                field=self._current_field(),
+                zoned=self.chk_zoned.isChecked(),
+                vmin=vmin, vmax=vmax,
+            )
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(self, "导出失败", str(exc))
+            return
+        QMessageBox.information(
+            self, "导出完成",
+            "已导出：\n{}\n\n{}×{}".format(
+                result.get("out_png"), result.get("width"), result.get("height")),
+        )
+
+    # ------------------------------------------------------------------
+    # 鼠标交互
+    # ------------------------------------------------------------------
+    def _scene_to_data(self, scene_pos: QPointF) -> Optional[tuple[float, float]]:
+        if self.grid is None:
+            return None
+        rect = self.last_result.get("map_rect_px") or {}
+        try:
+            left = float(rect["left"]); top = float(rect["top"])
+            width = float(rect["width"]); height = float(rect["height"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if width <= 0 or height <= 0:
+            return None
+        fx = (float(scene_pos.x()) - left) / width
+        fy = (float(scene_pos.y()) - top) / height
+        if not (0.0 <= fx <= 1.0 and 0.0 <= fy <= 1.0):
+            return None
+        x = self.grid.xmin + fx * (self.grid.xmax - self.grid.xmin)
+        y = self.grid.ymax - fy * (self.grid.ymax - self.grid.ymin)
+        return x, y
+
+    def _on_cursor_moved(self, scene_pos: QPointF) -> None:
+        coords = self._scene_to_data(scene_pos)
+        if coords is None:
+            return
+        x, y = coords
+        value_text = ""
+        if self.grid is not None:
+            ix = int(np.clip(np.searchsorted(self.grid.xs, x), 0, len(self.grid.xs) - 1))
+            iy = int(np.clip(np.searchsorted(self.grid.ys, y), 0, len(self.grid.ys) - 1))
+            val = float(self.grid.values[iy, ix])
+            if np.isfinite(val):
+                value_text = " · {}={:.5g}".format(self.grid.field, val)
+        self.statusBar().showMessage("X={:.1f}  Y={:.1f}{}".format(x, y, value_text))
+
+    def _on_map_double_click(self, scene_pos: QPointF) -> None:
+        coords = self._scene_to_data(scene_pos)
+        if coords is None:
+            return
+        x, y = coords
+        label = "自定义{}".format(len([p for p in self.points if p.kind == "turbine"]) + 1)
+        self.points.append(cloudmap.MapPoint(
+            kind="turbine", label=label, x=x, y=y, source="viewer",
+        ))
+        self._refresh_point_table()
+        self._schedule_render()
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="MUP 云图查看/编辑器（PySide6）")
+    p.add_argument("--dat", default=None, help="启动时打开的 Surfer .dat")
+    p.add_argument("--project", default=None, help="项目目录（自动加载风机/测风塔点位）")
+    p.add_argument("--field", default="Vmoy", help="启动字段（默认 Vmoy；也接受 A/k/TI 别名）")
+    return p
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = _build_parser().parse_args(argv)
+    app = QApplication.instance() or QApplication(sys.argv[:1])
+    try:  # 与其它 Qt 工具共用可读消息框（失败时退回原生 QMessageBox）
+        import wt_msgbox_qt
+        wt_msgbox_qt.install()
+    except Exception:  # noqa: BLE001
+        pass
+    window = CloudmapWindow(dat_path=args.dat, project_dir=args.project, field=args.field)
+    window.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

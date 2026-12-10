@@ -69,7 +69,7 @@ class TestSimpleProjectParamsDialog(unittest.TestCase):
             getattr(win, "destroy")()
 
         # 对话框不阻塞并关闭
-        with mock.patch("tkinter.messagebox.showinfo"):
+        with mock.patch("WT_Launcher.messagebox.showinfo"):
             with mock.patch.object(self.root, "wait_window", side_effect=mock_wait_window):
                 LauncherApp._simple_edit_project_params(self.app)
 
@@ -86,7 +86,7 @@ class TestSimpleProjectParamsDialog(unittest.TestCase):
     def test_empty_work_dir_shows_info(self):
         """未选择工作目录时应弹窗提示并退出。"""
         self.app.project_work_dir = ""
-        with mock.patch("tkinter.messagebox.showinfo") as mock_info:
+        with mock.patch("WT_Launcher.messagebox.showinfo") as mock_info:
             LauncherApp._simple_edit_project_params(self.app)
             mock_info.assert_called_once()
             self.assertIn("请先选择项目工作文件夹", mock_info.call_args[0][1])
