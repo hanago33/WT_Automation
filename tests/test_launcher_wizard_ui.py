@@ -2258,6 +2258,38 @@ class WizardPanelHarness(unittest.TestCase):
         self.assertEqual(overrides["turbine_version_id"], "ver-1")
         self._close_dialogs()
 
+    def test_preview_library_selection_persists_when_names_equal_wtg_baseline(self):
+        """库内机型名/版本与 .wtg 解析值相同时，保存仍必须整组落盘。
+
+        与粗糙度索引不是同一条路径：机型库选择由 ``_wizard_library_selection``
+        在保存时整组 ``update``，不经过 ``preview_override_values`` 的“与基线
+        相同 = 未改”判定。本测试锁住这一点，防止以后改回按覆盖值保存而静默丢键。
+        """
+        import wt_project_workdir_parser as wp
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.app.project_work_dir = tmp
+        self.app.project_params = {}
+        self.app._wizard_project_summary_or_none = MagicMock(
+            return_value=self._summary_with_turbine(
+                tmp, turbine_type="WT5000D220", cp_version="A.4-Cp0.409"))
+        self.app._wizard_open_project_preview()
+        # 选中库内同名机型/版本：输入框内容与解析基线完全一致、不做任何编辑。
+        self.app._wizard_library_selection = wwd.library_selection_params(
+            "WT5000D220", "A.4-Cp0.409", db="MUPLocalDb_verify",
+            type_id="type-1", version_id="ver-1")
+        save = [button for button in self._preview_buttons()
+                if "保存并用于构建" in str(button.cget("text"))]
+        save[0].invoke()
+        params = wp.load_project_params_from_work_dir(tmp)
+        self.assertEqual(params.get("turbineSource"), "library")
+        self.assertEqual(params.get("turbineType"), "WT5000D220")
+        self.assertEqual(params.get("cpVersion"), "A.4-Cp0.409")
+        self.assertEqual(params.get("turbineTypeId"), "type-1")
+        self.assertEqual(params.get("turbineVersionId"), "ver-1")
+        self._close_dialogs()
+
     def test_preview_clear_library_selection_removes_whole_group(self):
         """清除库内选择 → 整组键删除（含机型/版本名），回到 .wtg 解析。"""
         import wt_project_workdir_parser as wp
