@@ -692,10 +692,13 @@ class BatchToolsWorkbenchQt(QDialog):
                  project_params: Optional[dict] = None,
                  prod_checker: Optional[Callable[[str], bool]] = None,
                  prod_confirmer: Optional[Callable[[str], bool]] = None,
+                 show_notes: bool = True,
                  theme: Optional[dict] = None) -> None:
         _qt_theme.ensure_qapplication()
         super().__init__(_qt_theme.qt_parent_or_none(parent))
         self.theme = dict(theme or {})
+        # 全局「显示详细说明」开关：关闭时隐藏顶部库/Vault 上下文与解释小字。
+        self.show_notes = bool(show_notes)
         self.work_dir = str(work_dir or "").strip()
         self.project_params = dict(project_params or {})
         self._prod_checker = prod_checker
@@ -764,10 +767,12 @@ class BatchToolsWorkbenchQt(QDialog):
         )
         self._context_lbl.setProperty("role", "fieldLabel")
         self._context_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self._context_lbl.setVisible(self.show_notes)
         row1.addWidget(self._context_lbl)
 
         ctx_hint = QLabel("（沿用「分步与批量」顶部设置）", card)
         ctx_hint.setProperty("role", "muted")
+        ctx_hint.setVisible(self.show_notes)
         row1.addWidget(ctx_hint)
         row1.addStretch(1)
 
@@ -1033,6 +1038,7 @@ class BatchToolsWorkbenchQt(QDialog):
 
         hint_lbl = QLabel("同名处置：跳过 = 沿用既有对象（不写库）；覆盖对气象不支持，按沿用处理。", tab)
         hint_lbl.setProperty("role", "muted")
+        hint_lbl.setVisible(self.show_notes)
         lay.addWidget(hint_lbl)
 
         self._weather_table = QTableWidget(tab)

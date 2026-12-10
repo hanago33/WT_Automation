@@ -2011,12 +2011,15 @@ if QT_AVAILABLE:
             prod_checker: Optional[Callable[[str], bool]] = None,
             prod_confirmer: Optional[Callable[[str], bool]] = None,
             auto_refresh: bool = False,
+            show_notes: bool = True,
             theme: Optional[dict] = None,
         ) -> None:
             _qt_theme.ensure_qapplication()
             super().__init__(_qt_theme.qt_parent_or_none(parent))
             self._target_db = str(default_db or "").strip()
             self._default_vault = str(default_vault or "").strip()
+            # 全局「显示详细说明」开关：关闭时隐藏顶部库/Vault 上下文与解释小字。
+            self._show_notes = bool(show_notes)
             self.setWindowTitle("📚 MUP 三大资料库管理与统计")
             self.resize(1160, 760)
             self.setMinimumSize(940, 600)
@@ -2041,10 +2044,12 @@ if QT_AVAILABLE:
             )
             self._context_lbl.setProperty("role", "fieldLabel")
             self._context_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            self._context_lbl.setVisible(self._show_notes)
             row1.addWidget(self._context_lbl)
 
             ctx_hint = QLabel("（沿用「分步与批量」顶部设置）", card)
             ctx_hint.setProperty("role", "muted")
+            ctx_hint.setVisible(self._show_notes)
             row1.addWidget(ctx_hint)
             row1.addStretch(1)
 

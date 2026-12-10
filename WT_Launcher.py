@@ -6605,25 +6605,22 @@ class LauncherApp:
         self.parsed_diag = None
         dropped = self._drop_invalid_project_layers(self.project_params)
         self._project_layer_notice = self._project_layer_notice_text(dropped)
-        try:
-            parsed = wt_project_workdir_parser.parse_project_work_dir(
-                target, self.project_params)
-            if parsed:
-                mast_ids = parsed.get("runtime_config", {}).get("mastIds") or []
-                if isinstance(mast_ids, list):
-                    self.project_mast_ids = [str(item) for item in mast_ids]
-        except Exception:  # noqa: BLE001 —— 解析失败不阻断选择，摘要里会提示
-            self.project_mast_ids = []
+        # 一次 summarize 同时给出 mast_ids：以前这里先 parse 再 summarize，选择
+        # 项目文件夹时同一目录被完整解析两遍（大项目/网络盘上就是明显的卡顿）。
         try:
             self.parsed_project_info = wt_project_workdir_parser.summarize_project_work_dir(
                 target, self.project_params)
         except Exception as exc:  # noqa: BLE001
             self.parsed_project_info = None
             self.parsed_diag = {"error": str(exc)}
+        if self.parsed_project_info is not None:
+            mast_ids = self.parsed_project_info.get("mast_ids") or []
+            if isinstance(mast_ids, list):
+                self.project_mast_ids = [str(item) for item in mast_ids]
         if self.parsed_project_info is None and self.parsed_diag is None:
             self.parsed_diag = wt_project_workdir_parser.diagnose_project_work_dir(target)
         self._log_input_preflight(self.parsed_project_info)
-        self._refresh_project_selection_views()
+        self._refresh_project_selection_views(self.parsed_project_info)
 
     def _wizard_sync_out_dir_default(self):
         """「高级选项 → 输出目录」跟随项目文件夹自动落到 `<项目>/04-WT输出`。
@@ -6648,11 +6645,15 @@ class LauncherApp:
                 var.set(derived)
             self._wizard_out_auto_value = derived
 
-    def _refresh_project_selection_views(self):
-        """项目选择变化后的统一刷新面（owner 专用；各入口不要再自己补一半）。"""
+    def _refresh_project_selection_views(self, summary=_WIZARD_SUMMARY_UNSET):
+        """项目选择变化后的统一刷新面（owner 专用；各入口不要再自己补一半）。
+
+        summary：`_apply_project_selection` 已解析出的结果；传下来复用，避免同一次
+        选择把项目目录再扫一遍。不传（哨兵）表示调用方没有解析过，需要重新扫。
+        """
         self._wizard_sync_out_dir_default()
         self._simple_update_work_dir_label()
-        self._wizard_refresh()
+        self._wizard_refresh(summary=summary)
         try:
             self._simple_refresh_vault_candidates()
         except Exception:  # noqa: BLE001
@@ -8790,30 +8791,28 @@ class LauncherApp:
         def _refresh_advanced_hint():
             advanced_hint_var.set(_advanced_summary())
 
-        # 页签二「🛠 详细设置」落地面：CFD / 综合 / 极风入口集中到此，减少⑤底部杂项
-        detail_wrap = tk.Frame(tab_detailed, bg=theme["bg"], padx=20, pady=18)
+        # 页签二「🛠 详细设置」：直接把 CFD / 综合 / 极风 三页嵌进来（与失败卡/
+        # 分步执行共用同一个 builder），不再二次弹窗。
+        detail_wrap = tk.Frame(tab_detailed, bg=theme["bg"])
         detail_wrap.pack(fill=tk.BOTH, expand=True)
-        tk.Label(
-            detail_wrap, text="CFD / 综合 / 极风",
-            bg=theme["bg"], fg=theme["text"],
-            font=("Microsoft YaHei UI", 13, "bold"), anchor="w",
-        ).pack(fill=tk.X)
         tk.Label(
             detail_wrap, textvariable=advanced_hint_var,
             bg=theme["bg"], fg=theme["muted"],
             font=("Microsoft YaHei UI", 9), anchor="w", justify="left",
             wraplength=wt_dpi.scale(860),
-        ).pack(fill=tk.X, pady=(8, 14))
-        tk.Button(
-            detail_wrap, text="再次打开详细设置…",
-            command=lambda: self._wizard_open_advanced_settings(
-                work_dir, summary, dict(getattr(self, "project_params", {}) or {}),
-                _refresh_advanced_hint),
-            bg=theme["primary"], fg="#ffffff", relief=tk.FLAT,
-            padx=16, pady=6, cursor="hand2",
-            font=("Microsoft YaHei UI", 10, "bold"),
-            activebackground=theme["primary_hover"],
-        ).pack(anchor="w")
+        ).pack(fill=tk.X, padx=12, pady=(8, 2))
+
+        def _on_advanced_saved():
+            _refresh_advanced_hint()
+            try:
+                mixed_editor.schedule_refresh()
+            except Exception:  # noqa: BLE001 —— 混排刷新只影响展示
+                pass
+
+        self._build_advanced_settings_into(
+            detail_wrap, work_dir, summary,
+            dict(getattr(self, "project_params", {}) or {}),
+            _on_advanced_saved, embedded=True)
         detail_note = _note(
             detail_wrap,
             text="保存后写入 <项目文件夹>/project.params.json，项目构建与分步执行共用同一份。",
@@ -8821,30 +8820,7 @@ class LauncherApp:
             anchor="w", justify="left", wraplength=wt_dpi.scale(860),
         )
         if detail_note is not None:
-            detail_note.pack(fill=tk.X, pady=(10, 0))
-
-        # 切换到「🛠 详细设置」页签时直接弹出设置窗口；after_idle 再核一次当前页签，
-        # 避免用户快速切走仍弹出。
-        def _maybe_open_detailed_from_tab():
-            try:
-                if not dialog.winfo_exists():
-                    return
-                if notebook.index(notebook.select()) != notebook.index(tab_detailed):
-                    return
-            except Exception:  # noqa: BLE001
-                return
-            self._wizard_open_advanced_settings(
-                work_dir, summary, dict(getattr(self, "project_params", {}) or {}),
-                _refresh_advanced_hint)
-
-        def _on_preview_tab_changed(_event=None):
-            try:
-                if notebook.index(notebook.select()) == notebook.index(tab_detailed):
-                    dialog.after_idle(_maybe_open_detailed_from_tab)
-            except Exception:  # noqa: BLE001
-                pass
-
-        notebook.bind("<<NotebookTabChanged>>", _on_preview_tab_changed)
+            detail_note.pack(fill=tk.X, padx=12, pady=(4, 8))
 
         actions = tk.Frame(dialog, bg=theme["bg"], padx=16, pady=10)
         actions.pack(fill=tk.X)
@@ -9122,12 +9098,9 @@ class LauncherApp:
                 pass
 
     def _wizard_open_advanced_settings(self, work_dir, summary, params, on_saved=None):
-        """详细设置弹窗：CFD / 综合 / 极风三页，保存进 project.params.json。
+        """详细设置弹窗（失败卡「修正详细设置」、分步执行等入口）。
 
-        输入框预填 MUP/写者默认值（DAS_* 快照与写者常量），`current` 里已有的人工值
-        优先。保存仍只写非空值，清空 = 删除该覆盖、回到模板/写者默认。数值合法性只做
-        界面级粗校验（挡明显手误），真正的枚举/键集合/业务判据仍归写者
-        （mup_cfd_import / mup_synthesis_import）。
+        预览页签已直接内嵌同一个设置面；这里只负责 Toplevel/模态与单实例复用。
         """
         try:
             work_key = os.path.normcase(os.path.abspath(os.fspath(work_dir)))
@@ -9158,6 +9131,45 @@ class LauncherApp:
                 self._wizard_advanced_dialog = None
                 self._wizard_advanced_dialog_work_dir = None
 
+        dialog = tk.Toplevel(self.root)
+        self._wizard_advanced_dialog = dialog
+        self._wizard_advanced_dialog_work_dir = work_key
+
+        def _on_dialog_destroy(event=None):
+            if event is not None and event.widget is not dialog:
+                return
+            if getattr(self, "_wizard_advanced_dialog", None) is dialog:
+                self._wizard_advanced_dialog = None
+                self._wizard_advanced_dialog_work_dir = None
+
+        dialog.bind("<Destroy>", _on_dialog_destroy, add="+")
+        dialog.title("详细设置 — CFD / 综合 / 极风")
+        dialog.transient(self.root)
+        try:
+            dialog.geometry("1000x660")
+            dialog.minsize(wt_dpi.scale(860), wt_dpi.scale(560))
+        except Exception:  # noqa: BLE001
+            pass
+        self._build_advanced_settings_into(
+            dialog, work_dir, summary, params, on_saved, embedded=False)
+        try:
+            dialog.grab_set()
+        except Exception:  # noqa: BLE001 —— 非模态也可用
+            pass
+        return dialog
+
+    def _build_advanced_settings_into(self, host, work_dir, summary, params,
+                                      on_saved=None, *, embedded=False):
+        """把 CFD / 综合 / 极风三页设置面建到 ``host`` 里。
+
+        预览页签直接内嵌（embedded=True）；失败卡/分步执行由
+        `_wizard_open_advanced_settings` 包一层 Toplevel 复用同一份实现。
+        输入框预填 MUP/写者默认值（DAS_* 快照与写者常量），`current` 里已有的人工值
+        优先。保存仍只写非空值，清空 = 删除该覆盖、回到模板/写者默认。数值合法性只做
+        界面级粗校验（挡明显手误），真正的枚举/键集合/业务判据仍归写者
+        （mup_cfd_import / mup_synthesis_import）。
+        """
+        dialog = host
         theme = self.theme
         summary = summary or {}
         current = dict(params or {})
@@ -9218,37 +9230,18 @@ class LauncherApp:
         direction_state = wwd.direction_defaults(
             current.get("cfdDirections") or "", reference_directions)
 
-        dialog = tk.Toplevel(self.root)
-        self._wizard_advanced_dialog = dialog
-        self._wizard_advanced_dialog_work_dir = work_key
-
-        def _on_dialog_destroy(event=None):
-            if event is not None and event.widget is not dialog:
-                return
-            if getattr(self, "_wizard_advanced_dialog", None) is dialog:
-                self._wizard_advanced_dialog = None
-                self._wizard_advanced_dialog_work_dir = None
-
-        dialog.bind("<Destroy>", _on_dialog_destroy, add="+")
-        dialog.title("详细设置 — CFD / 综合 / 极风")
-        dialog.transient(self.root)
-        try:
-            dialog.geometry("1000x660")
-            dialog.minsize(wt_dpi.scale(860), wt_dpi.scale(560))
-        except Exception:  # noqa: BLE001
-            pass
-
-        # 标题行 + 最小化/最大化：内容较长时窗口可放大（用户 2026-12-07 反馈）。
-        dlg_header = tk.Frame(dialog, bg=theme["bg"], padx=12, pady=4)
-        dlg_header.pack(fill=tk.X, pady=(8, 0))
-        tk.Label(dlg_header, text="🛠 详细设置 — CFD / 综合 / 极风",
-                 bg=theme["bg"], fg=theme["text"],
-                 font=("Microsoft YaHei UI", 12, "bold")).pack(side=tk.LEFT)
-        self._attach_dialog_window_controls(dialog, dlg_header, theme)
-        try:
-            _WHEEL_ROUTER.bind_root(dialog)
-        except Exception:  # noqa: BLE001 —— 滚轮绑定失败不影响窗口
-            pass
+        if not embedded:
+            # 标题行 + 最小化/最大化：内容较长时窗口可放大（用户 2026-12-07 反馈）。
+            dlg_header = tk.Frame(dialog, bg=theme["bg"], padx=12, pady=4)
+            dlg_header.pack(fill=tk.X, pady=(8, 0))
+            tk.Label(dlg_header, text="🛠 详细设置 — CFD / 综合 / 极风",
+                     bg=theme["bg"], fg=theme["text"],
+                     font=("Microsoft YaHei UI", 12, "bold")).pack(side=tk.LEFT)
+            self._attach_dialog_window_controls(dialog, dlg_header, theme)
+            try:
+                _WHEEL_ROUTER.bind_root(dialog)
+            except Exception:  # noqa: BLE001 —— 滚轮绑定失败不影响窗口
+                pass
 
         notebook = ttk.Notebook(dialog)
         notebook.pack(fill=tk.BOTH, expand=True, padx=12, pady=(8, 0))
@@ -9796,8 +9789,19 @@ class LauncherApp:
 
         actions = tk.Frame(dialog, bg=theme["bg"], padx=16, pady=10)
         actions.pack(fill=tk.X)
+        # 内嵌时保存不关窗，用行内状态回执；弹窗保持原有“保存即关闭”。
+        embedded_status_var = tk.StringVar(value="") if embedded else None
+        if embedded:
+            tk.Label(actions, textvariable=embedded_status_var,
+                     bg=theme["bg"], fg=theme.get("success", "#059669"),
+                     font=("Microsoft YaHei UI", 9), anchor="w",
+                     ).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         def _save():
+            # 以保存瞬间的 project_params 为底：内嵌页签与「参数与材料」同时可见，
+            # 期间「应用库内机型」等操作会立即落盘并更新 self.project_params；
+            # 不能拿打开页签时的快照把那些键覆盖掉。
+            current = dict(getattr(self, "project_params", {}) or {})
             values = {key: str(var.get() or "").strip()
                       for key, var in entries.items()}
             # 标签 → 写者数值（readonly 下拉；手输的旧数值/别名原样保留）。
@@ -9967,24 +9971,30 @@ class LauncherApp:
                 except Exception:  # noqa: BLE001 —— 刷新只影响提示文本
                     pass
             self._wizard_set_status("详细设置已保存，本次构建将使用这些值。", "info")
-            dialog.destroy()
+            if embedded:
+                if embedded_status_var is not None:
+                    embedded_status_var.set("✓ 已保存到 project.params.json")
+            else:
+                dialog.destroy()
 
         tk.Button(actions, text="保存详细设置", command=_save,
                   bg=theme["primary"], fg="#ffffff", relief=tk.FLAT,
                   padx=18, pady=5, cursor="hand2",
                   font=("Microsoft YaHei UI", 9, "bold"),
                   activebackground=theme["primary_hover"]).pack(side=tk.RIGHT)
-        tk.Button(actions, text="关闭", command=dialog.destroy,
-                  bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
-                  padx=14, pady=5, cursor="hand2",
-                  font=("Microsoft YaHei UI", 9),
-                  activebackground=theme["secondary_active"]).pack(
-                      side=tk.RIGHT, padx=(0, 8))
+        if not embedded:
+            tk.Button(actions, text="关闭", command=dialog.destroy,
+                      bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
+                      padx=14, pady=5, cursor="hand2",
+                      font=("Microsoft YaHei UI", 9),
+                      activebackground=theme["secondary_active"]).pack(
+                          side=tk.RIGHT, padx=(0, 8))
 
-        try:
-            dialog.grab_set()
-        except Exception:  # noqa: BLE001 —— 非模态也可用
-            pass
+        if not embedded:
+            try:
+                dialog.grab_set()
+            except Exception:  # noqa: BLE001 —— 非模态也可用
+                pass
         return dialog
 
     def _reconcile_saved_vault_auto_state(self):
@@ -10254,7 +10264,7 @@ class LauncherApp:
             return
         self._wizard_set_vault(value, auto=True)
 
-    def _wizard_refresh(self):
+    def _wizard_refresh(self, summary=_WIZARD_SUMMARY_UNSET):
         if not hasattr(self, "wizard_workdir_var"):
             return
         work_dir = str(getattr(self, "project_work_dir", "") or "").strip()
@@ -10265,9 +10275,11 @@ class LauncherApp:
         # 站点名自动值：用户没手改时跟随项目文件夹（清除/重选都走这里收敛）
         self._refresh_wizard_site_name()
         # 摘要文本与材料卡共用同一次项目目录解析：一次刷新只扫一次盘（P0-2）。
-        summary = None
-        if work_dir and os.path.isdir(work_dir):
-            summary = self._wizard_project_summary_or_none(work_dir)
+        # 调用方已解析（选择入口）时直接复用，避免再扫一遍。
+        if summary is _WIZARD_SUMMARY_UNSET:
+            summary = None
+            if work_dir and os.path.isdir(work_dir):
+                summary = self._wizard_project_summary_or_none(work_dir)
         self.wizard_project_summary_var.set(
             self._wizard_project_summary_text(work_dir, summary=summary))
         self._wizard_update_mat_card(work_dir, summary=summary)
@@ -13655,6 +13667,28 @@ class LauncherApp:
             "未能生成标准工作包（当前项目文件夹保持不变）：\n\n{}".format(
                 "\n".join(errors[:12])), parent=self.root)
 
+    @staticmethod
+    def _logical_drive_roots():
+        """本机逻辑盘符根。
+
+        不用逐个 ``os.path.isdir("<盘>:\\")`` 探测：内网机器上断开的映射网络盘会让
+        每次探测等 SMB 超时，点「选择项目文件夹」时窗口迟迟出不来。Windows 的
+        ``GetLogicalDrives`` 只读内核位图，不触发网络 I/O；非 Windows/受限环境
+        仍退回原来的 isdir 探测。
+        """
+        if os.name == "nt":
+            try:
+                import ctypes
+                mask = int(ctypes.windll.kernel32.GetLogicalDrives())
+                roots = ["{}:\\".format(chr(ord("A") + i))
+                         for i in range(26) if mask & (1 << i)]
+                if roots:
+                    return roots
+            except Exception:  # noqa: BLE001 —— 退回 isdir 探测
+                pass
+        return ["{}:\\".format(letter) for letter in "CDEFGHIJKLMNOPQRSTUVWXYZ"
+                if os.path.isdir("{}:\\".format(letter))]
+
     def _simple_pick_directory(self, initial_dir="", title="",
                                *, require_project_dir=None, state_key=None, parent=None):
         """自绘目录选择对话框。
@@ -13722,17 +13756,16 @@ class LauncherApp:
                 path_var.set(target_dir)
                 _refresh()
 
-        # 可用盘符
-        for letter in "CDEFGHIJKLMNOPQRSTUVWXYZ":
-            drive_root = "{}:\\".format(letter)
-            if os.path.isdir(drive_root):
-                tk.Button(
-                    chip_bar, text="{}: 盘".format(letter),
-                    command=lambda d=drive_root: _jump_to(d),
-                    bg=theme["secondary"], fg=theme["text"],
-                    font=("Microsoft YaHei UI", 8),
-                    relief=tk.FLAT, padx=6, pady=2, cursor="hand2"
-                ).pack(side=tk.LEFT, padx=2)
+        # 可用盘符（GetLogicalDrives，不逐个探测网络盘）
+        for drive_root in self._logical_drive_roots():
+            letter = drive_root[0]
+            tk.Button(
+                chip_bar, text="{}: 盘".format(letter),
+                command=lambda d=drive_root: _jump_to(d),
+                bg=theme["secondary"], fg=theme["text"],
+                font=("Microsoft YaHei UI", 8),
+                relief=tk.FLAT, padx=6, pady=2, cursor="hand2"
+            ).pack(side=tk.LEFT, padx=2)
 
         # 桌面快捷
         desktop_path = os.path.join(os.path.expanduser("~"), "Desktop")
@@ -13802,16 +13835,20 @@ class LauncherApp:
         )
         badge_text.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-        def _update_compliance_badge(target_dir, is_selected_child=False):
+        # 目录列表与合规探针都可能落在网络盘/大目录上；放到后台线程，主线程只贴
+        # 「正在检测…」并保持可交互。序号令牌丢弃过期结果（快速连点/切目录时）。
+        _badge_seq = {"id": 0}
+        _list_seq = {"id": 0}
+
+        def _diagnose_badge(target_dir, is_selected_child=False):
+            """纯后台计算：返回 ``(颜色, 文案)``，不碰 Tk。"""
             prefix = "所选子目录：" if is_selected_child else "当前目录："
             if not target_dir or not os.path.isdir(target_dir):
-                badge_icon.config(fg=theme.get("danger", "#dc2626"))
-                badge_text.config(text="{}目录不存在或无法访问".format(prefix), fg=theme.get("danger", "#dc2626"))
-                return
+                return (theme.get("danger", "#dc2626"),
+                        "{}目录不存在或无法访问".format(prefix))
             if not project_mode:
-                badge_icon.config(fg="#059669")
-                badge_text.config(text="{}✓ 目录可用（点击「选择此目录」确认）".format(prefix), fg="#059669")
-                return
+                return ("#059669",
+                        "{}✓ 目录可用（点击「选择此目录」确认）".format(prefix))
             try:
                 diag = wt_project_workdir_parser.diagnose_project_work_dir(target_dir)
                 if diag.get("input_root_exists") and diag.get("output_root_exists"):
@@ -13819,37 +13856,59 @@ class LauncherApp:
                     info_str = " (含 {} txt, {} wtg, {} tif)".format(
                         counts.get("txt", 0), counts.get("wtg", 0), counts.get("tif", 0)
                     ) if counts else ""
-                    badge_icon.config(fg="#059669")
-                    badge_text.config(text="{}✓ 标准项目目录（含 03-WT输入 与 04-WT输出{}）".format(prefix, info_str), fg="#059669")
-                elif diag.get("input_root_exists"):
-                    badge_icon.config(fg="#b45309")
-                    badge_text.config(text="{}⚠️ 包含 03-WT输入（未发现 04-WT输出，运行时可自动生成）".format(prefix), fg="#b45309")
-                elif diag.get("output_root_exists"):
-                    badge_icon.config(fg="#b45309")
-                    badge_text.config(text="{}⚠️ 包含 04-WT输出（缺少 03-WT输入）".format(prefix), fg="#b45309")
-                else:
+                    return ("#059669",
+                            "{}✓ 标准项目目录（含 03-WT输入 与 04-WT输出{}）".format(
+                                prefix, info_str))
+                if diag.get("input_root_exists"):
+                    return ("#b45309",
+                            "{}⚠️ 包含 03-WT输入（未发现 04-WT输出，运行时可自动生成）".format(prefix))
+                if diag.get("output_root_exists"):
+                    return ("#b45309",
+                            "{}⚠️ 包含 04-WT输出（缺少 03-WT输入）".format(prefix))
+                try:
+                    import wt_input_package_builder as _ipb
+                    resolved = _ipb.resolve_project_target(target_dir)
+                except Exception:  # noqa: BLE001
+                    resolved = {}
+                if resolved:
+                    is_00 = os.path.basename(
+                        resolved.get("raw_input", "")) == "00-原始输入"
+                    return ("#059669",
+                            ("{}✓ 含 00-原始输入（选择后自动生成到 03-WT输入）"
+                             if is_00 else
+                             "{}✓ 原始输入（选择后自动生成标准工作包）").format(prefix))
+                return (theme["muted"],
+                        "{}普通文件夹（未检测到 03-WT输入 / 04-WT输出）".format(prefix))
+            except Exception as exc:  # noqa: BLE001
+                return (theme["muted"], "{}检测异常: {}".format(prefix, exc))
+
+        def _update_compliance_badge(target_dir, is_selected_child=False):
+            prefix = "所选子目录：" if is_selected_child else "当前目录："
+            badge_icon.config(fg=theme["muted"])
+            badge_text.config(text="{}正在检测目录…".format(prefix), fg=theme["muted"])
+            seq = _badge_seq["id"] + 1
+            _badge_seq["id"] = seq
+
+            def _work():
+                fg, text = _diagnose_badge(target_dir, is_selected_child)
+
+                def _apply():
+                    if _badge_seq["id"] != seq:
+                        return
                     try:
-                        import wt_input_package_builder as _ipb
-                        resolved = _ipb.resolve_project_target(target_dir)
+                        if not dialog.winfo_exists():
+                            return
                     except Exception:  # noqa: BLE001
-                        resolved = {}
-                    if resolved:
-                        is_00 = os.path.basename(
-                            resolved.get("raw_input", "")) == "00-原始输入"
-                        badge_icon.config(fg="#059669")
-                        badge_text.config(
-                            text=("{}✓ 含 00-原始输入（选择后自动生成到 03-WT输入）"
-                                  if is_00 else
-                                  "{}✓ 原始输入（选择后自动生成标准工作包）").format(prefix),
-                            fg="#059669")
-                    else:
-                        badge_icon.config(fg=theme["muted"])
-                        badge_text.config(
-                            text="{}普通文件夹（未检测到 03-WT输入 / 04-WT输出）".format(prefix),
-                            fg=theme["muted"])
-            except Exception as exc:
-                badge_icon.config(fg=theme["muted"])
-                badge_text.config(text="{}检测异常: {}".format(prefix, exc), fg=theme["muted"])
+                        return
+                    badge_icon.config(fg=fg)
+                    badge_text.config(text=text, fg=fg)
+
+                try:
+                    dialog.after(0, _apply)
+                except Exception:  # noqa: BLE001 —— 窗口已销毁
+                    pass
+
+            threading.Thread(target=_work, daemon=True).start()
 
         def _normalize_dir_path(p):
             p = str(p or "").strip()
@@ -13865,20 +13924,38 @@ class LauncherApp:
 
         def _refresh():
             cur = _normalize_dir_path(path_var.get())
-            entries = []
-            try:
-                if cur and os.path.isdir(cur):
-                    entries = sorted(
-                        d for d in os.listdir(cur)
-                        if os.path.isdir(os.path.join(cur, d))
-                    )
-            except Exception:
-                entries = []
-            listbox.delete(0, tk.END)
-            for d in entries:
-                listbox.insert(tk.END, "📁 {}".format(d))
             path_var.set(cur)
             _update_compliance_badge(cur, is_selected_child=False)
+            seq = _list_seq["id"] + 1
+            _list_seq["id"] = seq
+
+            def _work():
+                entries = []
+                try:
+                    if cur and os.path.isdir(cur):
+                        with os.scandir(cur) as it:
+                            entries = sorted(e.name for e in it if e.is_dir())
+                except Exception:  # noqa: BLE001
+                    entries = []
+
+                def _apply():
+                    if _list_seq["id"] != seq:
+                        return
+                    try:
+                        if not dialog.winfo_exists():
+                            return
+                    except Exception:  # noqa: BLE001
+                        return
+                    listbox.delete(0, tk.END)
+                    for d in entries:
+                        listbox.insert(tk.END, "📁 {}".format(d))
+
+                try:
+                    dialog.after(0, _apply)
+                except Exception:  # noqa: BLE001 —— 窗口已销毁
+                    pass
+
+            threading.Thread(target=_work, daemon=True).start()
 
         def _get_selected_name():
             sel = listbox.curselection()
@@ -13992,7 +14069,8 @@ class LauncherApp:
         ).pack(side=tk.RIGHT)
 
         dialog.protocol("WM_DELETE_WINDOW", _on_close)
-        _refresh()
+        # 先让窗口画出来，再读目录：大目录/网络盘不会让「点按钮后半天没反应」。
+        dialog.after_idle(_refresh)
         master.wait_window(dialog)
         return result["path"] or ""
 
@@ -17543,6 +17621,7 @@ class LauncherApp:
             project_params=dict(getattr(self, "project_params", {}) or {}),
             prod_checker=lambda db: self._wizard_db_is_prod(db),
             prod_confirmer=lambda db: self._datalayer_prod_prepare("批量操作", db),
+            show_notes=self._ui_notes_on(),
             theme=getattr(self, "theme", None),
         )
 
@@ -17573,6 +17652,7 @@ class LauncherApp:
             prod_checker=lambda db: self._wizard_db_is_prod(db),
             prod_confirmer=lambda db: self._datalayer_prod_prepare("资料库维护", db),
             auto_refresh=True,
+            show_notes=self._ui_notes_on(),
             theme=getattr(self, "theme", None),
         )
 
@@ -17603,6 +17683,7 @@ class LauncherApp:
             prod_checker=lambda db: self._wizard_db_is_prod(db),
             prod_confirmer=lambda db: self._datalayer_prod_prepare("单步发算", db),
             auto_refresh=True,
+            show_notes=self._ui_notes_on(),
             theme=getattr(self, "theme", None),
         )
 

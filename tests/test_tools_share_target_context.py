@@ -64,16 +64,19 @@ class TestToolsShareTargetContext(unittest.TestCase):
                     app.open_project_tree_inspector()
                     self.assertEqual(m_tree.call_args.kwargs["default_db"], "MUPLocalDb_Shared")
                     self.assertEqual(m_tree.call_args.kwargs["default_vault"], r"E:\Vault\SharedRoot")
+                    self.assertIs(m_tree.call_args.kwargs["show_notes"], False)
 
                 with mock.patch("wt_library_catalog_qt.open_library_catalog_qt") as m_cat:
                     app.open_library_catalog()
                     self.assertEqual(m_cat.call_args.kwargs["default_db"], "MUPLocalDb_Shared")
                     self.assertEqual(m_cat.call_args.kwargs["default_vault"], r"E:\Vault\SharedRoot")
+                    self.assertIs(m_cat.call_args.kwargs["show_notes"], False)
 
                 with mock.patch("wt_batch_import_qt.open_batch_tools_workbench_qt") as m_batch:
                     app.open_batch_tools_workbench()
                     self.assertEqual(m_batch.call_args.kwargs["default_db"], "MUPLocalDb_Shared")
                     self.assertEqual(m_batch.call_args.kwargs["default_vault"], r"E:\Vault\SharedRoot")
+                    self.assertIs(m_batch.call_args.kwargs["show_notes"], False)
 
         # Verify all 3 dialogs remove redundant selectors & display read-only context bar
         tree_dlg = _pqt.ProjectTreeDialogQt(
@@ -112,6 +115,53 @@ class TestToolsShareTargetContext(unittest.TestCase):
         self.assertIs(batch_dlg._write_mode_combo.currentData(), True)
         self.assertTrue(batch_dlg._allow_prod_cb.isEnabled())
         self.assertEqual(batch_dlg._allow_prod_cb.styleSheet(), "")
+
+    def test_show_notes_toggle_hides_db_vault_context_and_hints(self) -> None:
+        """「显示详细说明」总开关关闭时，三个工具的库/Vault 条与解释小字默认不显示。"""
+        tree_on = _pqt.ProjectTreeDialogQt(
+            None, default_db="MUPLocalDb_Shared", default_vault=r"E:\Vault\SharedRoot",
+            auto_refresh=False,
+        )
+        self.addCleanup(tree_on.close)
+        self.assertTrue(tree_on._context_lbl.isVisibleTo(tree_on))
+
+        cat_on = _cqt.LibraryCatalogDialogQt(
+            None, default_db="MUPLocalDb_Shared", default_vault=r"E:\Vault\SharedRoot",
+            auto_refresh=False,
+        )
+        self.addCleanup(cat_on.close)
+        self.assertTrue(cat_on._context_lbl.isVisibleTo(cat_on))
+
+        batch_on = _bqt.BatchToolsWorkbenchQt(
+            None, default_db="MUPLocalDb_Shared", default_vault=r"E:\Vault\SharedRoot",
+        )
+        self.addCleanup(batch_on.close)
+        self.assertTrue(batch_on._context_lbl.isVisibleTo(batch_on))
+
+        tree_off = _pqt.ProjectTreeDialogQt(
+            None, default_db="MUPLocalDb_Shared", default_vault=r"E:\Vault\SharedRoot",
+            auto_refresh=False, show_notes=False,
+        )
+        self.addCleanup(tree_off.close)
+        # 工程体检：整张上下文卡隐藏，标签随之不可见。
+        self.assertFalse(tree_off._context_lbl.isVisibleTo(tree_off))
+
+        cat_off = _cqt.LibraryCatalogDialogQt(
+            None, default_db="MUPLocalDb_Shared", default_vault=r"E:\Vault\SharedRoot",
+            auto_refresh=False, show_notes=False,
+        )
+        self.addCleanup(cat_off.close)
+        self.assertFalse(cat_off._context_lbl.isVisibleTo(cat_off))
+        # 功能控件不受说明开关影响。
+        self.assertTrue(cat_off._write_mode_combo.isVisibleTo(cat_off))
+
+        batch_off = _bqt.BatchToolsWorkbenchQt(
+            None, default_db="MUPLocalDb_Shared", default_vault=r"E:\Vault\SharedRoot",
+            show_notes=False,
+        )
+        self.addCleanup(batch_off.close)
+        self.assertFalse(batch_off._context_lbl.isVisibleTo(batch_off))
+        self.assertTrue(batch_off._write_mode_combo.isVisibleTo(batch_off))
 
 
 if __name__ == "__main__":

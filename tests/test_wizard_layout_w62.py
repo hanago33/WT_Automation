@@ -147,7 +147,8 @@ class TestWizardLayoutW62(unittest.TestCase):
         dlg, summary = self._open_preview_dialog(app, tmp)
 
         notebooks = [w for w in _walk(dlg) if "Notebook" in w.winfo_class()]
-        self.assertEqual(len(notebooks), 1)
+        # 外层：项目参数设置页签；内层：直接嵌入的 CFD/综合/极风 设置页签。
+        self.assertEqual(len(notebooks), 2)
         nb = notebooks[0]
         tabs = [nb.tab(i, "text") for i in range(nb.index("end"))]
         self.assertEqual(tabs, ["参数与材料", "🛠 详细设置", "混排机型/版本"])
@@ -161,24 +162,30 @@ class TestWizardLayoutW62(unittest.TestCase):
         ]
         self.assertEqual(old_btns, [])
 
-        # 第 2 个页签有 primary「打开详细设置…」按钮，点击传入 4 个参数
+        # 第 2 个页签直接嵌入三页设置，不再出现「打开详细设置…」二次弹窗按钮
         tab_detailed_widget = dlg.nametowidget(nb.tabs()[1])
+        nested = [
+            w for w in _walk(tab_detailed_widget)
+            if "Notebook" in w.winfo_class()
+        ]
+        self.assertEqual(len(nested), 1)
+        nested_tabs = [nested[0].tab(i, "text") for i in range(nested[0].index("end"))]
+        self.assertEqual(nested_tabs, ["CFD 设置", "综合设置", "极风设置"])
         open_btns = [
             w for w in _walk(tab_detailed_widget)
             if isinstance(w, tk.Button) and "打开详细设置" in str(w.cget("text"))
         ]
-        self.assertEqual(len(open_btns), 1)
-        self.assertEqual(str(open_btns[0].cget("bg")).lower(), app.theme["primary"].lower())
+        self.assertEqual(open_btns, [])
 
-        with patch.object(app, "_wizard_open_advanced_settings") as mocked_adv:
-            open_btns[0].invoke()
-        mocked_adv.assert_called_once()
-        args = mocked_adv.call_args.args
-        self.assertEqual(len(args), 4)
-        self.assertEqual(args[0], tmp)
-        self.assertEqual(args[1], summary)
-        self.assertIsInstance(args[2], dict)
-        self.assertTrue(callable(args[3]))
+        # 切到「🛠 详细设置」页签不会另开 Toplevel 弹窗
+        def _adv_dialogs():
+            return [
+                w for w in self.root.winfo_children()
+                if isinstance(w, tk.Toplevel) and w is not dlg
+            ]
+        nb.select(1)
+        self.root.update()
+        self.assertEqual(_adv_dialogs(), [])
 
     # ── 3. 更多菜单与工作目录路径位置 ────────────────────────────
     def test_more_menu_commands_states_and_workdir_below_buttons(self):

@@ -767,12 +767,15 @@ if QT_AVAILABLE:
             prod_checker: Optional[Callable[[str], bool]] = None,
             prod_confirmer: Optional[Callable[[str], bool]] = None,
             auto_refresh: bool = False,
+            show_notes: bool = True,
             theme: Optional[dict] = None,
         ) -> None:
             _qt_theme.ensure_qapplication()
             super().__init__(_qt_theme.qt_parent_or_none(parent))
             self._target_db = str(default_db or "").strip()
             self._default_vault = str(default_vault or "").strip()
+            # 全局「显示详细说明」开关：关闭时隐藏顶部库/Vault 上下文与解释小字。
+            self._show_notes = bool(show_notes)
             self._work_dir = str(work_dir or "").strip()
             self._project_params = dict(project_params or {})
             self._prod_checker = prod_checker
@@ -790,6 +793,8 @@ if QT_AVAILABLE:
 
             card = QFrame(self)
             card.setProperty("role", "card")
+            # 这张卡只有「目标库 / Vault」与一句解释；关闭详细说明时整卡不占位。
+            card.setVisible(self._show_notes)
             clay = QHBoxLayout(card)
             clay.setContentsMargins(14, 10, 14, 10)
             clay.setSpacing(10)

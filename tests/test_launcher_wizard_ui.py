@@ -1361,8 +1361,8 @@ class WizardPanelHarness(unittest.TestCase):
                 for index in range(preview[0].index("end"))]
         self.assertEqual(tabs, ["参数与材料", "🛠 详细设置", "混排机型/版本"])
 
-    def test_detailed_tab_opens_advanced_dialog_once_and_reopens_via_button(self):
-        """选中「🛠 详细设置」页签直接弹出设置窗口；已打开时不重入；关闭后按钮可再开。"""
+    def test_detailed_tab_embeds_settings_without_popup(self):
+        """「🛠 详细设置」页签直接内嵌 CFD/综合/极风，不再弹第二个窗口。"""
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)
         self.app.project_work_dir = tmp
@@ -1383,6 +1383,26 @@ class WizardPanelHarness(unittest.TestCase):
                        if isinstance(w, tk.Toplevel)]:
             walk(dialog)
         preview = [nb for nb in notebooks if nb.tab(0, "text") == "参数与材料"][0]
+        tab_detailed = self.root.nametowidget(preview.tabs()[1])
+
+        nested = []
+        buttons = []
+
+        def collect(widget):
+            for child in widget.winfo_children():
+                if "Notebook" in child.winfo_class():
+                    nested.append(child)
+                if isinstance(child, tk.Button):
+                    buttons.append(str(child.cget("text")))
+                collect(child)
+
+        collect(tab_detailed)
+        self.assertEqual(len(nested), 1)
+        self.assertEqual(
+            [nested[0].tab(i, "text") for i in range(nested[0].index("end"))],
+            ["CFD 设置", "综合设置", "极风设置"])
+        self.assertIn("保存详细设置", buttons)
+        self.assertNotIn("再次打开详细设置…", buttons)
 
         def _adv_dialogs():
             out = []
@@ -1395,35 +1415,10 @@ class WizardPanelHarness(unittest.TestCase):
                         pass
             return out
 
-        self.assertEqual(_adv_dialogs(), [])
+        # 切到该页签只是展示内嵌内容，不再弹 Toplevel
         preview.select(1)
         self.root.update()
-        opened = _adv_dialogs()
-        self.assertEqual(len(opened), 1)
-
-        # 窗口还开着时切走再切回，不建第二个
-        preview.select(0)
-        self.root.update()
-        preview.select(1)
-        self.root.update()
-        self.assertEqual(len(_adv_dialogs()), 1)
-
-        # 关闭后点「再次打开详细设置…」仍能打开
-        try:
-            opened[0].grab_release()
-        except Exception:
-            pass
-        getattr(opened[0], "destroy")()
-        self.root.update()
         self.assertEqual(_adv_dialogs(), [])
-
-        reopen = [button for button in self._preview_buttons()
-                  if "再次打开详细设置" in str(button.cget("text"))]
-        self.assertEqual(len(reopen), 1)
-        reopen[0].invoke()
-        self.root.update()
-        reopened = _adv_dialogs()
-        self.assertEqual(len(reopened), 1)
 
     def test_advanced_dialog_rebuilds_when_project_changes(self):
         """详细设置窗只复用同一项目；换项目必须重建，避免保存写进上一个工程。"""
