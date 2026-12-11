@@ -50,6 +50,9 @@ EXIT_CONFIG = 2
 DEFAULT_TIMEOUT_MIN = 240.0
 DEFAULT_POLL_SECONDS = 30.0
 MIN_POLL_SECONDS = 5.0
+DEFAULT_PNG_WIDTH = 2800
+DEFAULT_PNG_HEIGHT = 2160
+DEFAULT_PNG_DPI = 300
 
 
 def _utcnow_iso() -> str:
@@ -148,6 +151,9 @@ def run_pipeline(cfg: Any = None, **kwargs: Any) -> dict[str, Any]:
     wait_timeout_min = float(merged.get("wait_timeout_min", DEFAULT_TIMEOUT_MIN) or DEFAULT_TIMEOUT_MIN)
     poll_seconds = max(MIN_POLL_SECONDS, float(merged.get("poll_seconds", DEFAULT_POLL_SECONDS) or DEFAULT_POLL_SECONDS))
     cloudmap_field = str(merged.get("cloudmap_field") or "Vmoy").strip() or "Vmoy"
+    png_width = int(merged["png_width"]) if merged.get("png_width") is not None else DEFAULT_PNG_WIDTH
+    png_height = int(merged["png_height"]) if merged.get("png_height") is not None else DEFAULT_PNG_HEIGHT
+    png_dpi = int(merged["png_dpi"]) if merged.get("png_dpi") is not None else DEFAULT_PNG_DPI
     overwrite = bool(merged.get("overwrite", True))
     receipt_raw = str(merged.get("receipt") or "").strip()
     log_raw = str(merged.get("log") or "").strip()
@@ -178,6 +184,9 @@ def run_pipeline(cfg: Any = None, **kwargs: Any) -> dict[str, Any]:
         "png": "",
         "datBytes": 0,
         "pngBytes": 0,
+        "pngWidth": png_width,
+        "pngHeight": png_height,
+        "pngDpi": png_dpi,
         "startedAt": started_at,
         "finishedAt": "",
         "warnings": warnings,
@@ -406,6 +415,12 @@ def run_pipeline(cfg: Any = None, **kwargs: Any) -> dict[str, Any]:
                 project_dir=project_dir,
                 field=cloudmap_field,
                 title=render_title,
+                width=png_width,
+                height=png_height,
+                dpi=png_dpi,
+                zoned=True,
+                show_header=False,
+                show_stats=False,
             )
             os.replace(staged_png, target_png)
         if existed_png:
@@ -413,7 +428,16 @@ def run_pipeline(cfg: Any = None, **kwargs: Any) -> dict[str, Any]:
         png_bytes = int(target_png.stat().st_size)
         receipt["png"] = str(target_png)
         receipt["pngBytes"] = png_bytes
-        _append_stage_log(log_path, "rendering", "已渲染 {}（{} bytes）".format(target_png.name, png_bytes))
+        receipt["pngWidth"] = png_width
+        receipt["pngHeight"] = png_height
+        receipt["pngDpi"] = png_dpi
+        _append_stage_log(
+            log_path,
+            "rendering",
+            "已渲染 {}（{}x{} @ {} DPI，{} bytes）".format(
+                target_png.name, png_width, png_height, png_dpi, png_bytes
+            ),
+        )
     except Exception as exc:  # noqa: BLE001
         # .dat 已落盘并记入 receipt，不因渲染失败而删掉 .dat
         return _fail("rendering", "{}: {}".format(type(exc).__name__, exc))
@@ -443,6 +467,9 @@ def spawn(
     wait_timeout_min: Optional[float] = None,
     poll_seconds: Optional[float] = None,
     cloudmap_field: Optional[str] = None,
+    png_width: Optional[int] = None,
+    png_height: Optional[int] = None,
+    png_dpi: Optional[int] = None,
     overwrite: Optional[bool] = None,
     receipt: Optional[str | Path] = None,
     log: Optional[str | Path] = None,
@@ -480,6 +507,12 @@ def spawn(
     if poll_seconds is not None:
         cmd.extend(["--poll-seconds", "{:g}".format(float(poll_seconds))])
     _add_opt("--cloudmap-field", cloudmap_field)
+    if png_width is not None:
+        cmd.extend(["--png-width", str(int(png_width))])
+    if png_height is not None:
+        cmd.extend(["--png-height", str(int(png_height))])
+    if png_dpi is not None:
+        cmd.extend(["--png-dpi", str(int(png_dpi))])
     if overwrite is True:
         cmd.append("--overwrite")
     elif overwrite is False:
@@ -564,6 +597,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--wait-timeout-min", type=float, default=DEFAULT_TIMEOUT_MIN, help="等待综合终态超时（分钟，默认 240）")
     parser.add_argument("--poll-seconds", type=float, default=DEFAULT_POLL_SECONDS, help="轮询间隔秒（默认 30，最小 5）")
     parser.add_argument("--cloudmap-field", default="Vmoy", help="云图渲染字段（默认 Vmoy）")
+    parser.add_argument("--png-width", type=int, default=DEFAULT_PNG_WIDTH, help=f"云图 PNG 宽度像素（默认 {DEFAULT_PNG_WIDTH}）")
+    parser.add_argument("--png-height", type=int, default=DEFAULT_PNG_HEIGHT, help=f"云图 PNG 高度像素（默认 {DEFAULT_PNG_HEIGHT}）")
+    parser.add_argument("--png-dpi", type=int, default=DEFAULT_PNG_DPI, help=f"云图 PNG DPI（默认 {DEFAULT_PNG_DPI}）")
     parser.add_argument("--overwrite", dest="overwrite", action="store_true", default=True, help="覆盖已存在的 .dat/.png（默认 True）")
     parser.add_argument("--no-overwrite", dest="overwrite", action="store_false", help="禁止覆盖已存在的 .dat/.png")
     parser.add_argument("--receipt", required=True, help="receipt.json 路径")

@@ -169,7 +169,15 @@ def _ensure_qt_app() -> QGuiApplication:
         # 应用（如云图查看/编辑器）时必须沿用它的平台，不能把整个进程切成
         # offscreen——那会让窗口“建了但永远不显示”。
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-        app = QGuiApplication(["mup_cloudmap_render"])
+        # 用 QApplication 而不是 QGuiApplication：同一进程里先做离屏渲染、再起
+        # 云图编辑器（或测试混跑）时，Qt 只允许一个应用实例；若先建的是纯 GUI
+        # 应用，后续 QApplication 会被拒并直接 abort。offscreen 平台同样支持
+        # QApplication，渲染结果不变。
+        try:
+            from PySide6.QtWidgets import QApplication
+            app = QApplication(["mup_cloudmap_render"])
+        except Exception:  # noqa: BLE001 —— 只有 QtGui 的环境退回纯 GUI 应用
+            app = QGuiApplication(["mup_cloudmap_render"])
     return app
 
 
@@ -492,7 +500,7 @@ def interpolate_palette(
     t: np.ndarray,
     palette: Sequence[Tuple[int, int, int]] = MUP_DEFAULT_PALETTE,
     *,
-    zoned: bool = False,
+    zoned: bool = True,
 ) -> np.ndarray:
     """把归一化数组 t in [0, 1] 映射为 uint8 RGBA (..., 4)。
 
@@ -918,6 +926,58 @@ def _draw_scale_bar(
 # --------------------------------------------------------------------------
 
 
+def _crop_grid(grid: CloudmapGrid, crop: Sequence[float]) -> Tuple[CloudmapGrid, Dict[str, float]]:
+    """按投影坐标 (xmin, ymin, xmax, ymax) 裁剪子栅格，至少保留 2×2 栅格。"""
+    try:
+        vals = [float(v) for v in crop]
+    except (TypeError, ValueError) as exc:
+        raise CloudmapRenderError(f"非法裁剪范围 {crop!r}: {exc}") from exc
+    if len(vals) != 4 or not all(math.isfinite(v) for v in vals):
+        raise CloudmapRenderError(
+            f"非法裁剪范围 {crop!r}: 需要 4 个有限数值 (xmin, ymin, xmax, ymax)"
+        )
+    req_xmin, req_ymin, req_xmax, req_ymax = vals
+    req_dict = {
+        "xmin": req_xmin,
+        "ymin": req_ymin,
+        "xmax": req_xmax,
+        "ymax": req_ymax,
+    }
+    grid_desc = f"({grid.xmin:g}, {grid.ymin:g}, {grid.xmax:g}, {grid.ymax:g})"
+    req_desc = f"({req_xmin:g}, {req_ymin:g}, {req_xmax:g}, {req_ymax:g})"
+    if req_xmax <= req_xmin or req_ymax <= req_ymin:
+        raise CloudmapRenderError(
+            f"裁剪范围退化（xmax<=xmin 或 ymax<=ymin）: 请求={req_desc}, 栅格={grid_desc}"
+        )
+
+    x0 = max(req_xmin, grid.xmin)
+    x1 = min(req_xmax, grid.xmax)
+    y0 = max(req_ymin, grid.ymin)
+    y1 = min(req_ymax, grid.ymax)
+    if x1 <= x0 or y1 <= y0:
+        raise CloudmapRenderError(
+            f"裁剪范围完全在栅格之外: 请求={req_desc}, 栅格={grid_desc}"
+        )
+
+    ix0 = int(np.searchsorted(grid.xs, x0, side="left"))
+    ix1 = int(np.searchsorted(grid.xs, x1, side="right"))
+    iy0 = int(np.searchsorted(grid.ys, y0, side="left"))
+    iy1 = int(np.searchsorted(grid.ys, y1, side="right"))
+    if (ix1 - ix0) < 2 or (iy1 - iy0) < 2:
+        raise CloudmapRenderError(
+            f"裁剪范围过小（至少需保留 2×2 栅格，实际 {ix1 - ix0}×{iy1 - iy0}）: "
+            f"请求={req_desc}, 栅格={grid_desc}"
+        )
+
+    sub = CloudmapGrid(
+        field=grid.field,
+        xs=grid.xs[ix0:ix1],
+        ys=grid.ys[iy0:iy1],
+        values=grid.values[iy0:iy1, ix0:ix1],
+    )
+    return sub, req_dict
+
+
 def render_cloudmap_png(
     dat_path: str | Path,
     out_png: str | Path,
@@ -931,15 +991,32 @@ def render_cloudmap_png(
     width: int = 1400,
     height: int = 1080,
     dpi: int = 150,
-    zoned: bool = False,
+    zoned: bool = True,
     vmin: Optional[float] = None,
     vmax: Optional[float] = None,
+    show_header: bool = False,
+    show_stats: bool = False,
+    crop: Optional[Tuple[float, float, float, float]] = None,
 ) -> Dict[str, Any]:
     """将 Surfer ``.dat`` 渲染为带 MUP 色标、投影坐标轴、风机与测风塔标记的 PNG。"""
     _ensure_qt_app()
 
     table = surfer.parse_surfer_dat(dat_path)
     grid = surfer_table_to_grid(table, field_name=field)
+    crop_requested_m: Optional[Dict[str, float]] = None
+    grid_snapped = False
+    if crop is not None:
+        grid, crop_requested_m = _crop_grid(grid, crop)
+        grid_snapped = any(
+            abs(req - eff) > 1e-6
+            for req, eff in (
+                (crop_requested_m["xmin"], grid.xmin),
+                (crop_requested_m["ymin"], grid.ymin),
+                (crop_requested_m["xmax"], grid.xmax),
+                (crop_requested_m["ymax"], grid.ymax),
+            )
+        )
+
     valid = grid.values[np.isfinite(grid.values)]
     if valid.size == 0:
         raise CloudmapRenderError(f"字段 {grid.field} 全为 NaN，无法渲染")
@@ -974,6 +1051,8 @@ def render_cloudmap_png(
             data_min=data_min, data_max=data_max, data_mean=data_mean,
             c_min=c_min, c_max=c_max,
             title=title, width=width, height=height, dpi=dpi, zoned=zoned,
+            show_header=show_header, show_stats=show_stats,
+            crop_requested_m=crop_requested_m, grid_snapped=grid_snapped,
         )
     finally:
         if painter.isActive():
@@ -999,6 +1078,10 @@ def _paint_cloudmap(
     height: int,
     dpi: int,
     zoned: bool,
+    show_header: bool = False,
+    show_stats: bool = False,
+    crop_requested_m: Optional[Dict[str, float]] = None,
+    grid_snapped: bool = False,
 ) -> Dict[str, Any]:
     font_family = _pick_cjk_font_family()
     title_font = QFont(font_family, 14, QFont.Bold)
@@ -1010,8 +1093,8 @@ def _paint_cloudmap(
     painter.setRenderHint(QPainter.Antialiasing, True)
     painter.setRenderHint(QPainter.TextAntialiasing, True)
 
-    # 版面布局：顶部标题区、左侧留白（Y 轴刻度）、右侧图例色标区、底部留白（X 轴刻度）
-    margin_top = 74.0
+    # 版面布局：顶部标题区（可隐藏）、左侧留白（Y 轴刻度）、右侧图例色标区、底部留白（X 轴刻度）
+    margin_top = 74.0 if show_header else 16.0
     margin_bottom = 66.0
     margin_left = 104.0
     sidebar_w = 235.0
@@ -1030,26 +1113,35 @@ def _paint_cloudmap(
     map_top = margin_top + (avail_h - map_h) / 2.0
     map_rect = QRectF(map_left, map_top, map_w, map_h)
 
-    # 1. 标题与副标题
+    # 1. 标题与副标题（仅 show_header=True 时绘制）
     field_label, field_unit, field_prec = FIELD_METADATA.get(
         grid.field, (grid.field, "", 2)
     )
-
-    dat_name = Path(dat_path).stem
-    main_title = title or f"{dat_name} — {field_label}"
-    painter.setFont(title_font)
-    painter.setPen(QColor(20, 28, 38))
-    painter.drawText(QRectF(margin_left, 12.0, width - margin_left - 24.0, 28.0), Qt.AlignLeft | Qt.AlignVCenter, main_title)
-
     turbines = [pt for pt in loaded_points if pt.kind == "turbine"]
     masts = [pt for pt in loaded_points if pt.kind == "mast"]
-    subtitle = (
-        f"投影坐标系 (m)  |  网格 {grid.values.shape[1]}×{grid.values.shape[0]} "
-        f"(步长 {grid.step_x:g}m)  |  风机 {len(turbines)} 台  ·  测风塔 {len(masts)} 座"
-    )
-    painter.setFont(sub_font)
-    painter.setPen(QColor(88, 96, 108))
-    painter.drawText(QRectF(margin_left, 40.0, width - margin_left - 24.0, 22.0), Qt.AlignLeft | Qt.AlignVCenter, subtitle)
+
+    if show_header:
+        dat_name = Path(dat_path).stem
+        main_title = title or f"{dat_name} — {field_label}"
+        painter.setFont(title_font)
+        painter.setPen(QColor(20, 28, 38))
+        painter.drawText(
+            QRectF(margin_left, 12.0, width - margin_left - 24.0, 28.0),
+            Qt.AlignLeft | Qt.AlignVCenter,
+            main_title,
+        )
+
+        subtitle = (
+            f"投影坐标系 (m)  |  网格 {grid.values.shape[1]}×{grid.values.shape[0]} "
+            f"(步长 {grid.step_x:g}m)  |  风机 {len(turbines)} 台  ·  测风塔 {len(masts)} 座"
+        )
+        painter.setFont(sub_font)
+        painter.setPen(QColor(88, 96, 108))
+        painter.drawText(
+            QRectF(margin_left, 40.0, width - margin_left - 24.0, 22.0),
+            Qt.AlignLeft | Qt.AlignVCenter,
+            subtitle,
+        )
 
     # 2. 生成并绘制云图栅格
     raster_w = max(2, int(round(map_w)))
@@ -1207,16 +1299,22 @@ def _paint_cloudmap(
                 f"{tv:.{tick_prec}f}" if abs(tv) >= 1e-9 else f"{0.0:.{tick_prec}f}",
             )
 
-    # 图例框（点位标记 + 场统计）
+    # 图例框（点位标记 + 可选场统计）
     leg_top = cb_rect.bottom() + 26.0
-    leg_box = QRectF(side_x, leg_top, sidebar_w - 20.0, 168.0)
+    leg_box_h = 168.0 if show_stats else 104.0
+    leg_box = QRectF(side_x, leg_top, sidebar_w - 20.0, leg_box_h)
     painter.setPen(QPen(QColor(210, 215, 222), 1.0))
     painter.setBrush(QBrush(QColor(248, 250, 252)))
     painter.drawRoundedRect(leg_box, 5.0, 5.0)
 
     painter.setFont(legend_title_font)
     painter.setPen(QColor(25, 32, 42))
-    painter.drawText(QRectF(leg_box.left() + 10.0, leg_box.top() + 8.0, leg_box.width() - 20.0, 20.0), Qt.AlignLeft | Qt.AlignVCenter, "图例与统计")
+    leg_title = "图例与统计" if show_stats else "图例"
+    painter.drawText(
+        QRectF(leg_box.left() + 10.0, leg_box.top() + 8.0, leg_box.width() - 20.0, 20.0),
+        Qt.AlignLeft | Qt.AlignVCenter,
+        leg_title,
+    )
 
     _draw_turbine_marker(painter, leg_box.left() + 22.0, leg_box.top() + 44.0, radius=8.0)
     painter.setFont(axis_font)
@@ -1227,22 +1325,22 @@ def _paint_cloudmap(
     painter.setPen(QColor(35, 42, 52))
     painter.drawText(QRectF(leg_box.left() + 40.0, leg_box.top() + 64.0, leg_box.width() - 48.0, 20.0), Qt.AlignLeft | Qt.AlignVCenter, f"测风塔位置 ({len(masts)})")
 
-    # 统计值
-    painter.setPen(QPen(QColor(220, 224, 230), 0.9))
-    painter.drawLine(QPointF(leg_box.left() + 10.0, leg_box.top() + 94.0), QPointF(leg_box.right() - 10.0, leg_box.top() + 94.0))
-    painter.setPen(QColor(70, 78, 90))
-    stat_prec = max(field_prec + 2, 4) if abs(data_max - data_min) < 1.0 else max(field_prec + 1, 2)
-    stats_lines = [
-        f"最小值: {_format_tick(data_min, stat_prec)} {field_unit}".strip(),
-        f"最大值: {_format_tick(data_max, stat_prec)} {field_unit}".strip(),
-        f"平均值: {_format_tick(data_mean, stat_prec)} {field_unit}".strip(),
-    ]
-    for idx_s, s_line in enumerate(stats_lines):
-        painter.drawText(
-            QRectF(leg_box.left() + 12.0, leg_box.top() + 101.0 + idx_s * 20.0, leg_box.width() - 24.0, 18.0),
-            Qt.AlignLeft | Qt.AlignVCenter,
-            s_line,
-        )
+    if show_stats:
+        painter.setPen(QPen(QColor(220, 224, 230), 0.9))
+        painter.drawLine(QPointF(leg_box.left() + 10.0, leg_box.top() + 94.0), QPointF(leg_box.right() - 10.0, leg_box.top() + 94.0))
+        painter.setPen(QColor(70, 78, 90))
+        stat_prec = max(field_prec + 2, 4) if abs(data_max - data_min) < 1.0 else max(field_prec + 1, 2)
+        stats_lines = [
+            f"最小值: {_format_tick(data_min, stat_prec)} {field_unit}".strip(),
+            f"最大值: {_format_tick(data_max, stat_prec)} {field_unit}".strip(),
+            f"平均值: {_format_tick(data_mean, stat_prec)} {field_unit}".strip(),
+        ]
+        for idx_s, s_line in enumerate(stats_lines):
+            painter.drawText(
+                QRectF(leg_box.left() + 12.0, leg_box.top() + 101.0 + idx_s * 20.0, leg_box.width() - 24.0, 18.0),
+                Qt.AlignLeft | Qt.AlignVCenter,
+                s_line,
+            )
 
     painter.end()
 
@@ -1259,8 +1357,13 @@ def _paint_cloudmap(
         "width": int(width),
         "height": int(height),
         "dpi": int(dpi),
+        "show_header": bool(show_header),
+        "show_stats": bool(show_stats),
+        "zoned": bool(zoned),
         "grid_shape": [int(grid.values.shape[0]), int(grid.values.shape[1])],
         "bounds_m": {"xmin": grid.xmin, "xmax": grid.xmax, "ymin": grid.ymin, "ymax": grid.ymax},
+        "crop_requested_m": crop_requested_m,
+        "grid_snapped": bool(grid_snapped),
         "map_rect_px": {
             "left": round(map_rect.left(), 2),
             "top": round(map_rect.top(), 2),
@@ -1283,11 +1386,15 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--points-json", default=None, help="显式点位 JSON 文件路径")
     p.add_argument("--wrp", default=None, help="可选 .wrp 文件路径（兜底提取点位）")
     p.add_argument("--field", default="Vmoy", help="渲染字段名（默认 Vmoy）")
-    p.add_argument("--title", default=None, help="自定义图标题")
+    p.add_argument("--title", default=None, help="自定义图标题（需配合 --show-header）")
     p.add_argument("--width", type=int, default=1400, help="PNG 宽度像素（默认 1400）")
     p.add_argument("--height", type=int, default=1080, help="PNG 高度像素（默认 1080）")
     p.add_argument("--dpi", type=int, default=150, help="PNG DPI（默认 150）")
-    p.add_argument("--zoned", action="store_true", help="使用离散分档着色（默认连续渐变）")
+    p.add_argument("--zoned", dest="zoned", action="store_true", default=True, help="使用离散分档着色（默认开启）")
+    p.add_argument("--no-zoned", dest="zoned", action="store_false", help="使用连续渐变着色")
+    p.add_argument("--show-header", action="store_true", help="显示顶部标题与副标题（默认隐藏）")
+    p.add_argument("--show-stats", action="store_true", help="在图例框内显示最小/最大/平均统计（默认隐藏）")
+    p.add_argument("--crop", nargs=4, type=float, default=None, metavar=("XMIN", "YMIN", "XMAX", "YMAX"), help="投影坐标导出范围（米）")
     p.add_argument("--vmin", type=float, default=None, help="色标最小值覆写")
     p.add_argument("--vmax", type=float, default=None, help="色标最大值覆写")
     p.add_argument("--json", action="store_true", help="以 JSON 输出渲染回执")
@@ -1310,6 +1417,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         zoned=args.zoned,
         vmin=args.vmin,
         vmax=args.vmax,
+        show_header=args.show_header,
+        show_stats=args.show_stats,
+        crop=tuple(args.crop) if args.crop is not None else None,
     )
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))

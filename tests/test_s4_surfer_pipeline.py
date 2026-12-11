@@ -119,17 +119,25 @@ def test_run_pipeline_with_synthetic_wrm_path_done(tmp_path: Path):
     assert png_p.name == f"{dat_p.stem}_Vmoy.png"
     assert receipt["datBytes"] == dat_p.stat().st_size > 0
     assert receipt["pngBytes"] == png_p.stat().st_size > 0
+    assert receipt["pngWidth"] == 2800
+    assert receipt["pngHeight"] == 2160
+    assert receipt["pngDpi"] == 300
 
     img = QImage(str(png_p))
     assert not img.isNull()
-    assert img.width() > 100 and img.height() > 100
+    assert img.width() == 2800 and img.height() == 2160
 
     disk_receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
     assert disk_receipt["status"] == "done"
+    assert disk_receipt["pngWidth"] == 2800
+    assert disk_receipt["pngHeight"] == 2160
+    assert disk_receipt["pngDpi"] == 300
 
     log_text = log_path.read_text(encoding="utf-8")
     assert "exporting" in log_text
     assert "rendering" in log_text
+    assert "2800x2160" in log_text
+    assert "300 DPI" in log_text
 
 
 def test_run_pipeline_missing_wrm_path_returns_failed_and_exit_1(tmp_path: Path):
@@ -740,4 +748,83 @@ def test_launcher_watcher_stops_when_process_vanishes_and_on_cancel(tmp_path: Pa
         mock_cancel.assert_called_once_with("pending_aid")
         assert app._wizard_s4_watch_after_id is None
         assert app._wizard_s4_watch_token == old_token + 1
+
+
+def test_run_pipeline_passes_high_res_zoned_clean_defaults_to_renderer(tmp_path: Path, monkeypatch):
+    """综合4 流水线默认以 2800×2160@300、离散分级、无标题/统计调用云图渲染器。"""
+    wrm_file = _make_synthetic_wrm_v3(tmp_path / "case_synthesis_4.wrm")
+    out_dir = tmp_path / "deliver"
+    receipt_path = tmp_path / "meta" / "receipt.json"
+    log_path = tmp_path / "meta" / "pipeline.log"
+
+    captured = {}
+
+    def _fake_render(dat_p, out_png, **kwargs):
+        captured["dat"] = dat_p
+        captured["out"] = Path(out_png)
+        captured["kwargs"] = dict(kwargs)
+        Path(out_png).write_bytes(b"\x89PNG\r\n\x1a\nfake")
+        return {"ok": True, "out_png": str(out_png)}
+
+    import mup_cloudmap_render as cloudmap
+    monkeypatch.setattr(cloudmap, "render_cloudmap_png", _fake_render)
+
+    receipt = s4.run_pipeline(
+        wrm_path=str(wrm_file),
+        output_dir=str(out_dir),
+        project_dir=str(tmp_path),
+        name="清苑测试",
+        synthesis=4,
+        receipt=str(receipt_path),
+        log=str(log_path),
+    )
+
+    assert receipt["ok"] is True
+    assert receipt["pngWidth"] == 2800
+    assert receipt["pngHeight"] == 2160
+    assert receipt["pngDpi"] == 300
+    kw = captured["kwargs"]
+    assert kw["width"] == 2800
+    assert kw["height"] == 2160
+    assert kw["dpi"] == 300
+    assert kw["zoned"] is True
+    assert kw["show_header"] is False
+    assert kw["show_stats"] is False
+
+
+def test_s4_cli_and_spawn_accept_png_resolution_args(tmp_path: Path, monkeypatch):
+    """CLI --png-width/--png-height/--png-dpi 与 spawn() 透传分辨率参数。"""
+    captured_cmd = []
+
+    class _FakeProc:
+        pid = 12345
+
+    def _fake_popen(cmd, **_kwargs):
+        captured_cmd.extend(cmd)
+        return _FakeProc()
+
+    monkeypatch.setattr(subprocess, "Popen", _fake_popen)
+    s4.spawn(
+        db="MUPLocalDb_x_verify",
+        case="case1",
+        output_dir=str(tmp_path / "out"),
+        receipt=str(tmp_path / "r.json"),
+        log=str(tmp_path / "s4.log"),
+        png_width=2100,
+        png_height=1620,
+        png_dpi=225,
+    )
+    assert "--png-width" in captured_cmd and "2100" in captured_cmd
+    assert "--png-height" in captured_cmd and "1620" in captured_cmd
+    assert "--png-dpi" in captured_cmd and "225" in captured_cmd
+
+    args = s4._build_parser().parse_args([
+        "--wrm-path", "a.wrm",
+        "--output-dir", "out",
+        "--receipt", "r.json",
+        "--log", "s4.log",
+    ])
+    assert args.png_width == 2800
+    assert args.png_height == 2160
+    assert args.png_dpi == 300
 

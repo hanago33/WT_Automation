@@ -25,8 +25,8 @@ from typing import Any, Dict, List, Optional, Sequence
 
 import numpy as np
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QPainter, QPixmap
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QBrush, QColor, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QGraphicsPixmapItem,
+    QGraphicsRectItem,
     QGraphicsScene,
     QGraphicsView,
     QGroupBox,
@@ -45,6 +46,8 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QRubberBand,
+    QSpinBox,
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
@@ -57,10 +60,11 @@ import mup_surfer_export as surfer
 
 
 class CloudmapView(QGraphicsView):
-    """支持滚轮缩放、拖拽平移、鼠标读数与双击加点。"""
+    """支持滚轮缩放、拖拽平移、鼠标读数、双击加点与矩形框选。"""
 
     cursorMoved = Signal(QPointF)
     pointDoubleClicked = Signal(QPointF)
+    rectSelected = Signal(QRectF)
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -72,12 +76,60 @@ class CloudmapView(QGraphicsView):
         self.setBackgroundBrush(QColor(238, 241, 245))
         self._pixmap_item: Optional[QGraphicsPixmapItem] = None
         self._fit_next = True
+        self._selection_mode = False
+        self._drag_origin_vp: Optional[QPoint] = None
+        self._rubber_band = QRubberBand(QRubberBand.Rectangle, self.viewport())
+        self._crop_rect_item: Optional[QGraphicsRectItem] = None
+        self._crop_scene_rect: Optional[QRectF] = None
+
+    def set_selection_mode(self, enabled: bool) -> None:
+        self._selection_mode = bool(enabled)
+        if self._selection_mode:
+            self.setDragMode(QGraphicsView.NoDrag)
+            self.setCursor(Qt.CrossCursor)
+        else:
+            self.hide_rubber_band()
+            self.setDragMode(QGraphicsView.ScrollHandDrag)
+            self.unsetCursor()
+
+    def hide_rubber_band(self) -> None:
+        self._drag_origin_vp = None
+        if self._rubber_band is not None:
+            self._rubber_band.hide()
+
+    def set_crop_rect(self, scene_rect: Optional[QRectF]) -> None:
+        self._crop_scene_rect = QRectF(scene_rect).normalized() if scene_rect is not None else None
+        self._sync_crop_item()
+
+    def _sync_crop_item(self) -> None:
+        scene = self.scene()
+        if scene is None:
+            return
+        if self._crop_rect_item is not None:
+            try:
+                scene.removeItem(self._crop_rect_item)
+            except RuntimeError:
+                pass
+            self._crop_rect_item = None
+        if self._crop_scene_rect is None or self._crop_scene_rect.isNull():
+            return
+        pen = QPen(QColor(37, 99, 235), 2.0, Qt.DashLine)
+        pen.setCosmetic(True)
+        item = scene.addRect(
+            self._crop_scene_rect,
+            pen,
+            QBrush(QColor(37, 99, 235, 32)),
+        )
+        item.setZValue(10.0)
+        self._crop_rect_item = item
 
     def set_pixmap(self, pixmap: QPixmap, *, keep_view: bool) -> None:
         scene = self.scene()
+        self._crop_rect_item = None
         scene.clear()
         self._pixmap_item = scene.addPixmap(pixmap)
         scene.setSceneRect(QRectF(pixmap.rect()))
+        self._sync_crop_item()
         if self._fit_next or not keep_view:
             self.fitInView(scene.sceneRect(), Qt.KeepAspectRatio)
             self._fit_next = False
@@ -93,21 +145,60 @@ class CloudmapView(QGraphicsView):
             self.scale(factor, factor)
         event.accept()
 
+    def mousePressEvent(self, event) -> None:  # noqa: ANN001
+        if self._selection_mode and event.button() == Qt.LeftButton:
+            self._drag_origin_vp = event.position().toPoint()
+            self._rubber_band.setGeometry(QRect(self._drag_origin_vp, QSize()))
+            self._rubber_band.show()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
     def mouseMoveEvent(self, event) -> None:  # noqa: ANN001
         self.cursorMoved.emit(self.mapToScene(event.position().toPoint()))
+        if self._selection_mode and self._drag_origin_vp is not None:
+            rect_vp = QRect(self._drag_origin_vp, event.position().toPoint()).normalized()
+            self._rubber_band.setGeometry(rect_vp)
+            event.accept()
+            return
         super().mouseMoveEvent(event)
 
+    def mouseReleaseEvent(self, event) -> None:  # noqa: ANN001
+        if (
+            self._selection_mode
+            and event.button() == Qt.LeftButton
+            and self._drag_origin_vp is not None
+        ):
+            rect_vp = QRect(self._drag_origin_vp, event.position().toPoint()).normalized()
+            self.hide_rubber_band()
+            scene_rect = self.mapToScene(rect_vp).boundingRect()
+            self.rectSelected.emit(scene_rect)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
     def mouseDoubleClickEvent(self, event) -> None:  # noqa: ANN001
+        if self._selection_mode:
+            event.accept()
+            return
         self.pointDoubleClicked.emit(self.mapToScene(event.position().toPoint()))
         super().mouseDoubleClickEvent(event)
 
 
 class CloudmapWindow(QMainWindow):
+    RESOLUTION_PRESETS = (
+        ("标准 1400×1080", (1400, 1080, 150)),
+        ("高清 2100×1620", (2100, 1620, 225)),
+        ("超高清 2800×2160", (2800, 2160, 300)),
+        ("自定义", None),
+    )
+
     def __init__(self, dat_path: Optional[str] = None,
                  project_dir: Optional[str] = None,
                  field: Optional[str] = None):
         super().__init__()
         self.initial_field = field
+        self.theme = self._resolve_theme()
         self.setWindowTitle("MUP 云图查看/编辑器")
         self.resize(1500, 980)
 
@@ -119,6 +210,7 @@ class CloudmapWindow(QMainWindow):
         self.point_warnings: List[str] = []
         self.last_result: Dict[str, Any] = {}
         self._updating_table = False
+        self._crop_bounds: Optional[tuple[float, float, float, float]] = None
         self._preview_path = Path(tempfile.gettempdir()) / "mup_cloudmap_viewer_preview.png"
 
         self._build_ui()
@@ -212,8 +304,17 @@ class CloudmapWindow(QMainWindow):
         range_form.addRow("最大值：", self.spin_vmax)
         legend_layout.addLayout(range_form)
         self.chk_zoned = QCheckBox("离散分级（MUP 17 色带）")
+        self.chk_zoned.setChecked(True)
         self.chk_zoned.toggled.connect(self._schedule_render)
         legend_layout.addWidget(self.chk_zoned)
+        self.chk_show_header = QCheckBox("显示标题与说明")
+        self.chk_show_header.setChecked(False)
+        self.chk_show_header.toggled.connect(self._schedule_render)
+        legend_layout.addWidget(self.chk_show_header)
+        self.chk_show_stats = QCheckBox("显示统计（最小/最大/平均）")
+        self.chk_show_stats.setChecked(False)
+        self.chk_show_stats.toggled.connect(self._schedule_render)
+        legend_layout.addWidget(self.chk_show_stats)
         panel_layout.addWidget(legend_box)
 
         # 点位
@@ -270,7 +371,61 @@ class CloudmapWindow(QMainWindow):
         # 导出
         export_box = QGroupBox("导出")
         export_layout = QVBoxLayout(export_box)
+        export_layout.setSpacing(6)
+
+        res_form = QFormLayout()
+        self.cmb_resolution = QComboBox()
+        for label, _spec in self.RESOLUTION_PRESETS:
+            self.cmb_resolution.addItem(label)
+        self.cmb_resolution.setCurrentIndex(2)  # 默认「超高清 2800×2160」
+        self.cmb_resolution.currentIndexChanged.connect(self._on_resolution_preset_changed)
+        res_form.addRow("分辨率：", self.cmb_resolution)
+        export_layout.addLayout(res_form)
+
+        dim_row = QHBoxLayout()
+        dim_row.setSpacing(4)
+        self.spin_out_w = self._make_int_spin(400, 8000, 2800)
+        self.spin_out_h = self._make_int_spin(400, 8000, 2160)
+        self.spin_out_dpi = self._make_int_spin(72, 600, 300)
+        dim_row.addWidget(QLabel("宽"))
+        dim_row.addWidget(self.spin_out_w, 1)
+        dim_row.addWidget(QLabel("× 高"))
+        dim_row.addWidget(self.spin_out_h, 1)
+        dim_row.addWidget(QLabel("DPI"))
+        dim_row.addWidget(self.spin_out_dpi)
+        export_layout.addLayout(dim_row)
+        self._on_resolution_preset_changed()
+
+        crop_row = QHBoxLayout()
+        self.btn_crop_mode = QPushButton("框选导出范围")
+        self.btn_crop_mode.setCheckable(True)
+        self.btn_crop_mode.setStyleSheet(
+            "QPushButton:checked {{ background-color: {}; color: #ffffff; border: 1px solid {}; font-weight: 600; }}".format(
+                self.theme.get("primary", "#2563eb"),
+                self.theme.get("primary", "#2563eb"),
+            )
+        )
+        self.btn_crop_mode.toggled.connect(self._on_crop_mode_toggled)
+        crop_row.addWidget(self.btn_crop_mode, 1)
+        self.btn_clear_crop = QPushButton("清除框选")
+        self.btn_clear_crop.clicked.connect(self._clear_crop)
+        crop_row.addWidget(self.btn_clear_crop)
+        export_layout.addLayout(crop_row)
+
+        self.lbl_crop = QLabel("未框选（导出整幅）")
+        self.lbl_crop.setWordWrap(True)
+        self.lbl_crop.setStyleSheet("color:{};".format(self.theme.get("muted", "#64748b")))
+        export_layout.addWidget(self.lbl_crop)
+
         self.btn_export = QPushButton("导出 PNG…")
+        self.btn_export.setStyleSheet(
+            "QPushButton {{ background-color: {}; color: #ffffff; border: 1px solid {}; padding: 6px 12px; font-weight: 600; }}"
+            "QPushButton:hover {{ background-color: {}; }}".format(
+                self.theme.get("primary", "#2563eb"),
+                self.theme.get("primary", "#2563eb"),
+                self.theme.get("primary_hover", "#1d4ed8"),
+            )
+        )
         self.btn_export.clicked.connect(self._export_png)
         export_layout.addWidget(self.btn_export)
         panel_layout.addWidget(export_box)
@@ -286,17 +441,50 @@ class CloudmapWindow(QMainWindow):
         toolbar.addWidget(self.btn_fit)
         toolbar.addStretch(1)
         self.lbl_hint = QLabel("滚轮缩放 · 拖拽平移 · 双击加点")
-        self.lbl_hint.setStyleSheet("color:#64748b;")
+        self.lbl_hint.setStyleSheet("color:{};".format(self.theme.get("muted", "#64748b")))
         toolbar.addWidget(self.lbl_hint)
         right_layout.addLayout(toolbar)
         self.view = CloudmapView()
         self.view.cursorMoved.connect(self._on_cursor_moved)
         self.view.pointDoubleClicked.connect(self._on_map_double_click)
+        self.view.rectSelected.connect(self._on_rect_selected)
         right_layout.addWidget(self.view, 1)
         splitter.addWidget(right)
         splitter.setStretchFactor(1, 1)
 
         self.statusBar().showMessage("就绪")
+
+    @staticmethod
+    def _resolve_theme() -> Dict[str, str]:
+        try:
+            import wt_theme_qt
+            return dict(wt_theme_qt.resolve_palette())
+        except Exception:  # noqa: BLE001
+            return {}
+
+    @staticmethod
+    def _make_int_spin(minimum: int, maximum: int, value: int) -> QSpinBox:
+        spin = QSpinBox()
+        spin.setRange(minimum, maximum)
+        spin.setValue(value)
+        spin.setKeyboardTracking(False)
+        return spin
+
+    def _on_resolution_preset_changed(self, *_args) -> None:
+        idx = self.cmb_resolution.currentIndex()
+        preset = self.RESOLUTION_PRESETS[idx][1] if 0 <= idx < len(self.RESOLUTION_PRESETS) else None
+        if preset is None:
+            self.spin_out_w.setEnabled(True)
+            self.spin_out_h.setEnabled(True)
+            self.spin_out_dpi.setEnabled(True)
+            return
+        w, h, dpi = preset
+        self.spin_out_w.setValue(int(w))
+        self.spin_out_h.setValue(int(h))
+        self.spin_out_dpi.setValue(int(dpi))
+        self.spin_out_w.setEnabled(False)
+        self.spin_out_h.setEnabled(False)
+        self.spin_out_dpi.setEnabled(False)
 
     @staticmethod
     def _make_range_spin() -> QDoubleSpinBox:
@@ -352,6 +540,8 @@ class CloudmapWindow(QMainWindow):
         self.dat_path = Path(path)
         self.table = table
         self.lbl_dat.setText(str(self.dat_path))
+        self._clear_crop()
+        self.view.hide_rubber_band()
         self._populate_fields(table)
         self._update_auto_range()
 
@@ -533,7 +723,12 @@ class CloudmapWindow(QMainWindow):
                 points=self._visible_points(),
                 field=self._current_field(),
                 title=None,
+                width=1400,
+                height=1080,
+                dpi=150,
                 zoned=self.chk_zoned.isChecked(),
+                show_header=self.chk_show_header.isChecked(),
+                show_stats=self.chk_show_stats.isChecked(),
                 vmin=vmin, vmax=vmax,
             )
         except Exception as exc:  # noqa: BLE001
@@ -556,8 +751,9 @@ class CloudmapWindow(QMainWindow):
         if self.dat_path is None:
             QMessageBox.information(self, "导出", "请先打开 .dat")
             return
+        suffix = "_crop" if self._crop_bounds is not None else ""
         default = self.dat_path.with_name(
-            "{}_{}.png".format(self.dat_path.stem, self._current_field())
+            "{}_{}{}.png".format(self.dat_path.stem, self._current_field(), suffix)
         )
         path, _ = QFileDialog.getSaveFileName(
             self, "导出云图 PNG", str(default), "PNG (*.png)",
@@ -571,7 +767,13 @@ class CloudmapWindow(QMainWindow):
                 self.dat_path, path,
                 points=self._visible_points(),
                 field=self._current_field(),
+                width=int(self.spin_out_w.value()),
+                height=int(self.spin_out_h.value()),
+                dpi=int(self.spin_out_dpi.value()),
                 zoned=self.chk_zoned.isChecked(),
+                show_header=self.chk_show_header.isChecked(),
+                show_stats=self.chk_show_stats.isChecked(),
+                crop=self._crop_bounds,
                 vmin=vmin, vmax=vmax,
             )
         except Exception as exc:  # noqa: BLE001
@@ -579,16 +781,51 @@ class CloudmapWindow(QMainWindow):
             return
         QMessageBox.information(
             self, "导出完成",
-            "已导出：\n{}\n\n{}×{}".format(
-                result.get("out_png"), result.get("width"), result.get("height")),
+            "已导出：\n{}\n\n{}×{} @ {} DPI".format(
+                result.get("out_png"),
+                result.get("width"),
+                result.get("height"),
+                result.get("dpi"),
+            ),
         )
 
     # ------------------------------------------------------------------
-    # 鼠标交互
+    # 鼠标交互与框选
     # ------------------------------------------------------------------
-    def _scene_to_data(self, scene_pos: QPointF) -> Optional[tuple[float, float]]:
-        if self.grid is None:
+    def _bounds_extent(self) -> Optional[tuple[float, float, float, float]]:
+        if self.grid is not None:
+            return (self.grid.xmin, self.grid.ymin, self.grid.xmax, self.grid.ymax)
+        bounds = self.last_result.get("bounds_m") or {}
+        try:
+            return (
+                float(bounds["xmin"]),
+                float(bounds["ymin"]),
+                float(bounds["xmax"]),
+                float(bounds["ymax"]),
+            )
+        except (KeyError, TypeError, ValueError):
             return None
+
+    def _grid_steps(self) -> tuple[float, float]:
+        if self.grid is not None:
+            return (self.grid.step_x, self.grid.step_y)
+        ext = self._bounds_extent()
+        shape = self.last_result.get("grid_shape")
+        if ext is not None and isinstance(shape, (list, tuple)) and len(shape) == 2:
+            try:
+                ny, nx = int(shape[0]), int(shape[1])
+                sx = (ext[2] - ext[0]) / (nx - 1) if nx > 1 else 0.0
+                sy = (ext[3] - ext[1]) / (ny - 1) if ny > 1 else 0.0
+                return (sx, sy)
+            except (TypeError, ValueError):
+                pass
+        return (0.0, 0.0)
+
+    def _scene_to_data(self, scene_pos: QPointF) -> Optional[tuple[float, float]]:
+        ext = self._bounds_extent()
+        if ext is None:
+            return None
+        xmin, ymin, xmax, ymax = ext
         rect = self.last_result.get("map_rect_px") or {}
         try:
             left = float(rect["left"]); top = float(rect["top"])
@@ -601,9 +838,65 @@ class CloudmapWindow(QMainWindow):
         fy = (float(scene_pos.y()) - top) / height
         if not (0.0 <= fx <= 1.0 and 0.0 <= fy <= 1.0):
             return None
-        x = self.grid.xmin + fx * (self.grid.xmax - self.grid.xmin)
-        y = self.grid.ymax - fy * (self.grid.ymax - self.grid.ymin)
+        x = xmin + fx * (xmax - xmin)
+        y = ymax - fy * (ymax - ymin)
         return x, y
+
+    def _scene_rect_to_bounds(
+        self,
+        rect_or_p1: QRectF | QPointF,
+        p2: Optional[QPointF] = None,
+    ) -> Optional[tuple[float, float, float, float]]:
+        if p2 is not None:
+            rect = QRectF(rect_or_p1, p2).normalized()
+        else:
+            rect = QRectF(rect_or_p1).normalized()
+        c1 = self._scene_to_data(rect.topLeft())
+        c2 = self._scene_to_data(rect.bottomRight())
+        if c1 is None or c2 is None:
+            return None
+        xmin = min(c1[0], c2[0])
+        xmax = max(c1[0], c2[0])
+        ymin = min(c1[1], c2[1])
+        ymax = max(c1[1], c2[1])
+        if xmax <= xmin or ymax <= ymin:
+            return None
+        step_x, step_y = self._grid_steps()
+        if step_x > 0 and (xmax - xmin) < 3.0 * step_x:
+            return None
+        if step_y > 0 and (ymax - ymin) < 3.0 * step_y:
+            return None
+        return (xmin, ymin, xmax, ymax)
+
+    def _on_crop_mode_toggled(self, checked: bool) -> None:
+        self.view.set_selection_mode(checked)
+        if checked:
+            self.lbl_hint.setText("左键拖拽框选导出范围 · 滚轮缩放")
+            self.statusBar().showMessage("框选模式：请在云图区域内拖拽矩形")
+        else:
+            self.lbl_hint.setText("滚轮缩放 · 拖拽平移 · 双击加点")
+
+    def _on_rect_selected(self, scene_rect: QRectF) -> None:
+        bounds = self._scene_rect_to_bounds(scene_rect)
+        if bounds is None:
+            self.statusBar().showMessage("框选无效：请完整框选在云图区域内，且范围不小于 3×3 个栅格步长", 6000)
+            return
+        self._crop_bounds = bounds
+        xmin, ymin, xmax, ymax = bounds
+        self.lbl_crop.setText(
+            "导出范围：X {:.0f}–{:.0f} / Y {:.0f}–{:.0f}（约 {:.0f}×{:.0f} m）".format(
+                xmin, xmax, ymin, ymax, xmax - xmin, ymax - ymin
+            )
+        )
+        self.lbl_crop.setStyleSheet("color:{}; font-weight:600;".format(self.theme.get("primary_text", "#1e40af")))
+        self.view.set_crop_rect(scene_rect.normalized())
+        self.statusBar().showMessage("已设置导出框选范围（预览仍显示整幅，导出时裁剪）", 6000)
+
+    def _clear_crop(self) -> None:
+        self._crop_bounds = None
+        self.lbl_crop.setText("未框选（导出整幅）")
+        self.lbl_crop.setStyleSheet("color:{};".format(self.theme.get("muted", "#64748b")))
+        self.view.set_crop_rect(None)
 
     def _on_cursor_moved(self, scene_pos: QPointF) -> None:
         coords = self._scene_to_data(scene_pos)

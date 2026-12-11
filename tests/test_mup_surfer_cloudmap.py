@@ -354,6 +354,100 @@ def test_cloudmap_render_sample_project_full(tmp_path: Path):
     assert abs(rect["width"] - rect["height"]) <= 1.0
 
 
+def test_cloudmap_default_flags_and_toggle_header_stats(tmp_path: Path):
+    """默认隐藏标题/统计、开启离散分级；显式开启时回执标志为 True 且布局响应变化。"""
+    out_default = tmp_path / "default.png"
+    res_def = cloudmap.render_cloudmap_png(FIXTURE_DAT, out_default, field="Vmoy")
+    assert res_def["show_header"] is False
+    assert res_def["show_stats"] is False
+    assert res_def["zoned"] is True
+    assert res_def["crop_requested_m"] is None
+    assert res_def["grid_snapped"] is False
+    assert set(res_def["stats"].keys()) == {"min", "max", "mean"}
+
+    out_full = tmp_path / "with_header_stats.png"
+    res_full = cloudmap.render_cloudmap_png(
+        FIXTURE_DAT,
+        out_full,
+        field="Vmoy",
+        title="自定义标题",
+        show_header=True,
+        show_stats=True,
+        zoned=False,
+    )
+    assert res_full["show_header"] is True
+    assert res_full["show_stats"] is True
+    assert res_full["zoned"] is False
+    # 隐藏标题时顶部留白从 74 收紧到 16，同方形数据下地图区更大、更靠上
+    assert res_def["map_rect_px"]["top"] < res_full["map_rect_px"]["top"]
+    assert res_def["map_rect_px"]["height"] > res_full["map_rect_px"]["height"]
+
+
+def test_cloudmap_crop_aligns_to_grid_and_preserves_aspect(tmp_path: Path):
+    """合法 crop 裁剪子栅格：bounds_m 偏差不超过 1 个栅格步长，且地图区保持 1:1 比例。"""
+    tbl = surfer.parse_surfer_dat(FIXTURE_DAT)
+    grid = cloudmap.surfer_table_to_grid(tbl, "Vmoy")
+    # FIXTURE_DAT 是 5x5 栅格（步长 100m）：取非整百请求框覆盖 3x4 区域
+    req = (
+        grid.xmin + 60.0,
+        grid.ymin + 40.0,
+        grid.xmax - 30.0,
+        grid.ymax - 120.0,
+    )
+    out_png = tmp_path / "cropped.png"
+    res = cloudmap.render_cloudmap_png(
+        FIXTURE_DAT,
+        out_png,
+        field="Vmoy",
+        crop=req,
+    )
+    assert out_png.is_file()
+    eff = res["bounds_m"]
+    assert abs(eff["xmin"] - req[0]) <= grid.step_x
+    assert abs(eff["xmax"] - req[2]) <= grid.step_x
+    assert abs(eff["ymin"] - req[1]) <= grid.step_y
+    assert abs(eff["ymax"] - req[3]) <= grid.step_y
+    assert res["crop_requested_m"] == {
+        "xmin": req[0], "ymin": req[1], "xmax": req[2], "ymax": req[3],
+    }
+    assert res["grid_snapped"] is True
+
+    span_x = eff["xmax"] - eff["xmin"]
+    span_y = eff["ymax"] - eff["ymin"]
+    rect = res["map_rect_px"]
+    assert abs((rect["width"] / rect["height"]) - (span_x / span_y)) < 1e-2
+
+
+def test_cloudmap_invalid_crop_raises_render_error(tmp_path: Path):
+    """完全在栅格之外、退化或不足 2x2 栅格的 crop 必须抛 CloudmapRenderError。"""
+    tbl = surfer.parse_surfer_dat(FIXTURE_DAT)
+    grid = cloudmap.surfer_table_to_grid(tbl, "Vmoy")
+
+    # 1. 完全在图外
+    with pytest.raises(cloudmap.CloudmapRenderError, match="栅格"):
+        cloudmap.render_cloudmap_png(
+            FIXTURE_DAT,
+            tmp_path / "oob.png",
+            crop=(grid.xmax + 100.0, grid.ymin, grid.xmax + 500.0, grid.ymax),
+        )
+
+    # 2. 退化范围（xmax <= xmin）
+    with pytest.raises(cloudmap.CloudmapRenderError, match="退化"):
+        cloudmap.render_cloudmap_png(
+            FIXTURE_DAT,
+            tmp_path / "deg.png",
+            crop=(grid.xmin + 200.0, grid.ymin, grid.xmin + 100.0, grid.ymax),
+        )
+
+    # 3. 落入单格内，不足 2x2 栅格
+    with pytest.raises(cloudmap.CloudmapRenderError, match="2×2"):
+        cloudmap.render_cloudmap_png(
+            FIXTURE_DAT,
+            tmp_path / "tiny.png",
+            crop=(grid.xmin + 10.0, grid.ymin + 10.0, grid.xmin + 50.0, grid.ymin + 50.0),
+        )
+
+
 # --------------------------------------------------------------------------
 # 3. 导出编排接入与降级测试
 # --------------------------------------------------------------------------
