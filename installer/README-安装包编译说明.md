@@ -3,6 +3,10 @@
 给测试者用的单文件安装包：`WT_Automation_Setup_5.10.0.exe`。
 双击 → UAC → 选目录 → 自动装 sqlcmd → 桌面快捷方式 → 自检。
 
+> 2026-12-11 版说明：新增云图查看/编辑、Surfer/综合4 后台导出、覆盖图行政区图层；
+> payload 必含清单与安装后验收项已同步到 `内网打包说明书.md`。详细步骤以那份为准，
+> 本文只保留"准备什么 + 怎么编译 + 目录结构"。
+
 ---
 
 ## 一、你需要准备什么
@@ -51,17 +55,20 @@ cd D:\WT_Automation          # 内网仓库路径按实际改
 python installer\准备payload.py
 ```
 
-输出类似（文件数随仓库跟踪总数变化，**以体积 226.5 MB 为准**）：
+输出类似（文件数随仓库跟踪总数变化，**以体积约 231 MB 为准**）：
 
 ```
-tracked: 1363  selected: 612  excluded: 1197
+tracked: 1889  selected: 656  excluded: 1233
   (control_maps/recordings excluded; add --with-recordings to include)
   [required] added untracked: tools/mup_host/bin/MupSendHost.exe
-payload/app ready: 612 files, 226.5 MB
+payload/app ready: 656 files, 230.9 MB
 ```
 
-外网仓库跟踪 1804 个文件、内网 1363 个，所以 `tracked/selected` 数字会不同；
-只要最终体积接近 226.5 MB、且日志里出现 `[required] added untracked: ...MupSendHost.exe`，就说明打包完整。
+外网仓库 2026-12-11 为 1889 个跟踪文件，内网数字会不同；只要最终体积接近
+231 MB、且日志里出现 `[required] added untracked: ...MupSendHost.exe`，就说明打包完整。
+**新增模块必须能在 payload\app 里找到**：`mup_cloudmap_render.py`、
+`mup_cloudmap_viewer.py`、`mup_surfer_export.py`、`mup_s4_surfer_pipeline.py`、
+`wt_msgbox_qt.py`，以及 `data\china_admin\`；缺任何一个，`检查payload.py` 会直接 FAIL。
 
 然后确认 payload 结构：
 
@@ -92,7 +99,7 @@ python installer\检查运行依赖.py      # import 闭包：本地模块 + 便
 
 | 部分 | 大小 |
 |---|---|
-| payload\app（源码 + 资产） | 226.5 MB |
+| payload\app（源码 + 资产） | 230.9 MB |
 | payload\python311（便携 Python） | 880 MB |
 | payload\sqlcmd（两个 MSI） | 12 MB |
 
@@ -145,6 +152,7 @@ D:\WT_Automation\
 ├── control_maps\
 ├── image_templates\
 ├── flow_packages\
+├── data\china_admin\           覆盖图行政区位置/边界数据
 ├── tools\ORC\                  Tesseract
 ├── logs\                       运行时日志（卸载时清理）
 ├── WT Console.bat              备用启动（含 UAC 提权逻辑）

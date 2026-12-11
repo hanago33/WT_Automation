@@ -43,6 +43,13 @@ EXCLUDE_TOP_DIRS = {
     ".qoder",
 }
 
+# 需要排除的“目录前缀”（比 EXCLUDE_TOP_DIRS 细一级）。
+# docs/06 的论文/汇报 PPTX/DOCX 是本地汇报产物，不属于内网运行代码；
+# 它们常处于未跟踪状态，若不排除会被增量包的“未跟踪文件”规则整包带走。
+EXCLUDE_PATH_PREFIXES = (
+    "docs/06-论文与汇报/",
+)
+
 # 同步工具自身不进发布包（避免把 ~5MB 的 exe 反复打包带过去）
 # 注意：apply_release.py（仅 1.5KB）仍保留，供内网机使用
 EXCLUDE_FILES = {
@@ -89,6 +96,7 @@ def filter_paths(paths: set[str]) -> set[str]:
         p
         for p in paths
         if top_dir(p) not in EXCLUDE_TOP_DIRS
+        and not p.replace("\\", "/").startswith(EXCLUDE_PATH_PREFIXES)
         and os.path.basename(p) not in EXCLUDE_FILES
     }
 

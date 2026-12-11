@@ -91,6 +91,21 @@ class TestMakeReleaseRulesAndGate(unittest.TestCase):
     def test_core_runtime_files_includes_build_info(self):
         self.assertIn("wt_build_info.py", make_release.CORE_RUNTIME_FILES)
 
+    def test_release_filter_excludes_local_report_artifacts(self):
+        """论文/汇报 PPTX/DOCX 是本地产物，不随发布包外发（常为未跟踪文件）。"""
+        kept = {
+            "WT_Launcher.py",
+            "docs/README.md",
+            "data/china_admin/index.json",
+            "docs/09-规范与手册/内网同步说明.md",
+        }
+        dropped = {
+            "docs/06-论文与汇报/汇报/WT_Automation_项目进展汇报_20261211.pptx",
+            "docs/06-论文与汇报/汇报/AI+创新应用大赛项目申报书_final.docx",
+            "docs/06-论文与汇报/论文/论文初稿.docx",
+        }
+        self.assertEqual(make_release.filter_paths(kept | dropped), kept)
+
     def test_build_info_template_is_self_contained(self):
         """发布包会整文件覆盖 wt_build_info.py：生成内容必须自带 describe()。"""
         src = wt_build_info.render_source(
