@@ -6834,9 +6834,10 @@ class LauncherApp:
     def _wizard_open_cloudmap_viewer(self):
         """打开综合结果云图查看/编辑器（PySide6），自动带入当前项目目录。
 
-        先让用户选一个 Surfer ``.dat``（默认定位到项目的 04-WT输出），再以独立
-        子进程启动 ``mup_cloudmap_viewer.py --dat … --project …``，不占用主控台
-        的主循环；查看器内部仍可换 .dat、改点位并导出 PNG。
+        直接以独立子进程启动 ``mup_cloudmap_viewer.py --project …``，不先弹文件
+        选择框；查看器打开后会自己找 ``04-WT输出``（其次 ``手动输出``）里最新的
+        ``.dat`` 自动加载，找不到也能在界面里用「打开 .dat… / 打开文件夹…」再选。
+        查看器不占用主控台的主循环，内部还可换 .dat、改点位并导出 PNG。
         """
         work_dir = str(getattr(self, "project_work_dir", "") or "").strip()
         if not work_dir or not os.path.isdir(work_dir):
@@ -6863,18 +6864,6 @@ class LauncherApp:
                 "缺少依赖：{}。请用安装包自带的 Python 运行。".format("、".join(missing)))
             return
 
-        initial = work_dir
-        candidate = os.path.join(work_dir, "04-WT输出")
-        if os.path.isdir(candidate):
-            initial = candidate
-        path = filedialog.askopenfilename(
-            title="选择综合结果 Surfer .dat",
-            initialdir=initial,
-            filetypes=[("Surfer 网格", "*.dat"), ("所有文件", "*.*")],
-            parent=getattr(self, "root", None),
-        )
-        if not path:
-            return
         # 子进程无控制台（GUI 下 sys.executable 可能是 pythonw）：把 stdout/stderr
         # 落到临时日志，启动后 1.5 秒仍存活才算起来；秒退时把日志尾部原样展示，
         # 否则「点了没反应」只能靠猜（2026-12-11 用户实测：选了项目文件夹，
@@ -6890,7 +6879,7 @@ class LauncherApp:
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         try:
             proc = subprocess.Popen(
-                [sys.executable, script, "--dat", path, "--project", work_dir],
+                [sys.executable, script, "--project", work_dir],
                 cwd=os.path.dirname(script),
                 stdin=subprocess.DEVNULL,
                 stdout=out_handle if out_handle is not None else subprocess.DEVNULL,
@@ -6935,9 +6924,10 @@ class LauncherApp:
                 lines += ["", "日志尾部：", tail]
             else:
                 lines += ["", "没有留下日志；可在命令行手动运行：",
-                          "{} {} --dat \"{}\" --project \"{}\"".format(
-                              sys.executable, script, path, work_dir)]
-            lines += ["", "提示：--dat 也可以直接给项目文件夹（自动取最新的 .dat）。"]
+                          "{} {} --project \"{}\"".format(
+                              sys.executable, script, work_dir)]
+            lines += ["", "提示：查看器会自动加载 04-WT输出 里最新的 .dat；"
+                          "没有时可在界面里点「打开 .dat…」或「打开文件夹…」。"]
             self._datalayer_dlg("showerror", "云图查看/编辑", "\n".join(lines))
 
         try:

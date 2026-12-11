@@ -128,6 +128,14 @@ class CloudmapWindow(QMainWindow):
         self._render_timer.setInterval(160)
         self._render_timer.timeout.connect(self._render)
 
+        auto_note = ""
+        if not dat_path and self.project_dir:
+            # 主控台只传项目目录：界面自己找 04-WT输出/手动输出 里最新的 .dat，
+            # 用户不再需要先过一道文件选择框。
+            auto = resolve_initial_dat(self.project_dir)
+            if auto is not None:
+                dat_path = str(auto)
+                auto_note = "已自动加载 {}".format(auto.name)
         if dat_path:
             self.load_dat(dat_path)
             if self.initial_field:
@@ -140,6 +148,8 @@ class CloudmapWindow(QMainWindow):
                     self.cmb_field.setCurrentIndex(index)
             if self.project_dir:
                 self.load_project_points(self.project_dir)
+            if auto_note:
+                self.statusBar().showMessage(auto_note, 10000)
 
     def showEvent(self, event) -> None:  # noqa: ANN001
         super().showEvent(event)
@@ -168,6 +178,10 @@ class CloudmapWindow(QMainWindow):
         self.btn_open = QPushButton("打开 .dat…")
         self.btn_open.clicked.connect(self._choose_dat)
         row.addWidget(self.btn_open)
+        self.btn_open_dir = QPushButton("打开文件夹…")
+        self.btn_open_dir.setToolTip("选一个文件夹，自动打开其中最新的 .dat（优先 04-WT输出/手动输出）")
+        self.btn_open_dir.clicked.connect(self._choose_folder)
+        row.addWidget(self.btn_open_dir)
         data_layout.addLayout(row)
         self.lbl_dat = QLabel("（未打开）")
         self.lbl_dat.setWordWrap(True)
@@ -298,11 +312,36 @@ class CloudmapWindow(QMainWindow):
     # ------------------------------------------------------------------
     def _choose_dat(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
-            self, "选择 Surfer .dat", str(self.dat_path.parent if self.dat_path else ""),
+            self, "选择 Surfer .dat", self._picker_start(),
             "Surfer 数据 (*.dat);;所有文件 (*.*)",
         )
         if path:
-            self.load_dat(path)
+            resolved, note = resolve_dat_path(path)
+            if resolved is None:
+                QMessageBox.warning(self, "未找到 .dat", note)
+                return
+            self.load_dat(str(resolved))
+            if note:
+                self.statusBar().showMessage(note, 10000)
+
+    def _choose_folder(self) -> None:
+        path = QFileDialog.getExistingDirectory(
+            self, "选择含 .dat 的文件夹（如 04-WT输出）", self._picker_start(),
+        )
+        if not path:
+            return
+        resolved, note = resolve_dat_path(path)
+        if resolved is None:
+            QMessageBox.warning(self, "未找到 .dat", note)
+            return
+        self.load_dat(str(resolved))
+        if note:
+            self.statusBar().showMessage(note, 10000)
+
+    def _picker_start(self) -> str:
+        if self.dat_path is not None:
+            return str(self.dat_path.parent)
+        return str(self.project_dir or "")
 
     def load_dat(self, path: str | Path) -> None:
         try:
@@ -607,6 +646,27 @@ def _build_parser() -> argparse.ArgumentParser:
 DAT_SEARCH_SUBDIRS = ("04-WT输出", "手动输出")
 
 
+def resolve_initial_dat(project_dir: Optional[str | Path]) -> Optional[Path]:
+    """启动时按项目目录自动定位一个 .dat（只看结果子目录，不扫输入目录）。
+
+    返回每个约定子目录里最新的一个 .dat；都没有则 None（界面留空，等用户
+    在「打开 .dat… / 打开文件夹…」里选）。
+    """
+    if not project_dir:
+        return None
+    base = Path(project_dir)
+    if not base.is_dir():
+        return None
+    for sub in DAT_SEARCH_SUBDIRS:
+        folder = base / sub
+        if not folder.is_dir():
+            continue
+        dats = [p for p in folder.rglob("*.dat") if p.is_file()]
+        if dats:
+            return max(dats, key=lambda p: p.stat().st_mtime)
+    return None
+
+
 def resolve_dat_path(raw: str | Path) -> tuple[Optional[Path], str]:
     """把 ``--dat`` 的输入解析成实际要打开的 .dat。
 
@@ -657,10 +717,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         dat_path = str(resolved)
         if note:
             print(note, file=sys.stderr)
+    elif args.project and resolve_initial_dat(args.project) is None:
+        # 只给了项目目录且结果还没出来：界面照常打开，改成在界面里手动选。
+        note = ("项目里暂无可打开的 Surfer .dat（已找过 04-WT输出/手动输出）；"
+                "可点「打开 .dat…」或「打开文件夹…」手动选择。")
+        print(note, file=sys.stderr)
     window = CloudmapWindow(dat_path=dat_path, project_dir=args.project, field=args.field)
     window.show()
     if note:
-        window.statusBar().showMessage(note, 10000)
+        window.statusBar().showMessage(note, 15000)
     return app.exec()
 
 

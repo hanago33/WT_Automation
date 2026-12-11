@@ -54,3 +54,55 @@ def test_missing_path_is_returned_for_caller_to_report(tmp_path):
     resolved, note = viewer.resolve_dat_path(missing)
     assert resolved == missing  # 由 load_dat 的错误框说明，不在解析层吞掉
     assert note == ""
+
+
+def test_resolve_initial_dat_prefers_result_subdirs(tmp_path):
+    _touch(tmp_path / "03-WT输入" / "input.dat", 999)  # 输入目录不算
+    older = _touch(tmp_path / "04-WT输出" / "older.dat", 100)
+    newer = _touch(tmp_path / "04-WT输出" / "newer.dat", 200)
+
+    assert viewer.resolve_initial_dat(tmp_path) == newer
+    assert older != newer
+    assert viewer.resolve_initial_dat(None) is None
+
+
+def test_resolve_initial_dat_returns_none_when_absent(tmp_path):
+    (tmp_path / "04-WT输出").mkdir()
+    assert viewer.resolve_initial_dat(tmp_path) is None
+    assert viewer.resolve_initial_dat(tmp_path / "no_such_dir") is None
+
+
+@pytest.fixture(scope="module")
+def qapp():
+    import wt_theme_qt
+
+    return wt_theme_qt.ensure_qapplication()
+
+
+def test_window_auto_loads_newest_dat_on_open(tmp_path, qapp):
+    """只给项目目录时，窗口打开即自动加载 04-WT输出 里最新的 .dat。"""
+    _touch(tmp_path / "04-WT输出" / "older.dat", 100)
+    newest = _touch(tmp_path / "04-WT输出" / "newer.dat", 200)
+
+    win = viewer.CloudmapWindow(project_dir=str(tmp_path))
+    try:
+        assert win.dat_path == newest
+        assert "已自动加载" in win.statusBar().currentMessage()
+        assert win.table is not None
+        assert win.btn_open_dir.text() == "打开文件夹…"
+    finally:
+        win.close()
+        win.deleteLater()
+
+
+def test_window_without_dat_opens_empty_for_manual_pick(tmp_path, qapp):
+    """项目里还没有 .dat 时窗口照常打开，由用户在界面里手动选择。"""
+    win = viewer.CloudmapWindow(project_dir=str(tmp_path))
+    try:
+        assert win.dat_path is None
+        assert win.table is None
+        assert win.lbl_dat.text() == "（未打开）"
+        assert win.btn_open.text() == "打开 .dat…"
+    finally:
+        win.close()
+        win.deleteLater()

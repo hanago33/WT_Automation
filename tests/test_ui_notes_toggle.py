@@ -210,30 +210,25 @@ class TestUiNotesToggleWizard(unittest.TestCase):
         self.app._wizard_refresh()
         self.assertEqual(str(self.app.btn_wizard_cloudmap.cget("state")), "normal")
 
-        dat = os.path.join(work_dir, "04-WT输出",
-                           "demo_map_S4_surfer_Mapping(1)_H185.dat")
-        with patch.object(WT_Launcher.filedialog, "askopenfilename",
-                          return_value=dat) as ask, \
+        with patch.object(WT_Launcher.filedialog, "askopenfilename") as ask, \
                 patch.object(WT_Launcher.subprocess, "Popen") as popen:
             self.app.btn_wizard_cloudmap.invoke()
-        ask.assert_called_once()
-        self.assertEqual(ask.call_args.kwargs["initialdir"],
-                         os.path.join(work_dir, "04-WT输出"))
+        # 不再先弹文件选择框：查看器自己加载 04-WT输出 里最新的 .dat。
+        ask.assert_not_called()
         cmd = popen.call_args.args[0]
         self.assertTrue(cmd[1].endswith("mup_cloudmap_viewer.py"))
-        self.assertEqual(cmd[2:], ["--dat", dat, "--project", work_dir])
+        self.assertEqual(cmd[2:], ["--project", work_dir])
 
-    def test_wizard_cloudmap_button_cancel_and_missing_project(self):
+    def test_wizard_cloudmap_button_without_dat_still_opens_viewer(self):
+        """04-WT输出 里还没有 .dat 时也要直接打开界面，让用户在里面再选。"""
         work_dir = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, work_dir, True)
         self.app.project_work_dir = work_dir
         self.app._wizard_refresh()
-        with patch.object(WT_Launcher.filedialog, "askopenfilename",
-                          return_value="") as ask, \
-                patch.object(WT_Launcher.subprocess, "Popen") as popen:
+        with patch.object(WT_Launcher.subprocess, "Popen") as popen:
             self.app.btn_wizard_cloudmap.invoke()
-        ask.assert_called_once()
-        popen.assert_not_called()
+        cmd = popen.call_args.args[0]
+        self.assertEqual(cmd[2:], ["--project", work_dir])
 
         # 未选项目时按钮禁用；直接调用方法仍给出明确提示（不静默）。
         self.app.project_work_dir = ""
@@ -262,9 +257,7 @@ class TestUiNotesToggleWizard(unittest.TestCase):
         self.app.root = fake_root
         self.addCleanup(setattr, self.app, "root", old_root)
 
-        with patch.object(WT_Launcher.filedialog, "askopenfilename",
-                          return_value=os.path.join(work_dir, "不存在.dat")), \
-                patch.object(WT_Launcher.subprocess, "Popen", return_value=_Proc(2)):
+        with patch.object(WT_Launcher.subprocess, "Popen", return_value=_Proc(2)):
             self.app._wizard_open_cloudmap_viewer()
 
         self.assertIn("cb", callbacks)
@@ -274,7 +267,7 @@ class TestUiNotesToggleWizard(unittest.TestCase):
         self.assertEqual(kind, "showerror")
         self.assertEqual(title, "云图查看/编辑")
         self.assertIn("退出码 2", message)
-        self.assertIn("--dat", message)
+        self.assertIn("--project", message)
 
     def test_preview_dialog_respects_ui_notes_and_has_header_viz_button(self):
         work_dir = tempfile.mkdtemp()
