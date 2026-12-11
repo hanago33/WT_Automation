@@ -595,10 +595,47 @@ class CloudmapWindow(QMainWindow):
 
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="MUP 云图查看/编辑器（PySide6）")
-    p.add_argument("--dat", default=None, help="启动时打开的 Surfer .dat")
+    p.add_argument("--dat", default=None,
+                   help="启动时打开的 Surfer .dat；也接受项目文件夹（自动取其中最新的 .dat）")
     p.add_argument("--project", default=None, help="项目目录（自动加载风机/测风塔点位）")
     p.add_argument("--field", default="Vmoy", help="启动字段（默认 Vmoy；也接受 A/k/TI 别名）")
     return p
+
+
+# 项目里放综合结果的常见子目录：优先在这些目录里找 .dat，避免把
+# `03-WT输入` 里的无关 .dat 也算进来。
+DAT_SEARCH_SUBDIRS = ("04-WT输出", "手动输出")
+
+
+def resolve_dat_path(raw: str | Path) -> tuple[Optional[Path], str]:
+    """把 ``--dat`` 的输入解析成实际要打开的 .dat。
+
+    文件路径原样返回；文件夹则按约定子目录（04-WT输出/手动输出，缺省全目录递归）
+    取**最新修改**的一个 .dat，并把选择结果作为说明文字返回。找不到时返回
+    ``(None, 原因)``，由调用方用可见的消息框说明，不静默退出。
+    """
+    path = Path(str(raw).strip()) if str(raw or "").strip() else None
+    if path is None:
+        return None, "没有提供 .dat 文件或项目文件夹。"
+    if not path.is_dir():
+        return path, ""
+    candidates: List[Path] = []
+    for sub in DAT_SEARCH_SUBDIRS:
+        folder = path / sub
+        if folder.is_dir():
+            candidates.extend(p for p in folder.rglob("*.dat") if p.is_file())
+    if not candidates:
+        candidates = [p for p in path.rglob("*.dat") if p.is_file()]
+    if not candidates:
+        return None, (
+            "这个文件夹里没有找到 Surfer .dat：\n{}\n"
+            "请在「04-WT输出」或「手动输出」里选择 .dat 文件。".format(path))
+    newest = max(candidates, key=lambda p: p.stat().st_mtime)
+    note = ""
+    if len(candidates) > 1:
+        note = "该文件夹有 {} 个 .dat，已打开最新的一个：{}".format(
+            len(candidates), newest.name)
+    return newest, note
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -609,8 +646,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         wt_msgbox_qt.install()
     except Exception:  # noqa: BLE001
         pass
-    window = CloudmapWindow(dat_path=args.dat, project_dir=args.project, field=args.field)
+    dat_path: Optional[str] = None
+    note = ""
+    if args.dat:
+        resolved, note = resolve_dat_path(args.dat)
+        if resolved is None:
+            print(note, file=sys.stderr)
+            QMessageBox.critical(None, "打开失败", note)
+            return 2
+        dat_path = str(resolved)
+        if note:
+            print(note, file=sys.stderr)
+    window = CloudmapWindow(dat_path=dat_path, project_dir=args.project, field=args.field)
     window.show()
+    if note:
+        window.statusBar().showMessage(note, 10000)
     return app.exec()
 
 

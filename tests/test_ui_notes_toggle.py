@@ -242,6 +242,40 @@ class TestUiNotesToggleWizard(unittest.TestCase):
         self.app._wizard_open_cloudmap_viewer()
         self.assertEqual(self.app._datalayer_dlg.call_args.args[0], "showinfo")
 
+    def test_cloudmap_viewer_early_exit_is_surfaced(self):
+        """查看器秒退时不能静默：启动 1.5 秒后的探针要弹错误框并带日志尾部/手跑命令。"""
+        work_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, work_dir, True)
+        self.app.project_work_dir = work_dir
+
+        class _Proc:
+            def __init__(self, code):
+                self._code = code
+
+            def poll(self):
+                return self._code
+
+        callbacks = {}
+        fake_root = MagicMock()
+        fake_root.after.side_effect = lambda _ms, cb: callbacks.setdefault("cb", cb)
+        old_root = self.app.root
+        self.app.root = fake_root
+        self.addCleanup(setattr, self.app, "root", old_root)
+
+        with patch.object(WT_Launcher.filedialog, "askopenfilename",
+                          return_value=os.path.join(work_dir, "不存在.dat")), \
+                patch.object(WT_Launcher.subprocess, "Popen", return_value=_Proc(2)):
+            self.app._wizard_open_cloudmap_viewer()
+
+        self.assertIn("cb", callbacks)
+        callbacks["cb"]()
+        self.app._datalayer_dlg.assert_called_once()
+        kind, title, message = self.app._datalayer_dlg.call_args.args[:3]
+        self.assertEqual(kind, "showerror")
+        self.assertEqual(title, "云图查看/编辑")
+        self.assertIn("退出码 2", message)
+        self.assertIn("--dat", message)
+
     def test_preview_dialog_respects_ui_notes_and_has_header_viz_button(self):
         work_dir = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, work_dir, True)

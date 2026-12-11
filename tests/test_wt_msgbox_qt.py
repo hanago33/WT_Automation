@@ -94,6 +94,24 @@ def test_short_message_keeps_native_box(fresh_install, monkeypatch):
     assert original is not None
 
 
+def test_short_message_without_buttons_keeps_qt_signature(fresh_install, monkeypatch):
+    """三参调用必须原样转发（不能补 buttons=None），否则 PySide6 找不到重载。"""
+    seen = {}
+
+    def fake_original(*args, **kwargs):
+        seen["args"] = args
+        seen["kwargs"] = kwargs
+        return QMessageBox.StandardButton.Ok
+
+    wrapped = wt_msgbox_qt._wrap(
+        "error", fake_original, QMessageBox.StandardButton.Ok)
+    monkeypatch.setattr(QMessageBox, "critical", wrapped)
+    result = QMessageBox.critical(None, "打开失败", "Surfer .dat 文件不存在")
+    assert result == QMessageBox.StandardButton.Ok
+    assert len(seen["args"]) == 3
+    assert seen["kwargs"] == {}
+
+
 def test_native_env_switch_bypasses_wrapper(monkeypatch):
     monkeypatch.setenv("WT_NATIVE_MSGBOX", "1")
     called = {}

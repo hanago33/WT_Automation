@@ -6875,14 +6875,75 @@ class LauncherApp:
         )
         if not path:
             return
+        # 子进程无控制台（GUI 下 sys.executable 可能是 pythonw）：把 stdout/stderr
+        # 落到临时日志，启动后 1.5 秒仍存活才算起来；秒退时把日志尾部原样展示，
+        # 否则「点了没反应」只能靠猜（2026-12-11 用户实测：选了项目文件夹，
+        # 查看器在解析 .dat 时抛错，父进程无任何提示）。
+        import tempfile
+        log_path = os.path.join(
+            tempfile.gettempdir(),
+            "mup_cloudmap_viewer_{}.log".format(os.getpid()))
         try:
-            subprocess.Popen(
+            out_handle = open(log_path, "wb")
+        except OSError:
+            out_handle = None
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            proc = subprocess.Popen(
                 [sys.executable, script, "--dat", path, "--project", work_dir],
                 cwd=os.path.dirname(script),
+                stdin=subprocess.DEVNULL,
+                stdout=out_handle if out_handle is not None else subprocess.DEVNULL,
+                stderr=subprocess.STDOUT if out_handle is not None else subprocess.DEVNULL,
+                creationflags=flags,
             )
         except Exception as exc:  # noqa: BLE001
+            if out_handle is not None:
+                out_handle.close()
             self._datalayer_dlg("showerror", "云图查看/编辑",
                                 "启动失败：{}".format(exc))
+            return
+
+        def _check_viewer_started(p=proc, log=log_path, handle=out_handle):
+            try:
+                code = p.poll()
+            except Exception:  # noqa: BLE001
+                code = None
+            if code is None or not isinstance(code, int):
+                # 仍在运行（或被替身进程/测试桩给出非整数）：不打扰用户。
+                if handle is not None:
+                    try:
+                        handle.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                return
+            if handle is not None:
+                try:
+                    handle.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            if code == 0:
+                return
+            tail = ""
+            try:
+                with open(log, "r", encoding="utf-8", errors="replace") as fh:
+                    tail = fh.read()[-1200:].strip()
+            except OSError:
+                tail = ""
+            lines = ["云图查看器启动失败（退出码 {}）。".format(code)]
+            if tail:
+                lines += ["", "日志尾部：", tail]
+            else:
+                lines += ["", "没有留下日志；可在命令行手动运行：",
+                          "{} {} --dat \"{}\" --project \"{}\"".format(
+                              sys.executable, script, path, work_dir)]
+            lines += ["", "提示：--dat 也可以直接给项目文件夹（自动取最新的 .dat）。"]
+            self._datalayer_dlg("showerror", "云图查看/编辑", "\n".join(lines))
+
+        try:
+            self.root.after(1500, _check_viewer_started)
+        except Exception:  # noqa: BLE001 —— 主循环不可用时不影响查看器
+            pass
 
     def _wizard_open_project_preview(self, open_map=False):
         """项目参数设置：输入材料 / 解析结果 / 输出去向 + 可修改的运行参数。

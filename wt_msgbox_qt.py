@@ -262,17 +262,28 @@ def _button_spec(buttons) -> tuple[list[tuple[str, Any]], Any]:
 
 
 def _wrap(kind: str, original, default_button: Any):
+    def _call_native(parent, title, text, buttons, default_button_value):
+        # QMessageBox 的静态方法是重载签名：显式传 buttons=None / NoButton 会匹配
+        # 不到任何重载（PySide6 报 "wrong (missing signature)"），异常还会让调用方
+        # 在「弹错误框」这一步二次崩溃。只转发调用方真正给出的参数。
+        args: list[Any] = [parent, title, text]
+        if buttons is not None:
+            args.append(buttons)
+            if default_button_value not in (None, 0):
+                args.append(default_button_value)
+        return original(*args)
+
     def _dialog(parent, title, text, buttons=None, defaultButton=default_button):
         # 测试或排查时可用环境变量强制走原生实现。
         if os.environ.get("WT_NATIVE_MSGBOX") == "1":
-            return original(parent, title, text, buttons, defaultButton)
+            return _call_native(parent, title, text, buttons, defaultButton)
         if not is_available():
-            return original(parent, title, text, buttons, defaultButton)
+            return _call_native(parent, title, text, buttons, defaultButton)
         _summary, detail = wt_msgbox.split_message(str(text or ""))
         if not detail:
             # 短消息沿用原生消息框（已由样式表放大字号和按钮），语义与 Qt 完全一致。
             _ensure_style()
-            return original(parent, title, text, buttons, defaultButton)
+            return _call_native(parent, title, text, buttons, defaultButton)
         spec, fallback = _button_spec(buttons)
         values = [value for _label, value in spec]
         default = defaultButton if defaultButton in values else fallback
