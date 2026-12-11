@@ -5,6 +5,7 @@ import os
 import sys
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -207,6 +208,35 @@ class EnvironmentViewModelTests(unittest.TestCase):
         self.assertEqual(
             wev.format_lonlat({"lon": 114.512344, "lat": 30.512344}),
             "约 经度 114.512°，纬度 30.512°")
+
+    def test_model_admin_uses_frame_center(self):
+        expected = {
+            "province": "河北省",
+            "province_adcode": "130000",
+            "city": "石家庄市",
+            "city_adcode": "130100",
+            "level": "city",
+            "display": "河北省 · 石家庄市",
+        }
+        with mock.patch("china_admin.locate", return_value=expected) as locate:
+            model = wev.build_environment_view(
+                _summary(), {}, points=[], epsg=32650)
+        self.assertEqual(model["admin"], expected)
+        self.assertEqual(locate.call_count, 1)
+        center = model["frame"]["center"]
+        args = locate.call_args[0]
+        self.assertAlmostEqual(args[0], center["lon"], places=6)
+        self.assertAlmostEqual(args[1], center["lat"], places=6)
+
+    def test_model_admin_failure_is_none_and_keeps_other_fields(self):
+        with mock.patch("china_admin.locate", side_effect=RuntimeError("no data")):
+            model = wev.build_environment_view(
+                _summary(), {}, points=[], epsg=32650)
+        self.assertIn("admin", model)
+        self.assertIsNone(model["admin"])
+        self.assertEqual(model["epsg"], 32650)
+        self.assertIsNotNone(model["domain"]["square"])
+        self.assertIn("terrain", model["coverage"])
 
 
 class EnvironmentViewDialogTests(unittest.TestCase):

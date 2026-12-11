@@ -65,6 +65,19 @@ def _rich_model():
         summary, plan_state, points=points, epsg=32650, candidates=candidates)
 
 
+def _admin_model(admin=True):
+    model = _rich_model()
+    model["admin"] = {
+        "province": "河北省",
+        "province_adcode": "130000",
+        "city": "石家庄市",
+        "city_adcode": "130100",
+        "level": "city",
+        "display": "河北省 · 石家庄市",
+    } if admin else None
+    return model
+
+
 class EnvironmentViewQtElementLogicTests(unittest.TestCase):
     """纯数据元素索引与包围盒逻辑（不依赖 GUI）。"""
 
@@ -198,6 +211,60 @@ class EnvironmentViewQtDialogTests(unittest.TestCase):
 
             dlg._update_cursor_readout(10.0, 10.0)
             self.assertEqual(dlg._cursor_label.text(), "经纬度未知")
+        finally:
+            getattr(dlg, "destroy")()
+
+    def test_admin_checkbox_location_and_inset_paint(self):
+        model = _admin_model()
+        dlg = wev_qt.EnvironmentMapDialogQt(None, model)
+        try:
+            dlg.show()
+            dlg._app.processEvents()
+            cb = dlg._checkboxes.get("admin")
+            self.assertIsNotNone(cb)
+            self.assertEqual(cb.text(), "行政区位置图")
+            self.assertTrue(cb.isChecked())
+            self.assertTrue(cb.isEnabled())
+            self.assertIn("位置：河北省", dlg._location_label.text())
+
+            pixmap = dlg.canvas.grab()
+            self.assertFalse(pixmap.isNull())
+            self.assertTrue(dlg._admin_pixmap_cache)
+
+            cb.setChecked(False)
+            dlg._app.processEvents()
+            self.assertFalse(dlg.canvas.grab().isNull())
+
+            cb.setChecked(True)
+            dlg._app.processEvents()
+            self.assertFalse(dlg.canvas.grab().isNull())
+        finally:
+            getattr(dlg, "destroy")()
+
+    def test_admin_missing_builds_and_shows_unknown_location(self):
+        model = _admin_model(admin=False)
+        dlg = wev_qt.EnvironmentMapDialogQt(None, model)
+        try:
+            dlg.show()
+            dlg._app.processEvents()
+            self.assertIn("位置：未识别", dlg._location_label.text())
+            self.assertFalse(dlg.canvas.grab().isNull())
+            self.assertEqual(dlg._admin_pixmap_cache, {})
+        finally:
+            getattr(dlg, "destroy")()
+
+    def test_admin_checkbox_disabled_when_data_unavailable(self):
+        model = _admin_model(admin=False)
+        with mock.patch("china_admin.available", return_value=False):
+            dlg = wev_qt.EnvironmentMapDialogQt(None, model)
+        try:
+            dlg.show()
+            dlg._app.processEvents()
+            cb = dlg._checkboxes.get("admin")
+            self.assertIsNotNone(cb)
+            self.assertFalse(cb.isEnabled())
+            self.assertEqual(cb.toolTip(), "行政区数据不可用")
+            self.assertFalse(dlg.canvas.grab().isNull())
         finally:
             getattr(dlg, "destroy")()
 

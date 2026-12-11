@@ -27,6 +27,7 @@ ROOT_EXTRA_FILES = {".graphifyignore", ".gitignore", ".gitattributes"}
 
 # 要带的一级目录
 COPY_DIRS = {
+    "data",
     "resources",
     "control_maps",
     "image_templates",

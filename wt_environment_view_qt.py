@@ -22,9 +22,12 @@ try:
         QBrush,
         QColor,
         QFont,
+        QFontMetrics,
         QKeySequence,
         QPainter,
+        QPainterPath,
         QPen,
+        QPixmap,
         QPolygonF,
         QShortcut,
     )
@@ -51,6 +54,69 @@ except Exception as exc:  # pragma: no cover - 无 PySide6 环境
     QWidget = object  # type: ignore[assignment,misc]
 
 import wt_environment_view as _wev
+
+# 中国位置示意图固定经纬度范围（与主图缩放/平移无关）
+_ADMIN_LON_MIN, _ADMIN_LON_MAX = 73.0, 135.5
+_ADMIN_LAT_MIN, _ADMIN_LAT_MAX = 17.5, 54.5
+
+
+def _admin_projector(map_w: int, map_h: int):
+    """固定中国经纬度范围的等距圆柱投影，按中纬度余弦保持比例。"""
+    lon_mid = (_ADMIN_LON_MIN + _ADMIN_LON_MAX) / 2.0
+    lat_mid = (_ADMIN_LAT_MIN + _ADMIN_LAT_MAX) / 2.0
+    cos_mid = math.cos(math.radians(lat_mid))
+    span_x = (_ADMIN_LON_MAX - _ADMIN_LON_MIN) * cos_mid
+    span_y = _ADMIN_LAT_MAX - _ADMIN_LAT_MIN
+    scale = min(map_w / span_x, map_h / span_y)
+    cx, cy = map_w / 2.0, map_h / 2.0
+
+    def project(lon: float, lat: float) -> tuple:
+        return (cx + (lon - lon_mid) * cos_mid * scale,
+                cy - (lat - lat_mid) * scale)
+
+    return project
+
+
+def _admin_feature_path(feature: dict, project) -> Optional[QPainterPath]:
+    geometry = feature.get("geometry") if isinstance(feature, dict) else None
+    if not isinstance(geometry, dict):
+        return None
+    kind = str(geometry.get("type") or "")
+    coordinates = geometry.get("coordinates")
+    if kind == "Polygon":
+        polygons = [coordinates]
+    elif kind == "MultiPolygon" and isinstance(coordinates, list):
+        polygons = coordinates
+    else:
+        return None
+
+    path = QPainterPath()
+    path.setFillRule(Qt.FillRule.OddEvenFill)
+    added = False
+    for polygon in polygons:
+        if not isinstance(polygon, list):
+            continue
+        for ring in polygon:
+            if not isinstance(ring, list) or len(ring) < 3:
+                continue
+            points = []
+            for pair in ring:
+                if not isinstance(pair, (list, tuple)) or len(pair) < 2:
+                    continue
+                try:
+                    lon, lat = float(pair[0]), float(pair[1])
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(lon) and math.isfinite(lat):
+                    points.append(project(lon, lat))
+            if len(points) < 3:
+                continue
+            path.moveTo(points[0][0], points[0][1])
+            for x, y in points[1:]:
+                path.lineTo(x, y)
+            path.closeSubpath()
+            added = True
+    return path if added else None
 
 
 def is_qt_available() -> bool:
@@ -393,9 +459,11 @@ class EnvironmentMapDialogQt(QDialog):
         self._checkboxes: dict[str, QCheckBox] = {}
         self._element_combo: Optional[QComboBox] = None
         self._status_label: Optional[QLabel] = None
+        self._location_label: Optional[QLabel] = None
         self._cursor_label: Optional[QLabel] = None
         self._unknown_text: Optional[QPlainTextEdit] = None
         self.canvas: Optional[_EnvironmentCanvasWidget] = None
+        self._admin_pixmap_cache: dict = {}
 
         self.setWindowTitle(title)
         self.resize(1100, 680)
@@ -479,6 +547,10 @@ class EnvironmentMapDialogQt(QDialog):
                 color: {_wev.COLOR_MUTED};
                 font-size: 11px;
             }}
+            QLabel#locationHint {{
+                color: {fg};
+                font-size: 11px;
+            }}
         """)
 
     # ── UI 构建 ─────────────────────────────────────────────────────────
@@ -498,7 +570,26 @@ class EnvironmentMapDialogQt(QDialog):
             cb.stateChanged.connect(self._redraw)
             self._checkboxes[key] = cb
             bar_layout.addWidget(cb)
+        admin_available = False
+        try:
+            import china_admin
+            admin_available = bool(china_admin.available())
+        except Exception:  # noqa: BLE001
+            admin_available = False
+        admin_cb = QCheckBox("行政区位置图", bar_widget)
+        admin_cb.setChecked(True)
+        admin_cb.setEnabled(admin_available)
+        admin_cb.setToolTip("行政区位置图" if admin_available else "行政区数据不可用")
+        admin_cb.stateChanged.connect(self._redraw)
+        self._checkboxes["admin"] = admin_cb
+        bar_layout.addWidget(admin_cb)
         bar_layout.addStretch(1)
+
+        self._location_label = QLabel("", bar_widget)
+        self._location_label.setObjectName("locationHint")
+        self._location_label.setMinimumWidth(0)
+        self._location_label.setMaximumWidth(300)
+        bar_layout.addWidget(self._location_label)
 
         self._cursor_label = QLabel("鼠标位置：—", bar_widget)
         self._cursor_label.setObjectName("cursorHint")
@@ -513,6 +604,7 @@ class EnvironmentMapDialogQt(QDialog):
         btn_close.clicked.connect(self.destroy)
         bar_layout.addWidget(btn_close)
         root_layout.addWidget(bar_widget)
+        self._update_location_label()
 
         # 顶部第 2 行：元素选择器 + 「当前元素适应当前窗口」 + 提示
         focus_widget = QWidget(self)
@@ -569,6 +661,7 @@ class EnvironmentMapDialogQt(QDialog):
         if self._destroyed:
             return self
         super().show()
+        self._update_location_label()
         self.raise_()
         self.activateWindow()
         self._start_tk_event_pump()
@@ -584,6 +677,7 @@ class EnvironmentMapDialogQt(QDialog):
         self._clear_cursor_readout()
         self._refresh_elements(reset_selection=True)
         self._sync_unknowns()
+        self._update_location_label()
         self._fit_default_view()
 
     def destroy(self) -> None:
@@ -823,6 +917,21 @@ class EnvironmentMapDialogQt(QDialog):
             self._unknown_text.setPlainText(
                 f"共 {len(lines)} 条：\n" + "\n".join("· " + line for line in lines))
 
+    def _update_location_label(self) -> None:
+        label = self._location_label
+        if label is None:
+            return
+        admin = self.model.get("admin") if isinstance(self.model, dict) else None
+        display = _text(admin.get("display")) if isinstance(admin, dict) else ""
+        text = "位置：{}".format(display or "未识别")
+        width = label.width()
+        if width < 180:
+            width = 260
+        width = min(width, 300)
+        metrics = QFontMetrics(label.font())
+        label.setText(metrics.elidedText(
+            text, Qt.TextElideMode.ElideRight, max(width, 120)))
+
     def _on(self, key: str) -> bool:
         cb = self._checkboxes.get(key)
         return bool(cb.isChecked()) if cb is not None else True
@@ -838,6 +947,7 @@ class EnvironmentMapDialogQt(QDialog):
         if not _wev._model_has_geometry(self.model):
             self._draw_legend(p, width, height)
             self._draw_coverage_panel(p, width, height)
+            self._draw_admin_inset(p, width, height)
             p.setPen(QColor(_wev.COLOR_MUTED))
             p.setFont(QFont(_wev.FONT_FAMILY, 10))
             p.drawText(QRectF(0, 0, width, height),
@@ -861,6 +971,7 @@ class EnvironmentMapDialogQt(QDialog):
         self._draw_selected_highlight(p)
         self._draw_legend(p, width, height)
         self._draw_coverage_panel(p, width, height)
+        self._draw_admin_inset(p, width, height)
 
     def _draw_indexed_layers(self, p: QPainter, nature: str, color_hex: str) -> None:
         layers = self.model.get("layers") or []
@@ -1078,6 +1189,128 @@ class EnvironmentMapDialogQt(QDialog):
             color = _wev.COLOR_WARN if state == "unknown" else _wev.COLOR_WHITE
             p.setPen(QColor(color))
             p.drawText(QPointF(left + 12, top + 22 + 22 * index), text)
+
+    # ── 中国行政区位置示意（左下角 inset） ─────────────────────────────
+    def _draw_admin_inset(self, p: QPainter, width: int, height: int) -> None:
+        if not self._on("admin"):
+            return
+        admin = self.model.get("admin") if isinstance(self.model, dict) else None
+        if not isinstance(admin, dict) or not admin:
+            return
+        try:
+            self._draw_admin_inset_impl(p, width, height, admin)
+        except Exception:  # noqa: BLE001 —— inset 失败不能拖垮主图绘制
+            pass
+
+    def _draw_admin_inset_impl(self, p: QPainter, width: int, height: int,
+                               admin: dict) -> None:
+        margin = 12.0
+        panel_w, panel_h = 220.0, 170.0
+        if width < panel_w + 2 * margin or height < panel_h + 2 * margin:
+            panel_w, panel_h = 180.0, 140.0
+        if width < 560 or height < 380:
+            return
+
+        x0 = margin
+        y1 = height - margin
+        y0 = y1 - panel_h
+        x1 = x0 + panel_w
+        panel_bg = QColor(self._panel_bg())
+        panel_border = QColor(self._border_color())
+        panel_fg = QColor(self._panel_fg())
+        accent = self._accent_color()
+
+        p.setPen(QPen(panel_border, 1.0))
+        p.setBrush(QBrush(panel_bg))
+        p.drawRoundedRect(QRectF(x0, y0, panel_w, panel_h), 6.0, 6.0)
+
+        p.setFont(QFont(_wev.FONT_FAMILY, 8))
+        p.setPen(QColor(_wev.COLOR_MUTED))
+        p.drawText(QPointF(x0 + 8, y0 + 15), "位置示意")
+
+        map_left = x0 + 8
+        map_top = y0 + 21
+        map_w = max(int(round(panel_w - 16)), 1)
+        map_h = max(int(round(panel_h - 41)), 1)
+        province_adcode = _text(admin.get("province_adcode"))
+        key = (map_w, map_h, province_adcode, accent)
+        pixmap = self._admin_pixmap_cache.get(key)
+        if pixmap is None:
+            pixmap = self._build_admin_pixmap(
+                map_w, map_h, province_adcode, accent)
+            if pixmap is not None:
+                self._admin_pixmap_cache[key] = pixmap
+        if pixmap is not None:
+            p.drawPixmap(int(round(map_left)), int(round(map_top)), pixmap)
+
+        project = _admin_projector(map_w, map_h)
+        center = (self.model.get("frame") or {}).get("center") or {}
+        lon = _num(center.get("lon"))
+        lat = _num(center.get("lat"))
+        if lon is not None and lat is not None:
+            px, py = project(lon, lat)
+            if 0.0 <= px <= map_w and 0.0 <= py <= map_h:
+                p.setPen(QPen(QColor("#ffffff"), 1.2))
+                p.setBrush(QBrush(QColor("#DC2626")))
+                p.drawEllipse(
+                    QPointF(map_left + px, map_top + py), 3.8, 3.8)
+
+        display = _text(admin.get("display")) or "位置未知"
+        p.setFont(QFont(_wev.FONT_FAMILY, 9))
+        p.setPen(panel_fg)
+        fm = p.fontMetrics()
+        text = fm.elidedText(
+            display, Qt.TextElideMode.ElideRight, max(int(panel_w - 16), 40))
+        p.drawText(QPointF(x0 + 8, y1 - 6), text)
+
+    def _build_admin_pixmap(self, map_w: int, map_h: int,
+                            province_adcode: str,
+                            accent: str) -> Optional[QPixmap]:
+        try:
+            import china_admin
+            features = china_admin.country_features()
+        except Exception:  # noqa: BLE001
+            return None
+        if not features:
+            return None
+
+        pixmap = QPixmap(map_w, map_h)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        try:
+            project = _admin_projector(map_w, map_h)
+            fill = QColor("#E2E8F0")
+            edge = QColor("#94A3B8")
+            highlight_fill = QColor("#38BDF8")
+            highlight_fill.setAlpha(150)
+            highlight_edge = QColor(accent or "#0284C7")
+            for feature in features:
+                properties = feature.get("properties") or {}
+                adcode = _text(properties.get("adcode"))
+                if not adcode.isdigit():
+                    continue
+                path = _admin_feature_path(feature, project)
+                if path is None:
+                    continue
+                painter.setPen(QPen(edge, 0.8))
+                painter.setBrush(QBrush(fill))
+                painter.drawPath(path)
+
+            for feature in features:
+                properties = feature.get("properties") or {}
+                if _text(properties.get("adcode")) != province_adcode:
+                    continue
+                path = _admin_feature_path(feature, project)
+                if path is None:
+                    continue
+                painter.setPen(QPen(highlight_edge, 1.4))
+                painter.setBrush(QBrush(highlight_fill))
+                painter.drawPath(path)
+                break
+        finally:
+            painter.end()
+        return pixmap
 
 
 def open_environment_view_qt(parent, model, theme=None,

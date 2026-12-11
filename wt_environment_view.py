@@ -279,6 +279,15 @@ def build_environment_view(summary: Any, plan_state: Any,
     coverage = _build_coverage(domain, bbox_wgs84, raw_layers, note)
     frame_info = _build_frame(domain, model_layers, model_candidates,
                               model_points, frame)
+    admin = None
+    try:
+        import china_admin
+        center = frame_info.get("center") or {}
+        lon, lat = _num(center.get("lon")), _num(center.get("lat"))
+        if lon is not None and lat is not None:
+            admin = china_admin.locate(lon, lat)
+    except Exception:  # noqa: BLE001 —— 行政区定位失败不影响视图构建
+        admin = None
 
     return {
         "epsg": epsg,
@@ -297,6 +306,7 @@ def build_environment_view(summary: Any, plan_state: Any,
         "layers": model_layers,
         "candidates": model_candidates,
         "coverage": coverage,
+        "admin": admin,
         "unknowns": unknowns,
     }
 
@@ -715,6 +725,13 @@ class EnvironmentMapDialog:
             bar, textvariable=self._cursor_var, bg=bg, fg=COLOR_MUTED,
             font=(FONT_FAMILY, 8), anchor="e",
         ).pack(side=tk.RIGHT, padx=(8, 8), pady=4)
+        self._location_var = tk.StringVar(master=self.window, value="")
+        self._location_label = tk.Label(
+            bar, textvariable=self._location_var, bg=bg, fg=COLOR_TEXT,
+            font=(FONT_FAMILY, 8), anchor="e",
+        )
+        self._location_label.pack(side=tk.RIGHT, padx=(8, 0), pady=4)
+        self._sync_location()
 
         self.canvas = tk.Canvas(self.window, bg=COLOR_BG, highlightthickness=0,
                                 bd=0)
@@ -769,6 +786,7 @@ class EnvironmentMapDialog:
         self._user_view = False
         self._clear_cursor_readout()
         self._sync_unknowns()
+        self._sync_location()
         self._maybe_fit(force=True)
 
     def destroy(self) -> None:
@@ -927,6 +945,15 @@ class EnvironmentMapDialog:
                 "1.0", "共 {} 条：\n".format(len(lines))
                 + "\n".join("· " + line for line in lines))
         self._unknown_text.configure(state="disabled")
+
+    def _sync_location(self) -> None:
+        if getattr(self, "_location_var", None) is None:
+            return
+        admin = self.model.get("admin") if isinstance(self.model, dict) else None
+        display = ""
+        if isinstance(admin, dict):
+            display = _text(admin.get("display"))
+        self._location_var.set("位置：{}".format(display) if display else "")
 
     # ── 绘制 ────────────────────────────────────────────────────────────
     def _on(self, key: str) -> bool:
