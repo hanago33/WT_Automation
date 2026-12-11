@@ -383,6 +383,42 @@ def test_cloudmap_default_flags_and_toggle_header_stats(tmp_path: Path):
     assert res_def["map_rect_px"]["height"] > res_full["map_rect_px"]["height"]
 
 
+def test_cloudmap_high_dpi_scales_layout_margins(tmp_path: Path):
+    """300 DPI 导出时版面随 DPI 放大：坐标轴/图例不再压到画布边缘或被裁字。"""
+    out_png = tmp_path / "hires.png"
+    res = cloudmap.render_cloudmap_png(
+        FIXTURE_DAT, out_png, field="Vmoy",
+        width=2400, height=1800, dpi=300,
+    )
+    rect = res["map_rect_px"]
+    # 150 DPI 的左侧留白是 104 px；300 DPI 按 2 倍放大到约 208 px。
+    assert rect["left"] >= 200.0
+    assert rect["top"] >= 30.0
+    assert 1800 - (rect["top"] + rect["height"]) >= 120.0
+    # 右侧色标/图例区整体落在画布内。
+    assert rect["left"] + rect["width"] < 2400 - 300.0
+
+    img = QImage(str(out_png))
+    arr = np.frombuffer(img.constBits(), dtype=np.uint8, count=img.sizeInBytes()).reshape((1800, 2400, 4))
+    edge = np.concatenate([
+        arr[:, :8, :3].reshape(-1, 3),
+        arr[:, -8:, :3].reshape(-1, 3),
+        arr[-8:, :, :3].reshape(-1, 3),
+    ])
+    # 最外圈边距保持纯白：说明刻度/轴标题没有被画到画布外裁掉。
+    assert int(edge.min()) >= 250
+
+    # 同一比例尺下把画布/DPI 都放大 2 倍：版面应精确同比放大，而不是文字变大、
+    # 边距不动（后者正是 300 DPI 裁字/压字的根因）。
+    base_res = cloudmap.render_cloudmap_png(
+        FIXTURE_DAT, tmp_path / "base.png", field="Vmoy",
+        width=1200, height=900, dpi=150,
+    )
+    base_rect = base_res["map_rect_px"]
+    for key in ("left", "top", "width", "height"):
+        assert rect[key] == pytest.approx(base_rect[key] * 2.0, abs=1.0)
+
+
 def test_cloudmap_crop_aligns_to_grid_and_preserves_aspect(tmp_path: Path):
     """合法 crop 裁剪子栅格：bounds_m 偏差不超过 1 个栅格步长，且地图区保持 1:1 比例。"""
     tbl = surfer.parse_surfer_dat(FIXTURE_DAT)
