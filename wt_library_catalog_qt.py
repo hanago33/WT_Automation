@@ -50,6 +50,7 @@ try:
         QListWidgetItem,
         QMessageBox,
         QPlainTextEdit,
+        QProgressBar,
         QPushButton,
         QSplitter,
         QStackedWidget,
@@ -943,6 +944,15 @@ if QT_AVAILABLE:
             splitter.setStretchFactor(1, 2)
             root.addWidget(splitter, 1)
 
+            # 读取数据库时的不确定进度条：总耗时取决于库规模/网络，无法给出
+            # 精确百分比；用忙碌条 + 底部阶段文案让用户明确「正在读文件」。
+            self._progress = QProgressBar(self)
+            self._progress.setRange(0, 0)
+            self._progress.setTextVisible(False)
+            self._progress.setFixedHeight(6)
+            self._progress.setVisible(False)
+            root.addWidget(self._progress)
+
             self._status_lbl = QLabel("就绪：等待读取数据库。", self)
             self._status_lbl.setProperty("role", "muted")
             root.addWidget(self._status_lbl)
@@ -995,6 +1005,14 @@ if QT_AVAILABLE:
             for btn in (self._btn_check_ref, self._btn_edit, self._btn_delete):
                 btn.setEnabled(enabled)
 
+        def _sync_progress_visible(self) -> None:
+            """按后台读取状态显示/隐藏忙碌进度条。"""
+            busy = bool(self._loading or self._validating or self._orphan_loading)
+            try:
+                self._progress.setVisible(busy and not self._closing)
+            except Exception:  # noqa: BLE001 —— 展示面异常不影响读取
+                pass
+
         def _stop_timer_if_idle(self) -> None:
             if (
                 not self._loading
@@ -1006,6 +1024,7 @@ if QT_AVAILABLE:
                 and self._timer.isActive()
             ):
                 self._timer.stop()
+            self._sync_progress_visible()
 
         def _stop_background_tasks(self) -> None:
             self._closing = True
@@ -1029,6 +1048,7 @@ if QT_AVAILABLE:
                     self._q.get_nowait()
                 except queue.Empty:
                     break
+            self._sync_progress_visible()
 
         def closeEvent(self, event) -> None:
             self._stop_background_tasks()
@@ -1137,6 +1157,7 @@ if QT_AVAILABLE:
                     )
                     if not self._validating:
                         self._validating = True
+                        self._sync_progress_visible()
 
                         def _revalidate_worker() -> None:
                             try:
@@ -1176,6 +1197,7 @@ if QT_AVAILABLE:
 
             self._loading = True
             self._orphan_loading = False
+            self._sync_progress_visible()
             self._btn_refresh.setEnabled(False)
             self._btn_health_check.setEnabled(False)
             action_note = "正在全量体检" if (force_refresh or include_orphan_files) else "正在读取"
@@ -1224,6 +1246,7 @@ if QT_AVAILABLE:
             if self._closing or not db or not hasattr(self._backend, "count_orphan_files"):
                 return
             self._orphan_loading = True
+            self._sync_progress_visible()
 
             def _orphan_worker() -> None:
                 try:

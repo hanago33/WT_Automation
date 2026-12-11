@@ -37,6 +37,7 @@ try:
         QLineEdit,
         QListWidget,
         QListWidgetItem,
+        QProgressBar,
         QPushButton,
         QSplitter,
         QTreeWidget,
@@ -268,6 +269,15 @@ if QT_AVAILABLE:
             split.setStretchFactor(1, 5)
             root.addWidget(split, 1)
 
+            # 读取数据库时的不确定进度条：回读 Projects/Sites/Cases 的耗时取决于
+            # 库规模与网络，用忙碌条 + 底部阶段文案表明「正在读文件」。
+            self._progress = QProgressBar(self)
+            self._progress.setRange(0, 0)
+            self._progress.setTextVisible(False)
+            self._progress.setFixedHeight(6)
+            self._progress.setVisible(False)
+            root.addWidget(self._progress)
+
             self._status_lbl = QLabel("就绪：等待读取工程站点树。", self)
             self._status_lbl.setProperty("role", "muted")
             root.addWidget(self._status_lbl)
@@ -290,6 +300,14 @@ if QT_AVAILABLE:
             lay.addWidget(s)
             return {"frame": card, "value": v, "sub": s}
 
+        def _sync_progress_visible(self) -> None:
+            """按后台读取状态显示/隐藏忙碌进度条。"""
+            busy = bool(self._loading or self._validating)
+            try:
+                self._progress.setVisible(busy and not self._closing)
+            except Exception:  # noqa: BLE001 —— 展示面异常不影响读取
+                pass
+
         def _stop_timer_if_idle(self) -> None:
             if (
                 not self._loading
@@ -299,6 +317,7 @@ if QT_AVAILABLE:
                 and self._timer.isActive()
             ):
                 self._timer.stop()
+            self._sync_progress_visible()
 
         def _stop_background_tasks(self) -> None:
             self._closing = True
@@ -318,6 +337,7 @@ if QT_AVAILABLE:
                     self._q.get_nowait()
                 except queue.Empty:
                     break
+            self._sync_progress_visible()
 
         def closeEvent(self, event) -> None:
             self._stop_background_tasks()
@@ -375,6 +395,7 @@ if QT_AVAILABLE:
                     )
                     if not self._validating:
                         self._validating = True
+                        self._sync_progress_visible()
 
                         def _revalidate_worker() -> None:
                             try:
@@ -408,6 +429,7 @@ if QT_AVAILABLE:
                     return
 
             self._loading = True
+            self._sync_progress_visible()
             self._btn_refresh.setEnabled(False)
             self._btn_force_refresh.setEnabled(False)
             self._status_lbl.setText(f"正在回读 {db} 工程站点结构…")

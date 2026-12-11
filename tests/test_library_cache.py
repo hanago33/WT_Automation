@@ -201,11 +201,14 @@ class TestStaleWhileRevalidateAndLifecycleQt(unittest.TestCase):
         with mock.patch("wt_library_cache.load_project_tree_cache_any", return_value=cached_tree), \
              mock.patch("wt_library_cache.probe_project_tree_fingerprint", return_value=None):
             widget.refresh_tree()
+            # 缓存命中后仍在后台校验：进度条保持可见，校验结束才隐藏。
+            self.assertFalse(widget._progress.isHidden())
             deadline = time.monotonic() + 2.0
             while widget._validating and time.monotonic() < deadline:
                 self.app.processEvents()
                 time.sleep(0.01)
             self.app.processEvents()
+        self.assertTrue(widget._progress.isHidden())
         self.assertIn("CachedSite", widget._tree.topLevelItem(0).child(0).text(0))
         self.assertIn("超时", widget._status_lbl.text())
 
@@ -220,6 +223,7 @@ class TestStaleWhileRevalidateAndLifecycleQt(unittest.TestCase):
                 time.sleep(0.01)
             self.app.processEvents()
             self.assertEqual(len(full_reads), 1)
+            self.assertTrue(widget._progress.isHidden())
             self.assertIn("FreshSite", widget._tree.topLevelItem(0).child(0).text(0))
 
             # Repeat on same DB: at most 1 auto full refresh

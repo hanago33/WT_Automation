@@ -488,11 +488,14 @@ class TestLibraryCatalogQt(unittest.TestCase):
         self.assertTrue(seen_progress)
         self.assertTrue(widget._loading)
         self.assertFalse(widget._btn_refresh.isEnabled())
+        # 读取期间显示忙碌进度条，完成后隐藏，让用户明确「正在读文件」。
+        self.assertFalse(widget._progress.isHidden())
 
         gate_finish.set()
         self._drain_widget(widget)
         self.assertFalse(widget._loading)
         self.assertTrue(widget._btn_refresh.isEnabled())
+        self.assertTrue(widget._progress.isHidden())
         self.assertIn("已加载库", widget._status_lbl.text())
 
     def test_t5_check_ref_delete_edit_async_nonblocking_token_discard_and_error_handling(self) -> None:
