@@ -88,6 +88,10 @@ class TestMakeReleaseRulesAndGate(unittest.TestCase):
     def test_core_runtime_files_includes_mup_roughness_import(self):
         self.assertIn("mup_roughness_import.py", make_release.CORE_RUNTIME_FILES)
 
+    def test_core_runtime_files_includes_send_host(self):
+        """mup_result_fetch 改、mup_send_host 未改时，被调方也必须强制入包。"""
+        self.assertIn("mup_send_host.py", make_release.CORE_RUNTIME_FILES)
+
     def test_core_runtime_files_includes_build_info(self):
         self.assertIn("wt_build_info.py", make_release.CORE_RUNTIME_FILES)
 

@@ -75,6 +75,9 @@ CORE_RUNTIME_FILES = {
     "wt_splash_ipc.py",  # 开屏动画：父进程零 Qt IPC 辅助
     "wt_splash_screen.py",  # 开屏动画：总控台 --splash-ipc 子进程入口依赖
     "mup_roughness_import.py",
+    # 发送/结果拉取的宿主核心：mup_result_fetch / mup_send_console 顶层 import 它。
+    # 只改调用方不改它时，增量包会漏掉这个被调方（2026-12-11 发布自检实际拦截）。
+    "mup_send_host.py",
 }
 
 
