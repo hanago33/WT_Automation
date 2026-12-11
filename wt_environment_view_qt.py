@@ -24,6 +24,7 @@ try:
         QFont,
         QFontMetrics,
         QKeySequence,
+        QLinearGradient,
         QPainter,
         QPainterPath,
         QPen,
@@ -36,6 +37,7 @@ try:
         QCheckBox,
         QComboBox,
         QDialog,
+        QFrame,
         QHBoxLayout,
         QLabel,
         QPlainTextEdit,
@@ -75,6 +77,23 @@ def _admin_projector(map_w: int, map_h: int):
                 cy - (lat - lat_mid) * scale)
 
     return project
+
+
+def _format_distance_km(distance: float) -> str:
+    km = distance / 1000.0
+    if km >= 100.0:
+        return "{} km".format(int(round(km)))
+    return "{:.1f} km".format(km)
+
+
+def _theme_surface(color_hex: str, lighten: int, darken: int = 0) -> str:
+    """按底色明暗派生表面色，保证深色/浅色主题都有对比。"""
+    color = QColor(color_hex)
+    if not color.isValid():
+        return color_hex
+    if color.lightness() < 128:
+        return color.lighter(lighten).name()
+    return color.darker(darken or lighten).name()
 
 
 def _admin_feature_path(feature: dict, project) -> Optional[QPainterPath]:
@@ -493,6 +512,11 @@ class EnvironmentMapDialogQt(QDialog):
         fg = self._panel_fg()
         border = self._border_color()
         accent = self._accent_color()
+        card_bg = _theme_surface(bg, 118, 105)
+        chip_bg = _theme_surface(bg, 132, 108)
+        chip_hover = _theme_surface(bg, 145, 112)
+        badge_bg = _theme_surface(bg, 138, 106)
+        pressed_bg = _theme_surface(bg, 92, 112)
         self.setStyleSheet(f"""
             QDialog {{
                 background-color: {bg};
@@ -500,56 +524,100 @@ class EnvironmentMapDialogQt(QDialog):
                 font-family: "{_wev.FONT_FAMILY}", "Segoe UI", sans-serif;
                 font-size: 12px;
             }}
-            QCheckBox {{
+            QFrame#layerBar {{
+                background-color: {card_bg};
+                border: 1px solid {border};
+                border-radius: 8px;
+            }}
+            QLabel#layerTitle {{
+                color: {_wev.COLOR_MUTED};
+                font-size: 11px;
+                font-weight: 600;
+            }}
+            QCheckBox#layerChip {{
                 color: {fg};
                 spacing: 6px;
-                padding: 2px 4px;
+                padding: 3px 9px;
+                border: 1px solid transparent;
+                border-radius: 10px;
+                background-color: {chip_bg};
+                min-height: 18px;
             }}
-            QPushButton {{
-                background-color: #1e293b;
-                color: {fg};
-                border: 1px solid {border};
-                border-radius: 4px;
-                padding: 4px 10px;
+            QCheckBox#layerChip:hover {{
+                border-color: {accent};
+                background-color: {chip_hover};
             }}
-            QPushButton:hover {{
-                background-color: {border};
+            QCheckBox#layerChip:pressed {{
+                background-color: {pressed_bg};
             }}
-            QPushButton#fitSelectedBtn {{
+            QCheckBox#layerChip:checked {{
                 background-color: {accent};
                 color: #ffffff;
+                border-color: {accent};
+            }}
+            QCheckBox#layerChip:disabled {{
+                color: {_wev.COLOR_MUTED};
+                background-color: {card_bg};
+                border-color: transparent;
+            }}
+            QPushButton {{
+                background-color: transparent;
+                color: {fg};
+                border: 1px solid {border};
+                border-radius: 6px;
+                padding: 4px 12px;
+                min-height: 20px;
+            }}
+            QPushButton:hover {{
+                background-color: {chip_bg};
+                border-color: {accent};
+            }}
+            QPushButton:pressed {{
+                background-color: {pressed_bg};
+            }}
+            QPushButton#fitSelectedBtn {{
+                background-color: #0c4a6e;
+                color: #e0f2fe;
                 border: 1px solid {accent};
                 font-weight: 600;
             }}
             QPushButton#fitSelectedBtn:hover {{
-                background-color: #0369a1;
+                background-color: #155e75;
+                border-color: {accent};
+            }}
+            QPushButton#fitSelectedBtn:pressed {{
+                background-color: #082f49;
             }}
             QComboBox {{
-                background-color: #1e293b;
+                background-color: {chip_bg};
                 color: {fg};
                 border: 1px solid {border};
-                border-radius: 4px;
+                border-radius: 6px;
                 padding: 4px 8px;
                 min-width: 240px;
             }}
             QComboBox QAbstractItemView {{
-                background-color: #1e293b;
+                background-color: {chip_bg};
                 color: {fg};
                 selection-background-color: {accent};
             }}
             QPlainTextEdit {{
-                background-color: #111827;
+                background-color: {card_bg};
                 color: {_wev.COLOR_WARN};
                 border: 1px solid {border};
-                border-radius: 4px;
-                padding: 4px;
+                border-radius: 6px;
+                padding: 6px;
             }}
             QLabel#statusHint, QLabel#cursorHint {{
                 color: {_wev.COLOR_MUTED};
                 font-size: 11px;
             }}
-            QLabel#locationHint {{
+            QLabel#locationBadge {{
+                background-color: {badge_bg};
                 color: {fg};
+                border: 1px solid {border};
+                border-radius: 10px;
+                padding: 6px 10px;
                 font-size: 11px;
             }}
         """)
@@ -560,68 +628,87 @@ class EnvironmentMapDialogQt(QDialog):
         root_layout.setContentsMargins(0, 0, 0, 0)
         root_layout.setSpacing(0)
 
-        # 顶部第 1 行：图层过滤复选框 + 全图 / 关闭
+        # 顶部第 1 行：图层卡片 + 全图 / 关闭
         bar_widget = QWidget(self)
         bar_layout = QHBoxLayout(bar_widget)
-        bar_layout.setContentsMargins(10, 6, 10, 4)
+        bar_layout.setContentsMargins(12, 8, 12, 4)
         bar_layout.setSpacing(8)
+
+        layer_bar = QFrame(bar_widget)
+        layer_bar.setObjectName("layerBar")
+        layer_layout = QHBoxLayout(layer_bar)
+        layer_layout.setContentsMargins(10, 6, 10, 6)
+        layer_layout.setSpacing(10)
+        layer_title = QLabel("图层", layer_bar)
+        layer_title.setObjectName("layerTitle")
+        layer_layout.addWidget(layer_title)
         for key, label, default in _wev._CHECKBOXES:
-            cb = QCheckBox(label, bar_widget)
+            cb = QCheckBox(label, layer_bar)
+            cb.setObjectName("layerChip")
             cb.setChecked(default)
             cb.stateChanged.connect(self._redraw)
             self._checkboxes[key] = cb
-            bar_layout.addWidget(cb)
-        admin_cb = QCheckBox("行政区位置图", bar_widget)
+            layer_layout.addWidget(cb)
+        admin_cb = QCheckBox("行政区位置图", layer_bar)
+        admin_cb.setObjectName("layerChip")
         admin_cb.setChecked(True)
         admin_cb.stateChanged.connect(self._redraw)
         self._checkboxes["admin"] = admin_cb
-        bar_layout.addWidget(admin_cb)
+        layer_layout.addWidget(admin_cb)
 
-        boundary_cb = QCheckBox("行政区边界", bar_widget)
+        boundary_cb = QCheckBox("行政区边界", layer_bar)
+        boundary_cb.setObjectName("layerChip")
         boundary_cb.setChecked(False)
         boundary_cb.stateChanged.connect(self._redraw)
         self._checkboxes["boundary"] = boundary_cb
-        bar_layout.addWidget(boundary_cb)
-        bar_layout.addStretch(1)
-
-        self._location_label = QLabel("", bar_widget)
-        self._location_label.setObjectName("locationHint")
-        self._location_label.setMinimumWidth(0)
-        self._location_label.setMaximumWidth(420)
-        bar_layout.addWidget(self._location_label)
+        layer_layout.addWidget(boundary_cb)
+        layer_layout.addStretch(1)
+        bar_layout.addWidget(layer_bar, 1)
 
         self._cursor_label = QLabel("鼠标位置：—", bar_widget)
         self._cursor_label.setObjectName("cursorHint")
         bar_layout.addWidget(self._cursor_label)
 
         btn_fit_all = QPushButton("全图", bar_widget)
+        btn_fit_all.setObjectName("ghostBtn")
+        btn_fit_all.setFixedHeight(28)
         btn_fit_all.setToolTip("缩放至全部元素（含候选分幅）")
         btn_fit_all.clicked.connect(self._fit_all_pushed)
         bar_layout.addWidget(btn_fit_all)
 
         btn_close = QPushButton("关闭", bar_widget)
+        btn_close.setObjectName("ghostBtn")
+        btn_close.setFixedHeight(28)
         btn_close.clicked.connect(self.destroy)
         bar_layout.addWidget(btn_close)
         root_layout.addWidget(bar_widget)
-        self._sync_admin_controls()
-        self._update_location_label()
 
-        # 顶部第 2 行：元素选择器 + 「当前元素适应当前窗口」 + 提示
+        # 顶部第 2 行：位置徽标 + 元素选择器 + 「当前元素适应当前窗口」
         focus_widget = QWidget(self)
         focus_layout = QHBoxLayout(focus_widget)
-        focus_layout.setContentsMargins(10, 2, 10, 6)
+        focus_layout.setContentsMargins(12, 4, 12, 8)
         focus_layout.setSpacing(8)
+
+        self._location_label = QLabel("", focus_widget)
+        self._location_label.setObjectName("locationBadge")
+        self._location_label.setMinimumWidth(0)
+        self._location_label.setMaximumWidth(560)
+        self._location_label.setSizePolicy(
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        focus_layout.addWidget(self._location_label)
 
         focus_label = QLabel("当前元素：", focus_widget)
         focus_layout.addWidget(focus_label)
 
         self._element_combo = QComboBox(focus_widget)
         self._element_combo.setMinimumWidth(280)
+        self._element_combo.setFixedHeight(28)
         self._element_combo.currentIndexChanged.connect(self._on_element_selected)
         focus_layout.addWidget(self._element_combo, 1)
 
         btn_fit_selected = QPushButton("当前元素适应当前窗口", focus_widget)
         btn_fit_selected.setObjectName("fitSelectedBtn")
+        btn_fit_selected.setFixedHeight(28)
         btn_fit_selected.clicked.connect(self.fit_selected_element)
         focus_layout.addWidget(btn_fit_selected)
 
@@ -629,6 +716,8 @@ class EnvironmentMapDialogQt(QDialog):
         self._status_label.setObjectName("statusHint")
         focus_layout.addWidget(self._status_label, 1)
         root_layout.addWidget(focus_widget)
+        self._sync_admin_controls()
+        self._update_location_label()
 
         # 中央画布
         self.canvas = _EnvironmentCanvasWidget(self)
@@ -927,8 +1016,8 @@ class EnvironmentMapDialogQt(QDialog):
         text = "位置：{}".format(display or "未识别")
         width = label.width()
         if width < 180:
-            width = 360
-        width = min(width, 420)
+            width = 420
+        width = min(width, 560)
         metrics = QFontMetrics(label.font())
         label.setText(metrics.elidedText(
             text, Qt.TextElideMode.ElideRight, max(width, 120)))
@@ -982,7 +1071,10 @@ class EnvironmentMapDialogQt(QDialog):
 
     # ── QPainter 绘制 ───────────────────────────────────────────────────
     def _paint_canvas(self, p: QPainter, width: int, height: int) -> None:
-        p.fillRect(0, 0, width, height, QColor(_wev.COLOR_BG))
+        gradient = QLinearGradient(0, 0, 0, height)
+        gradient.setColorAt(0.0, QColor(_wev.COLOR_BG))
+        gradient.setColorAt(1.0, QColor(_wev.COLOR_PANEL))
+        p.fillRect(0, 0, width, height, QBrush(gradient))
 
         if not _wev._model_has_geometry(self.model):
             self._draw_legend(p, width, height)
@@ -993,6 +1085,7 @@ class EnvironmentMapDialogQt(QDialog):
             p.drawText(QRectF(0, 0, width, height),
                        Qt.AlignmentFlag.AlignCenter,
                        "没有可绘制的几何；见下方未知项")
+            self._draw_canvas_border(p, width, height)
             return
 
         if self._on("candidates"):
@@ -1014,6 +1107,20 @@ class EnvironmentMapDialogQt(QDialog):
         self._draw_legend(p, width, height)
         self._draw_coverage_panel(p, width, height)
         self._draw_admin_inset(p, width, height)
+        self._draw_canvas_border(p, width, height)
+
+    def _draw_canvas_border(self, p: QPainter, width: int, height: int) -> None:
+        p.save()
+        try:
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(QColor(0, 0, 0, 70), 1.0))
+            p.drawLine(QPointF(1, 1), QPointF(max(width - 1, 1), 1))
+            p.drawLine(QPointF(1, 1), QPointF(1, max(height - 1, 1)))
+            p.setPen(QPen(QColor(self._border_color()), 1.0))
+            p.drawRect(QRectF(0.5, 0.5, max(width - 1, 0),
+                              max(height - 1, 0)))
+        finally:
+            p.restore()
 
     def _draw_indexed_layers(self, p: QPainter, nature: str, color_hex: str) -> None:
         layers = self.model.get("layers") or []
@@ -1167,19 +1274,26 @@ class EnvironmentMapDialogQt(QDialog):
             rows.append((_text(boundary.get("label")) or "边界",
                          self._boundary_color(boundary), "boundary"))
         top, left = 12, 12
-        row_h = 20
-        box_w = 148
-        box_h = row_h * len(rows) + 10
+        row_h = 22
+        box_w = 160
+        header_h = 28
+        box_h = header_h + row_h * len(rows) + 8
         if height < box_h + 20:
             return
         p.setPen(QPen(QColor(_wev.COLOR_BORDER), 1.0))
         p.setBrush(QBrush(QColor(_wev.COLOR_PANEL)))
-        p.drawRect(QRectF(left, top, box_w, box_h))
+        p.drawRoundedRect(QRectF(left, top, box_w, box_h), 6.0, 6.0)
 
+        p.setFont(QFont(_wev.FONT_FAMILY, 9))
+        p.setPen(QColor(_wev.COLOR_TEXT))
+        p.drawText(QPointF(left + 12, top + 18), "图例")
+        p.setPen(QPen(QColor(_wev.COLOR_BORDER), 1.0))
+        p.drawLine(QPointF(left + 10, top + header_h - 6),
+                   QPointF(left + box_w - 10, top + header_h - 6))
         p.setFont(QFont(_wev.FONT_FAMILY, 8))
         for index, (label, color_hex, style) in enumerate(rows):
-            cy = top + 10 + row_h * index + row_h / 2.0
-            cx = left + 20
+            cy = top + header_h + row_h * index + row_h / 2.0
+            cx = left + 22
             color = QColor(color_hex)
             if style == "square":
                 p.setPen(QPen(color, 2.0))
@@ -1225,9 +1339,9 @@ class EnvironmentMapDialogQt(QDialog):
                 _wev.NATURE_LABELS[nature])
             entries.append((text, item.get("state")))
 
-        panel_w = max(fm.horizontalAdvance(text) for text, _ in entries) + 28
-        panel_w = min(max(panel_w, 220), max(width - 200, 220))
-        panel_h = 22 * len(entries) + 16
+        panel_w = max(fm.horizontalAdvance(text) for text, _ in entries) + 32
+        panel_w = min(max(panel_w, 230), max(width - 200, 230))
+        panel_h = 24 * len(entries) + 30
         left = max(width - 12 - panel_w, 172)
         top = 12
         if width < 400 or height < panel_h + 40:
@@ -1235,12 +1349,20 @@ class EnvironmentMapDialogQt(QDialog):
 
         p.setPen(QPen(QColor(_wev.COLOR_BORDER), 1.0))
         p.setBrush(QBrush(QColor(_wev.COLOR_PANEL)))
-        p.drawRect(QRectF(left, top, panel_w, panel_h))
+        p.drawRoundedRect(QRectF(left, top, panel_w, panel_h), 6.0, 6.0)
 
+        p.setFont(QFont(_wev.FONT_FAMILY, 8))
+        p.setPen(QColor(_wev.COLOR_MUTED))
+        p.drawText(QPointF(left + 12, top + 16), "覆盖结论")
+        p.setPen(QPen(QColor(_wev.COLOR_BORDER), 1.0))
+        p.drawLine(QPointF(left + 10, top + 22),
+                   QPointF(left + panel_w - 10, top + 22))
+
+        p.setFont(font)
         for index, (text, state) in enumerate(entries):
             color = _wev.COLOR_WARN if state == "unknown" else _wev.COLOR_WHITE
             p.setPen(QColor(color))
-            p.drawText(QPointF(left + 12, top + 22 + 22 * index), text)
+            p.drawText(QPointF(left + 12, top + 40 + 24 * index), text)
 
     def _draw_admin_boundary(self, p: QPainter, width: int,
                              height: int) -> None:
@@ -1325,18 +1447,22 @@ class EnvironmentMapDialogQt(QDialog):
         panel_fg = QColor(self._panel_fg())
         accent = self._accent_color()
 
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(0, 0, 0, 60))
+        p.drawRoundedRect(
+            QRectF(x0 + 1.5, y0 + 2.0, panel_w, panel_h), 8.0, 8.0)
         p.setPen(QPen(panel_border, 1.0))
         p.setBrush(QBrush(panel_bg))
-        p.drawRoundedRect(QRectF(x0, y0, panel_w, panel_h), 6.0, 6.0)
+        p.drawRoundedRect(QRectF(x0, y0, panel_w, panel_h), 8.0, 8.0)
 
         p.setFont(QFont(_wev.FONT_FAMILY, 8))
         p.setPen(QColor(_wev.COLOR_MUTED))
-        p.drawText(QPointF(x0 + 8, y0 + 15), "位置示意")
+        p.drawText(QPointF(x0 + 10, y0 + 16), "位置示意")
 
-        map_left = x0 + 8
-        map_top = y0 + 21
-        map_w = max(int(round(panel_w - 16)), 1)
-        map_h = max(int(round(panel_h - 41)), 1)
+        map_left = x0 + 10
+        map_top = y0 + 22
+        map_w = max(int(round(panel_w - 20)), 1)
+        map_h = max(int(round(panel_h - 54)), 1)
         province_adcode = _text(admin.get("province_adcode"))
         key = (map_w, map_h, province_adcode, accent)
         pixmap = self._admin_pixmap_cache.get(key)
@@ -1355,18 +1481,35 @@ class EnvironmentMapDialogQt(QDialog):
         if lon is not None and lat is not None:
             px, py = project(lon, lat)
             if 0.0 <= px <= map_w and 0.0 <= py <= map_h:
+                p.setPen(QPen(QColor("#7f1d1d"), 1.0))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawEllipse(
+                    QPointF(map_left + px, map_top + py), 5.0, 5.0)
                 p.setPen(QPen(QColor("#ffffff"), 1.2))
                 p.setBrush(QBrush(QColor("#DC2626")))
                 p.drawEllipse(
                     QPointF(map_left + px, map_top + py), 3.8, 3.8)
 
         display = _text(admin.get("display")) or "位置未知"
-        p.setFont(QFont(_wev.FONT_FAMILY, 9))
+        display_font = QFont(_wev.FONT_FAMILY, 9)
+        display_font.setBold(True)
+        p.setFont(display_font)
         p.setPen(panel_fg)
         fm = p.fontMetrics()
         text = fm.elidedText(
-            display, Qt.TextElideMode.ElideRight, max(int(panel_w - 16), 40))
-        p.drawText(QPointF(x0 + 8, y1 - 6), text)
+            display, Qt.TextElideMode.ElideRight, max(int(panel_w - 20), 40))
+        p.drawText(QPointF(x0 + 10, y1 - 22), text)
+
+        boundary = admin.get("boundary")
+        if isinstance(boundary, dict):
+            distance = _num(boundary.get("distance_m"))
+            label = _text(boundary.get("label"))
+            if distance is not None and label:
+                p.setFont(QFont(_wev.FONT_FAMILY, 8))
+                p.setPen(QColor(_wev.COLOR_MUTED))
+                p.drawText(
+                    QPointF(x0 + 10, y1 - 7),
+                    "距{} {}".format(label, _format_distance_km(distance)))
 
     def _build_admin_pixmap(self, map_w: int, map_h: int,
                             province_adcode: str,
