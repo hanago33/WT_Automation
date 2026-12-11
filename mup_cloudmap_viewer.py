@@ -724,6 +724,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(note, file=sys.stderr)
     window = CloudmapWindow(dat_path=dat_path, project_dir=args.project, field=args.field)
     window.show()
+    # GUI 下 stdout 落到启动方给的日志：留一行“已开窗”，出问题时能区分
+    # “进程活着但没窗口”和“根本没起来”。
+    print("[viewer] 窗口已打开：{}".format(dat_path or "（未加载 .dat）"), flush=True)
     if note:
         window.statusBar().showMessage(note, 15000)
     return app.exec()

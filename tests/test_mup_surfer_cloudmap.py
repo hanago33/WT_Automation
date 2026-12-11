@@ -6,6 +6,8 @@ from __future__ import annotations
 import json
 import os
 import struct
+import subprocess
+import sys
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -261,6 +263,26 @@ def test_field_aliases_resolve_to_surfer_columns():
     assert cloudmap.surfer_table_to_grid(table, "A").field == "At"
     assert cloudmap.surfer_table_to_grid(table, "k").field == "Kt"
     assert cloudmap.surfer_table_to_grid(table, "TI").field == "Tmoy"
+
+
+def test_importing_renderer_does_not_force_offscreen_platform():
+    """渲染器被 GUI 查看器导入时不得把整个进程切成 offscreen。
+
+    回归（2026-12-11 用户实测）：``mup_cloudmap_render`` 在模块级
+    ``setdefault("QT_QPA_PLATFORM", "offscreen")``，查看器 ``import`` 它之后再建
+    QApplication，窗口就建在离屏平台里——进程活着、日志空白、桌面什么都不出现。
+    """
+    env = {k: v for k, v in os.environ.items() if k != "QT_QPA_PLATFORM"}
+    code = (
+        "import os; import mup_cloudmap_render; "
+        "print('PLATFORM=' + os.environ.get('QT_QPA_PLATFORM', '<unset>'))"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=180,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "PLATFORM=<unset>" in proc.stdout.replace("\r\n", "\n")
 
 
 def test_cloudmap_render_cropped_fixture_with_overlays(tmp_path: Path):

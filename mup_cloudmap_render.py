@@ -35,7 +35,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 if sys.platform == "win32" and "QT_QPA_FONTDIR" not in os.environ:
     win_fonts = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
     if win_fonts.is_dir():
@@ -166,6 +165,10 @@ class CloudmapGrid:
 def _ensure_qt_app() -> QGuiApplication:
     app = QGuiApplication.instance()
     if app is None:
+        # 只有本模块自己起 Qt 时才强制离屏（无窗口服务）。调用方已有 GUI
+        # 应用（如云图查看/编辑器）时必须沿用它的平台，不能把整个进程切成
+        # offscreen——那会让窗口“建了但永远不显示”。
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         app = QGuiApplication(["mup_cloudmap_render"])
     return app
 
