@@ -61,7 +61,9 @@ import mup_surfer_export as surfer
 __all__ = [
     "CloudmapRenderError",
     "MUP_DEFAULT_PALETTE",
+    "FIELD_ALIASES",
     "FIELD_METADATA",
+    "field_display_name",
     "MapPoint",
     "CloudmapGrid",
     "surfer_table_to_grid",
@@ -100,20 +102,31 @@ FIELD_ALIASES: Dict[str, str] = {
     "Vm": "Vmoy", "ws": "Vmoy",
 }
 
+# 显示名对标 MUP「综合结果 → 数据类型」下拉（2026-12-11 用户截图）：
+# 图片与界面只显示中文名；内部字段码（.dat 列名）保持原值，用于选列、
+# 文件命名与回执，身份与展示分离。
 FIELD_METADATA: Dict[str, Tuple[str, str, int]] = {
-    "Vmoy": ("平均风速 Vmoy", "m/s", 2),
-    "Tmoy": ("平均湍流强度 Tmoy", "", 3),
-    "Incmoy": ("平均入流角 Incmoy", "°", 2),
-    "Potan": ("风功率密度 Potan", "W/m²", 1),
-    "Prodan": ("年发电量 Prodan", "GWh/year", 2),
-    "Fact": ("容量系数 Fact", "", 3),
-    "At": ("Weibull A（尺度参数）", "m/s", 2),
-    "Kt": ("Weibull k（形状参数）", "", 3),
-    "vxmoy50": ("50年一遇最大风速 vxmoy50", "m/s", 2),
-    "vxpte50": ("50年一遇极大风速 vxpte50", "m/s", 2),
-    "Shear": ("风切变指数 Shear", "", 3),
-    "Z": ("地形海拔 Z", "m", 1),
+    "Vmoy": ("平均风速", "m/s", 2),
+    "Tmoy": ("湍流强度", "", 3),
+    "Incmoy": ("入流角", "°", 2),
+    "Potan": ("能量密度", "W/m²", 1),
+    "Prodan": ("不考虑折减的发电量", "GWh/year", 2),
+    "Fact": ("容量系数", "", 3),
+    "At": ("韦布尔参数 A", "m/s", 2),
+    "Kt": ("韦布尔参数 K", "", 3),
+    "vxmoy50": ("极风速", "m/s", 2),
+    "vxpte50": ("阵风极风速", "m/s", 2),
+    "Shear": ("风切变", "", 3),
+    "Z": ("地形海拔", "m", 1),
 }
+
+
+def field_display_name(field_name: str) -> str:
+    """字段码/别名 → MUP 显示名；未知列原样返回（identity 不被改写）。"""
+    raw = str(field_name or "").strip()
+    code = FIELD_ALIASES.get(raw, raw)
+    meta = FIELD_METADATA.get(code)
+    return meta[0] if meta else raw
 
 
 class CloudmapRenderError(Exception):
@@ -755,6 +768,30 @@ def _draw_mast_marker(painter: QPainter, px: float, py: float, size: float = 9.5
     painter.restore()
 
 
+def _fit_text_font(
+    painter: QPainter,
+    text: str,
+    max_width: float,
+    font: QFont,
+    min_point_size: float = 6.0,
+) -> QFont:
+    """把一行文字缩到给定宽度内（MUP 长字段名如「不考虑折减的发电量」）。
+
+    度量绑定当前 painter 设备，因此 150/300 DPI 下都按实际像素宽判断；
+    缩到下限仍放不下时保持下限，由调用方的矩形裁剪兜底。
+    """
+    fitted = QFont(font)
+    painter.setFont(fitted)
+    for _ in range(6):
+        width = QFontMetricsF(painter.fontMetrics()).horizontalAdvance(text)
+        if width <= max_width or fitted.pointSizeF() <= min_point_size:
+            break
+        fitted.setPointSizeF(max(
+            min_point_size, fitted.pointSizeF() * max_width / width * 0.97))
+        painter.setFont(fitted)
+    return fitted
+
+
 def _draw_label_with_halo(
     painter: QPainter,
     x: float,
@@ -1290,8 +1327,10 @@ def _paint_cloudmap(
     cb_h = max(S(180.0), map_rect.height() * 0.56)
     cb_w = S(26.0)
 
-    unit_text = f"{grid.field} ({field_unit})" if field_unit else grid.field
-    painter.setFont(legend_title_font)
+    unit_text = f"{field_label} ({field_unit})" if field_unit else field_label
+    # MUP 长字段名（如「不考虑折减的发电量 (GWh/year)」）在侧栏单行放不下，
+    # 按实际像素宽缩字号，避免文字被色标/画布边缘截断。
+    _fit_text_font(painter, unit_text, sidebar_w - S(16.0), legend_title_font)
     painter.setPen(QColor(25, 32, 42))
     painter.drawText(QRectF(side_x, map_rect.top(), sidebar_w - S(16.0), S(22.0)), Qt.AlignLeft | Qt.AlignVCenter, unit_text)
 
@@ -1381,6 +1420,7 @@ def _paint_cloudmap(
         "dat_path": str(dat_path),
         "out_png": str(out_p),
         "field": grid.field,
+        "field_label": field_label,
         "width": int(width),
         "height": int(height),
         "dpi": int(dpi),
