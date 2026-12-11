@@ -16,9 +16,10 @@ DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                         "data", "china_admin")
 
 # 直辖市与港澳：display 只显示省级名称，区县/地级市不拼进文案。
-_PROVINCE_ONLY_DISPLAY = {
+MUNICIPALITY_ADCODES = frozenset({
     "110000", "120000", "310000", "500000", "810000", "820000",
-}
+})
+_PROVINCE_ONLY_DISPLAY = MUNICIPALITY_ADCODES
 
 # 中国境内粗筛范围（含南海诸岛）；真正归属仍由多边形判断。
 _CHINA_LON_MIN, _CHINA_LON_MAX = 73.0, 136.0
@@ -85,6 +86,11 @@ def province_features(adcode: str) -> list:
     return list(features) if isinstance(features, list) else []
 
 
+def municipality_adcodes() -> set:
+    """返回直辖市 / 港澳的省级 adcode 集合。"""
+    return set(MUNICIPALITY_ADCODES)
+
+
 def _rings_from_polygon(coordinates: Any) -> list:
     rings = []
     if not isinstance(coordinates, list):
@@ -125,6 +131,47 @@ def _geometry_polygons(feature: dict) -> list:
                 if polygon:
                     polygons.append(polygon)
         return polygons
+    return []
+
+
+def _feature_rings(feature: dict) -> list:
+    rings = []
+    for polygon in _geometry_polygons(feature):
+        for ring in polygon:
+            rings.append(list(ring))
+    return rings
+
+
+def boundary_rings(adcode: str) -> list:
+    """返回省级 / 地级市 feature 的所有环（含洞环），坐标经纬度。"""
+    code = _adcode_text(adcode)
+    if not code.isdigit():
+        return []
+    try:
+        for feature in country_features():
+            properties = feature.get("properties") if isinstance(feature, dict) else None
+            if isinstance(properties, dict) and _adcode_text(
+                    properties.get("adcode")) == code:
+                return _feature_rings(feature)
+
+        province_code = code[:2] + "0000"
+        codes = [province_code]
+        index = load_index()
+        for entry in index.get("provinces") or []:
+            if not isinstance(entry, dict):
+                continue
+            candidate = _adcode_text(entry.get("adcode"))
+            if candidate.isdigit() and candidate not in codes:
+                codes.append(candidate)
+        for province in codes:
+            for feature in province_features(province):
+                properties = feature.get("properties") if isinstance(
+                    feature, dict) else None
+                if isinstance(properties, dict) and _adcode_text(
+                        properties.get("adcode")) == code:
+                    return _feature_rings(feature)
+    except Exception:  # noqa: BLE001 —— 边界读取失败按无数据处理
+        return []
     return []
 
 
@@ -264,5 +311,8 @@ __all__ = [
     "load_index",
     "country_features",
     "province_features",
+    "boundary_rings",
+    "municipality_adcodes",
+    "MUNICIPALITY_ADCODES",
     "locate",
 ]

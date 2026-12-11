@@ -221,7 +221,11 @@ class EnvironmentViewModelTests(unittest.TestCase):
         with mock.patch("china_admin.locate", return_value=expected) as locate:
             model = wev.build_environment_view(
                 _summary(), {}, points=[], epsg=32650)
-        self.assertEqual(model["admin"], expected)
+        admin = model["admin"]
+        for key, value in expected.items():
+            self.assertEqual(admin[key], value)
+        self.assertIn("boundary", admin)
+        self.assertIsNotNone(admin["boundary"])
         self.assertEqual(locate.call_count, 1)
         center = model["frame"]["center"]
         args = locate.call_args[0]
@@ -237,6 +241,59 @@ class EnvironmentViewModelTests(unittest.TestCase):
         self.assertEqual(model["epsg"], 32650)
         self.assertIsNotNone(model["domain"]["square"])
         self.assertIn("terrain", model["coverage"])
+
+    def test_admin_boundary_city_distance_and_format(self):
+        model = wev.build_environment_view(
+            {"domain_center_x": "114.514", "domain_center_y": "38.042"},
+            {}, points=[], epsg=4326)
+        admin = model["admin"]
+        self.assertEqual(admin["display"], "河北省 · 石家庄市")
+        boundary = admin["boundary"]
+        self.assertEqual(boundary["label"], "市界")
+        self.assertEqual(boundary["adcode"], "130100")
+        self.assertIsNotNone(boundary["distance_m"])
+        self.assertGreater(boundary["distance_m"], 0.0)
+        self.assertLess(boundary["distance_m"], 200000.0)
+        self.assertTrue(boundary["rings"])
+        text = wev.format_admin_location(admin)
+        self.assertIn("距市界", text)
+        self.assertIn("km", text)
+
+    def test_admin_boundary_municipality_uses_district_label(self):
+        model = wev.build_environment_view(
+            {"domain_center_x": "116.405", "domain_center_y": "39.905"},
+            {}, points=[], epsg=4326)
+        boundary = model["admin"]["boundary"]
+        self.assertEqual(boundary["label"], "区界")
+        self.assertEqual(boundary["adcode"], "110000")
+        self.assertIsNotNone(boundary["distance_m"])
+
+    def test_admin_boundary_unavailable_projection_is_none(self):
+        class _NoProjectionFrame:
+            projection_available = False
+
+        admin = {
+            "province": "河北省",
+            "province_adcode": "130000",
+            "city": "石家庄市",
+            "city_adcode": "130100",
+            "level": "city",
+            "display": "河北省 · 石家庄市",
+        }
+        self.assertIsNone(wev._build_admin_boundary(
+            admin, 114.514, 38.042, _NoProjectionFrame()))
+
+    def test_admin_location_distance_formatting(self):
+        admin = {"display": "河北省 · 石家庄市",
+                 "boundary": {"label": "市界", "distance_m": 12345.6}}
+        self.assertEqual(wev.format_admin_location(admin),
+                         "河北省 · 石家庄市（距市界 12.3 km）")
+        admin["boundary"]["distance_m"] = 123456.7
+        self.assertEqual(wev.format_admin_location(admin),
+                         "河北省 · 石家庄市（距市界 123 km）")
+        admin["boundary"]["distance_m"] = None
+        self.assertEqual(wev.format_admin_location(admin),
+                         "河北省 · 石家庄市")
 
 
 class EnvironmentViewDialogTests(unittest.TestCase):

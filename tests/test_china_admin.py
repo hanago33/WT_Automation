@@ -68,6 +68,7 @@ class ChinaAdminDataTests(unittest.TestCase):
             self.assertFalse(china_admin.available())
             self.assertEqual(china_admin.country_features(), [])
             self.assertEqual(china_admin.province_features("130000"), [])
+            self.assertEqual(china_admin.boundary_rings("130100"), [])
             self.assertIsNone(china_admin.locate(114.514, 38.042))
 
     def test_corrupt_json_returns_none_without_raising(self):
@@ -97,6 +98,21 @@ class ChinaAdminDataTests(unittest.TestCase):
                 self.assertNotEqual(handle.read(3), b"\xef\xbb\xbf", path)
         with open(paths[0], "r", encoding="utf-8") as handle:
             json.load(handle)
+
+    def test_boundary_rings_for_city_and_province(self):
+        city = china_admin.boundary_rings("130100")
+        province = china_admin.boundary_rings("130000")
+        self.assertTrue(city)
+        self.assertTrue(province)
+        self.assertTrue(all(len(ring) >= 3 for ring in city))
+        self.assertGreater(sum(len(ring) for ring in city), 0)
+
+    def test_municipality_adcodes(self):
+        codes = china_admin.municipality_adcodes()
+        self.assertIn("110000", codes)
+        self.assertIn("500000", codes)
+        self.assertIn("810000", codes)
+        self.assertIn("820000", codes)
 
 
 if __name__ == "__main__":

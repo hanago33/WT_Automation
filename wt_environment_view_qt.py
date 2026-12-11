@@ -464,6 +464,7 @@ class EnvironmentMapDialogQt(QDialog):
         self._unknown_text: Optional[QPlainTextEdit] = None
         self.canvas: Optional[_EnvironmentCanvasWidget] = None
         self._admin_pixmap_cache: dict = {}
+        self._admin_boundary_path_cache: dict = {}
 
         self.setWindowTitle(title)
         self.resize(1100, 680)
@@ -570,25 +571,23 @@ class EnvironmentMapDialogQt(QDialog):
             cb.stateChanged.connect(self._redraw)
             self._checkboxes[key] = cb
             bar_layout.addWidget(cb)
-        admin_available = False
-        try:
-            import china_admin
-            admin_available = bool(china_admin.available())
-        except Exception:  # noqa: BLE001
-            admin_available = False
         admin_cb = QCheckBox("行政区位置图", bar_widget)
         admin_cb.setChecked(True)
-        admin_cb.setEnabled(admin_available)
-        admin_cb.setToolTip("行政区位置图" if admin_available else "行政区数据不可用")
         admin_cb.stateChanged.connect(self._redraw)
         self._checkboxes["admin"] = admin_cb
         bar_layout.addWidget(admin_cb)
+
+        boundary_cb = QCheckBox("行政区边界", bar_widget)
+        boundary_cb.setChecked(False)
+        boundary_cb.stateChanged.connect(self._redraw)
+        self._checkboxes["boundary"] = boundary_cb
+        bar_layout.addWidget(boundary_cb)
         bar_layout.addStretch(1)
 
         self._location_label = QLabel("", bar_widget)
         self._location_label.setObjectName("locationHint")
         self._location_label.setMinimumWidth(0)
-        self._location_label.setMaximumWidth(300)
+        self._location_label.setMaximumWidth(420)
         bar_layout.addWidget(self._location_label)
 
         self._cursor_label = QLabel("鼠标位置：—", bar_widget)
@@ -604,6 +603,7 @@ class EnvironmentMapDialogQt(QDialog):
         btn_close.clicked.connect(self.destroy)
         bar_layout.addWidget(btn_close)
         root_layout.addWidget(bar_widget)
+        self._sync_admin_controls()
         self._update_location_label()
 
         # 顶部第 2 行：元素选择器 + 「当前元素适应当前窗口」 + 提示
@@ -677,6 +677,7 @@ class EnvironmentMapDialogQt(QDialog):
         self._clear_cursor_readout()
         self._refresh_elements(reset_selection=True)
         self._sync_unknowns()
+        self._sync_admin_controls()
         self._update_location_label()
         self._fit_default_view()
 
@@ -922,15 +923,54 @@ class EnvironmentMapDialogQt(QDialog):
         if label is None:
             return
         admin = self.model.get("admin") if isinstance(self.model, dict) else None
-        display = _text(admin.get("display")) if isinstance(admin, dict) else ""
+        display = _wev.format_admin_location(admin)
         text = "位置：{}".format(display or "未识别")
         width = label.width()
         if width < 180:
-            width = 260
-        width = min(width, 300)
+            width = 360
+        width = min(width, 420)
         metrics = QFontMetrics(label.font())
         label.setText(metrics.elidedText(
             text, Qt.TextElideMode.ElideRight, max(width, 120)))
+
+    def _admin_boundary(self) -> Optional[dict]:
+        admin = self.model.get("admin") if isinstance(self.model, dict) else None
+        if not isinstance(admin, dict):
+            return None
+        boundary = admin.get("boundary")
+        if not isinstance(boundary, dict):
+            return None
+        rings = boundary.get("rings")
+        if isinstance(rings, list) and rings:
+            return boundary
+        return None
+
+    def _sync_admin_controls(self) -> None:
+        try:
+            import china_admin
+            data_available = bool(china_admin.available())
+        except Exception:  # noqa: BLE001
+            data_available = False
+
+        admin_cb = self._checkboxes.get("admin")
+        if admin_cb is not None:
+            admin_cb.setEnabled(data_available)
+            admin_cb.setToolTip(
+                "行政区位置图" if data_available else "行政区数据不可用")
+
+        boundary_cb = self._checkboxes.get("boundary")
+        if boundary_cb is not None:
+            boundary_available = data_available and self._admin_boundary() is not None
+            boundary_cb.setEnabled(boundary_available)
+            boundary_cb.setToolTip(
+                "行政区边界" if boundary_available else "行政区边界数据不可用")
+            if not boundary_available:
+                boundary_cb.setChecked(False)
+
+    def _boundary_color(self, boundary: dict) -> str:
+        if _text(boundary.get("label")) == "省界":
+            return "#94A3B8"
+        return _text(self.theme.get("primary")) or "#D97706"
 
     def _on(self, key: str) -> bool:
         cb = self._checkboxes.get(key)
@@ -967,6 +1007,8 @@ class EnvironmentMapDialogQt(QDialog):
             self._draw_domain(p)
         if self._on("points") or self._on("masts"):
             self._draw_points(p)
+        if self._on("boundary"):
+            self._draw_admin_boundary(p, width, height)
 
         self._draw_selected_highlight(p)
         self._draw_legend(p, width, height)
@@ -1120,6 +1162,10 @@ class EnvironmentMapDialogQt(QDialog):
             ("测风塔", _wev.COLOR_MAST, "star"),
             ("候选分幅", _wev.COLOR_CANDIDATE, "dash"),
         ]
+        boundary = self._admin_boundary()
+        if self._on("boundary") and boundary is not None:
+            rows.append((_text(boundary.get("label")) or "边界",
+                         self._boundary_color(boundary), "boundary"))
         top, left = 12, 12
         row_h = 20
         box_w = 148
@@ -1151,6 +1197,12 @@ class EnvironmentMapDialogQt(QDialog):
                 p.setPen(QPen(color, 1.0))
                 p.setBrush(QBrush(color))
                 p.drawPolygon(QPolygonF(_star_qpoints(cx, cy, 8.0)))
+            elif style == "boundary":
+                pen = QPen(color, 1.4)
+                pen.setStyle(Qt.PenStyle.DashLine)
+                p.setPen(pen)
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawLine(QPointF(cx - 7, cy), QPointF(cx + 7, cy))
             else:
                 pen = QPen(color, 1.5)
                 pen.setStyle(Qt.PenStyle.DashLine)
@@ -1189,6 +1241,59 @@ class EnvironmentMapDialogQt(QDialog):
             color = _wev.COLOR_WARN if state == "unknown" else _wev.COLOR_WHITE
             p.setPen(QColor(color))
             p.drawText(QPointF(left + 12, top + 22 + 22 * index), text)
+
+    def _draw_admin_boundary(self, p: QPainter, width: int,
+                             height: int) -> None:
+        boundary = self._admin_boundary()
+        if boundary is None:
+            return
+        rings = boundary.get("rings") or []
+        adcode = _text(boundary.get("adcode"))
+        key = (adcode, id(rings))
+        path = self._admin_boundary_path_cache.get(key)
+        if path is None:
+            path = QPainterPath()
+            path.setFillRule(Qt.FillRule.OddEvenFill)
+            added = False
+            for ring in rings:
+                if not isinstance(ring, (list, tuple)) or len(ring) < 2:
+                    continue
+                first = True
+                for pair in ring:
+                    if not isinstance(pair, (list, tuple)) or len(pair) < 2:
+                        continue
+                    x, y = _num(pair[0]), _num(pair[1])
+                    if x is None or y is None:
+                        continue
+                    if first:
+                        path.moveTo(x, y)
+                        first = False
+                    else:
+                        path.lineTo(x, y)
+                if not first:
+                    path.closeSubpath()
+                    added = True
+            if not added:
+                return
+            self._admin_boundary_path_cache[key] = path
+
+        color_hex = self._boundary_color(boundary)
+        color = QColor(color_hex)
+        pen = QPen(color, 1.1 if _text(boundary.get("label")) == "省界" else 1.4)
+        pen.setCosmetic(True)
+        pen.setStyle(Qt.PenStyle.DashLine)
+        fill = QColor(color)
+        fill.setAlpha(12)
+        p.save()
+        try:
+            p.setClipRect(0, 0, width, height)
+            p.translate(self._ox, self._oy)
+            p.scale(self._scale, -self._scale)
+            p.setPen(pen)
+            p.setBrush(QBrush(fill))
+            p.drawPath(path)
+        finally:
+            p.restore()
 
     # ── 中国行政区位置示意（左下角 inset） ─────────────────────────────
     def _draw_admin_inset(self, p: QPainter, width: int, height: int) -> None:

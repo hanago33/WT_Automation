@@ -286,6 +286,10 @@ def build_environment_view(summary: Any, plan_state: Any,
         lon, lat = _num(center.get("lon")), _num(center.get("lat"))
         if lon is not None and lat is not None:
             admin = china_admin.locate(lon, lat)
+            if isinstance(admin, dict):
+                admin = dict(admin)
+                admin["boundary"] = _build_admin_boundary(
+                    admin, lon, lat, frame)
     except Exception:  # noqa: BLE001 —— 行政区定位失败不影响视图构建
         admin = None
 
@@ -635,6 +639,114 @@ def _build_frame(domain: dict, layers: list, candidates: list, points: list,
     }
 
 
+def _point_segment_distance(px: float, py: float, ax: float, ay: float,
+                            bx: float, by: float) -> float:
+    dx, dy = bx - ax, by - ay
+    if dx == 0.0 and dy == 0.0:
+        return math.hypot(px - ax, py - ay)
+    t = ((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy)
+    t = max(0.0, min(1.0, t))
+    return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+
+
+def _admin_boundary_target(admin: dict):
+    """选择最具体的行政边界：市界 > 省界；直辖市/港澳用省级边界。"""
+    try:
+        import china_admin
+        province = _text(admin.get("province_adcode"))
+        city = _text(admin.get("city_adcode"))
+        if province in china_admin.MUNICIPALITY_ADCODES:
+            return province, "province", "区界"
+        if city:
+            return city, "city", "市界"
+        if province:
+            return province, "province", "省界"
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+def _build_admin_boundary(admin: dict, lon: float, lat: float,
+                          frame: _LocalFrame) -> Optional[dict]:
+    """把最具体边界转成本地米环，并计算项目点到边界线的最小距离。"""
+    try:
+        import china_admin
+        if not frame.projection_available:
+            return None
+        target = _admin_boundary_target(admin)
+        if target is None:
+            return None
+        adcode, kind, label = target
+        rings = china_admin.boundary_rings(adcode)
+        if not rings and kind == "city":
+            province = _text(admin.get("province_adcode"))
+            if province:
+                adcode, kind, label = province, "province", "省界"
+                rings = china_admin.boundary_rings(adcode)
+        if not rings:
+            return None
+
+        local_rings = []
+        for ring in rings:
+            points = []
+            for pair in ring or []:
+                if not isinstance(pair, (list, tuple)) or len(pair) < 2:
+                    continue
+                local = frame.from_lonlat(pair[0], pair[1])
+                if local is not None:
+                    points.append((float(local[0]), float(local[1])))
+            if len(points) >= 2:
+                local_rings.append(points)
+        if not local_rings:
+            return None
+
+        distance = None
+        origin = frame.from_lonlat(lon, lat)
+        if origin is not None:
+            px, py = float(origin[0]), float(origin[1])
+            distances = []
+            for ring in local_rings:
+                count = len(ring)
+                for index in range(count):
+                    ax, ay = ring[index]
+                    bx, by = ring[(index + 1) % count]
+                    distances.append(_point_segment_distance(
+                        px, py, ax, ay, bx, by))
+            if distances:
+                distance = min(distances)
+
+        return {
+            "kind": kind,
+            "label": label,
+            "adcode": adcode,
+            "distance_m": distance,
+            "rings": local_rings,
+        }
+    except Exception:  # noqa: BLE001 —— 边界计算失败不影响主视图
+        return None
+
+
+def format_admin_location(admin: Any) -> str:
+    """行政区位置文案：display（距市界/省界/区界 12.3 km）。"""
+    if not isinstance(admin, dict):
+        return ""
+    display = _text(admin.get("display"))
+    if not display:
+        return ""
+    boundary = admin.get("boundary")
+    if isinstance(boundary, dict):
+        distance = _num(boundary.get("distance_m"))
+        label = _text(boundary.get("label"))
+        if distance is not None and label:
+            km = distance / 1000.0
+            if km >= 100.0:
+                value = "{} km".format(int(round(km)))
+            else:
+                value = "{:.1f} km".format(km)
+            return "{}（距{} {}）".format(display, label, value)
+    return display
+
+
 # ── Tk 对话框 ──────────────────────────────────────────────────────────────
 _CHECKBOXES = (
     ("domain", "计算域", True),
@@ -950,9 +1062,7 @@ class EnvironmentMapDialog:
         if getattr(self, "_location_var", None) is None:
             return
         admin = self.model.get("admin") if isinstance(self.model, dict) else None
-        display = ""
-        if isinstance(admin, dict):
-            display = _text(admin.get("display"))
+        display = format_admin_location(admin)
         self._location_var.set("位置：{}".format(display) if display else "")
 
     # ── 绘制 ────────────────────────────────────────────────────────────

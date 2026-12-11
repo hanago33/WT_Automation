@@ -74,6 +74,14 @@ def _admin_model(admin=True):
         "city_adcode": "130100",
         "level": "city",
         "display": "河北省 · 石家庄市",
+        "boundary": {
+            "kind": "city",
+            "label": "市界",
+            "adcode": "130100",
+            "distance_m": 12345.6,
+            "rings": [[(0.0, 0.0), (1000.0, 0.0),
+                       (1000.0, 1000.0), (0.0, 1000.0)]],
+        },
     } if admin else None
     return model
 
@@ -226,6 +234,7 @@ class EnvironmentViewQtDialogTests(unittest.TestCase):
             self.assertTrue(cb.isChecked())
             self.assertTrue(cb.isEnabled())
             self.assertIn("位置：河北省", dlg._location_label.text())
+            self.assertIn("距市界", dlg._location_label.text())
 
             pixmap = dlg.canvas.grab()
             self.assertFalse(pixmap.isNull())
@@ -237,6 +246,42 @@ class EnvironmentViewQtDialogTests(unittest.TestCase):
 
             cb.setChecked(True)
             dlg._app.processEvents()
+            self.assertFalse(dlg.canvas.grab().isNull())
+        finally:
+            getattr(dlg, "destroy")()
+
+    def test_admin_boundary_checkbox_default_off_and_paints(self):
+        model = _admin_model()
+        dlg = wev_qt.EnvironmentMapDialogQt(None, model)
+        try:
+            dlg.show()
+            dlg._app.processEvents()
+            cb = dlg._checkboxes.get("boundary")
+            self.assertIsNotNone(cb)
+            self.assertEqual(cb.text(), "行政区边界")
+            self.assertFalse(cb.isChecked())
+            self.assertTrue(cb.isEnabled())
+            self.assertFalse(dlg.canvas.grab().isNull())
+
+            cb.setChecked(True)
+            dlg._app.processEvents()
+            self.assertFalse(dlg.canvas.grab().isNull())
+            self.assertTrue(dlg._admin_boundary_path_cache)
+        finally:
+            getattr(dlg, "destroy")()
+
+    def test_admin_boundary_checkbox_disabled_without_boundary(self):
+        model = _admin_model()
+        model["admin"].pop("boundary", None)
+        dlg = wev_qt.EnvironmentMapDialogQt(None, model)
+        try:
+            dlg.show()
+            dlg._app.processEvents()
+            cb = dlg._checkboxes.get("boundary")
+            self.assertIsNotNone(cb)
+            self.assertFalse(cb.isEnabled())
+            self.assertEqual(cb.toolTip(), "行政区边界数据不可用")
+            self.assertFalse(cb.isChecked())
             self.assertFalse(dlg.canvas.grab().isNull())
         finally:
             getattr(dlg, "destroy")()
