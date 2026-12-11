@@ -10,8 +10,9 @@
 
     py -3.11 mup_cloudmap_viewer.py --dat "....dat" --project "项目目录"
 
-默认打开平均风速 ``Vmoy``；字段下拉框列出 .dat 中所有可用数值列（平均风速、
-湍流、A、k、功率密度等）。点位可在表格里增删改，也可以直接在图上双击添加
+默认打开平均风速（``Vmoy``）；字段下拉框按 MUP 中文名列出 .dat 中所有可用
+数值列（平均风速、湍流强度、韦布尔参数 A/K、能量密度等），itemData 保留原始
+列名。点位可在表格里增删改，也可以直接在图上双击添加
 一个风机点。
 """
 
@@ -231,11 +232,14 @@ class CloudmapWindow(QMainWindow):
         if dat_path:
             self.load_dat(dat_path)
             if self.initial_field:
-                index = self.cmb_field.findText(self.initial_field)
+                code = cloudmap.FIELD_ALIASES.get(
+                    self.initial_field, self.initial_field)
+                index = self.cmb_field.findData(code)
+                if index < 0 and code != self.initial_field:
+                    index = self.cmb_field.findData(self.initial_field)
                 if index < 0:
-                    alias = cloudmap.FIELD_ALIASES.get(self.initial_field)
-                    if alias:
-                        index = self.cmb_field.findText(alias)
+                    # 兼容直接传显示名/旧调用方文本。
+                    index = self.cmb_field.findText(self.initial_field)
                 if index >= 0:
                     self.cmb_field.setCurrentIndex(index)
             if self.project_dir:
@@ -554,16 +558,28 @@ class CloudmapWindow(QMainWindow):
         self.cmb_field.blockSignals(True)
         try:
             self.cmb_field.clear()
-            self.cmb_field.addItems(ordered)
+            seen_labels: set[str] = set()
+            for name in ordered:
+                label = cloudmap.field_display_name(name)
+                if label in seen_labels:
+                    label = "{} ({})".format(label, name)
+                seen_labels.add(label)
+                # 显示 MUP 中文名，itemData 保留 .dat 原始列名（选取/回执用它）。
+                self.cmb_field.addItem(label, name)
             default = "Vmoy" if "Vmoy" in ordered else (ordered[0] if ordered else "")
             if default:
-                self.cmb_field.setCurrentText(default)
+                index = self.cmb_field.findData(default)
+                if index >= 0:
+                    self.cmb_field.setCurrentIndex(index)
         finally:
             self.cmb_field.blockSignals(False)
             self._updating_table = False
         self._on_field_changed()
 
     def _current_field(self) -> str:
+        data = self.cmb_field.currentData()
+        if data:
+            return str(data)
         return str(self.cmb_field.currentText() or "Vmoy")
 
     def _on_field_changed(self) -> None:
@@ -739,8 +755,10 @@ class CloudmapWindow(QMainWindow):
         self.view.set_pixmap(pixmap, keep_view=True)
         stats = result.get("stats") or {}
         warnings = result.get("warnings") or []
-        msg = "字段 {} · 最小 {:.4g} · 最大 {:.4g} · 平均 {:.4g}".format(
-            result.get("field", ""), stats.get("min", float("nan")),
+        field_code = str(result.get("field", ""))
+        msg = "字段 {}（{}） · 最小 {:.4g} · 最大 {:.4g} · 平均 {:.4g}".format(
+            cloudmap.field_display_name(field_code), field_code,
+            stats.get("min", float("nan")),
             stats.get("max", float("nan")), stats.get("mean", float("nan")),
         )
         if warnings:
@@ -909,7 +927,8 @@ class CloudmapWindow(QMainWindow):
             iy = int(np.clip(np.searchsorted(self.grid.ys, y), 0, len(self.grid.ys) - 1))
             val = float(self.grid.values[iy, ix])
             if np.isfinite(val):
-                value_text = " · {}={:.5g}".format(self.grid.field, val)
+                value_text = " · {}={:.5g}".format(
+                    cloudmap.field_display_name(self.grid.field), val)
         self.statusBar().showMessage("X={:.1f}  Y={:.1f}{}".format(x, y, value_text))
 
     def _on_map_double_click(self, scene_pos: QPointF) -> None:

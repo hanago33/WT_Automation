@@ -280,3 +280,36 @@ def test_viewer_scene_rect_to_bounds_conversion_and_validation(qapp):
     finally:
         win.close()
         win.deleteLater()
+
+
+def test_viewer_field_combo_shows_mup_names_but_keeps_codes(tmp_path, qapp):
+    """字段下拉显示 MUP 中文名；itemData 与导出/渲染仍用 .dat 原始列名。"""
+    dat = tmp_path / "multi_field.dat"
+    lines = ["X Y Z Vmoy Tmoy"]
+    for iy in range(5):
+        for ix in range(5):
+            x = 3861000.0 + ix * 100.0
+            y = 4269000.0 + iy * 100.0
+            lines.append(
+                "{:.1f} {:.1f} 200.0 {:.3f} {:.4f}".format(
+                    x, y, 5.0 + ix * 0.1, 0.04 + ix * 0.001))
+    dat.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    win = viewer.CloudmapWindow(dat_path=str(dat))
+    try:
+        texts = [win.cmb_field.itemText(i) for i in range(win.cmb_field.count())]
+        data = [win.cmb_field.itemData(i) for i in range(win.cmb_field.count())]
+        assert "平均风速" in texts
+        assert "湍流强度" in texts
+        assert "Vmoy" not in texts and "Tmoy" not in texts  # 展示层不暴露字段码
+        assert data[texts.index("平均风速")] == "Vmoy"
+        assert data[texts.index("湍流强度")] == "Tmoy"
+
+        # 默认仍选平均风速；切换后身份仍是原始列名。
+        assert win._current_field() == "Vmoy"
+        win.cmb_field.setCurrentIndex(win.cmb_field.findData("Tmoy"))
+        assert win.cmb_field.currentText() == "湍流强度"
+        assert win._current_field() == "Tmoy"
+    finally:
+        win.close()
+        win.deleteLater()

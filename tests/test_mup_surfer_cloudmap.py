@@ -354,6 +354,57 @@ def test_cloudmap_render_sample_project_full(tmp_path: Path):
     assert abs(rect["width"] - rect["height"]) <= 1.0
 
 
+def test_cloudmap_field_display_names_follow_mup_and_keep_codes(tmp_path: Path):
+    """画面显示 MUP 中文名（平均风速/湍流强度…），内部字段码与回执保持原值。"""
+    assert cloudmap.field_display_name("Vmoy") == "平均风速"
+    assert cloudmap.field_display_name("Tmoy") == "湍流强度"
+    assert cloudmap.field_display_name("Incmoy") == "入流角"
+    assert cloudmap.field_display_name("Potan") == "能量密度"
+    assert cloudmap.field_display_name("Prodan") == "不考虑折减的发电量"
+    assert cloudmap.field_display_name("At") == "韦布尔参数 A"
+    assert cloudmap.field_display_name("Kt") == "韦布尔参数 K"
+    assert cloudmap.field_display_name("vxmoy50") == "极风速"
+    assert cloudmap.field_display_name("vxpte50") == "阵风极风速"
+    assert cloudmap.field_display_name("Shear") == "风切变"
+    # 别名解析到显示名；未知列原样返回，不伪造名字。
+    assert cloudmap.field_display_name("TI") == "湍流强度"
+    assert cloudmap.field_display_name("UnknownCol") == "UnknownCol"
+
+    res = cloudmap.render_cloudmap_png(
+        FIXTURE_DAT, tmp_path / "field_label.png", field="Vmoy")
+    assert res["field"] == "Vmoy"
+    assert res["field_label"] == "平均风速"
+
+
+def test_cloudmap_long_field_label_fits_sidebar_width(tmp_path: Path):
+    """长中文显示名（不考虑折减的发电量）自动缩字号，不溢出侧栏宽度。"""
+    from PySide6.QtGui import QFont, QFontMetricsF, QPainter
+
+    canvas = QImage(400, 100, QImage.Format_RGBA8888)
+    painter = QPainter(canvas)
+    try:
+        base_font = QFont("Microsoft YaHei", 10, QFont.Bold)
+        long_text = "不考虑折减的发电量 (GWh/year)"
+        max_width = 150.0
+        fitted = cloudmap._fit_text_font(painter, long_text, max_width, base_font)
+        assert fitted.pointSizeF() < base_font.pointSizeF()
+        width = QFontMetricsF(painter.fontMetrics()).horizontalAdvance(long_text)
+        assert width <= max_width + 0.5
+
+        # 短文本放得下时不缩小字号。
+        short = cloudmap._fit_text_font(painter, "平均风速", max_width, base_font)
+        assert short.pointSizeF() == base_font.pointSizeF()
+    finally:
+        painter.end()
+
+    out_png = tmp_path / "prodan_300.png"
+    res = cloudmap.render_cloudmap_png(
+        FIXTURE_DAT, out_png, field="Prodan", width=1200, height=900, dpi=300)
+    assert res["field"] == "Prodan"
+    assert res["field_label"] == "不考虑折减的发电量"
+    assert out_png.is_file()
+
+
 def test_cloudmap_default_flags_and_toggle_header_stats(tmp_path: Path):
     """默认隐藏标题/统计、开启离散分级；显式开启时回执标志为 True 且布局响应变化。"""
     out_default = tmp_path / "default.png"

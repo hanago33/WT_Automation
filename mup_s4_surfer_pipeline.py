@@ -408,7 +408,8 @@ def run_pipeline(cfg: Any = None, **kwargs: Any) -> dict[str, Any]:
                 "目标云图 PNG 已存在且未允许覆盖: {}".format(target_png))
         with tempfile.TemporaryDirectory(prefix=".mup_s4_png_stage_", dir=str(out_dir)) as stage_dir:
             staged_png = Path(stage_dir) / png_name
-            render_title = "{} - {}".format(name, cloudmap_field) if name else None
+            render_title = "{} - {}".format(
+                name, cloudmap.field_display_name(cloudmap_field)) if name else None
             cloudmap.render_cloudmap_png(
                 target_dat,
                 staged_png,
@@ -434,8 +435,10 @@ def run_pipeline(cfg: Any = None, **kwargs: Any) -> dict[str, Any]:
         _append_stage_log(
             log_path,
             "rendering",
-            "已渲染 {}（{}x{} @ {} DPI，{} bytes）".format(
-                target_png.name, png_width, png_height, png_dpi, png_bytes
+            "已渲染 {}（字段 {} / {}；{}x{} @ {} DPI，{} bytes）".format(
+                target_png.name,
+                cloudmap.field_display_name(cloudmap_field), cloudmap_field,
+                png_width, png_height, png_dpi, png_bytes,
             ),
         )
     except Exception as exc:  # noqa: BLE001
