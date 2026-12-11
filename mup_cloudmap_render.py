@@ -763,18 +763,19 @@ def _draw_label_with_halo(
     font: QFont,
     text_color: QColor = QColor(20, 20, 20),
     bg_color: QColor = QColor(255, 255, 255, 242),
+    scale: float = 1.0,
 ) -> None:
     """绘制 MUP 同款点位标签：白底、细黑边、黑色文字，中心锚定在 (x, y)。"""
     painter.save()
     painter.setFont(font)
     # 绑定到当前绘制设备：--dpi 改变时文字度量随设备缩放（复核 P2-5）。
     fm = QFontMetricsF(painter.fontMetrics())
-    text_w = max(fm.boundingRect(text).width(), fm.horizontalAdvance(text)) + 2.0
+    text_w = max(fm.boundingRect(text).width(), fm.horizontalAdvance(text)) + 2.0 * scale
     text_h = max(fm.boundingRect(text).height(), fm.height())
-    pad_x, pad_y = 4.0, 1.5
+    pad_x, pad_y = 4.0 * scale, 1.5 * scale
     box_w, box_h = text_w + 2 * pad_x, text_h + 2 * pad_y
     box = QRectF(x - box_w / 2.0, y - box_h / 2.0, box_w, box_h)
-    painter.setPen(QPen(QColor(20, 20, 20), 1.0))
+    painter.setPen(QPen(QColor(20, 20, 20), 1.0 * scale))
     painter.setBrush(QBrush(bg_color))
     painter.drawRect(box)
     painter.setPen(text_color)
@@ -787,6 +788,7 @@ def _place_point_labels(
     entries: List[Dict[str, Any]],
     map_rect: QRectF,
     font: QFont,
+    scale: float = 1.0,
 ) -> Dict[int, QRectF]:
     """为点位标签做确定性避让：优先放在图标上方，冲突时尝试左右/下方。
 
@@ -810,14 +812,14 @@ def _place_point_labels(
         text = str(entry["label"])
         text_w = max(fm.horizontalAdvance(text), fm.boundingRect(text).width())
         text_h = max(fm.height(), fm.boundingRect(text).height())
-        box_w, box_h = text_w + 8.0, text_h + 3.0
+        box_w, box_h = text_w + 8.0 * scale, text_h + 3.0 * scale
         px, py = float(entry["px"]), float(entry["py"])
         r = float(entry["icon_r"])
 
-        above_y = py - r * 1.55 - box_h / 2.0 - 3.0
-        below_y = py + r * 1.25 + box_h / 2.0 + 3.0
-        right_x = px + r * 1.15 + box_w / 2.0 + 5.0
-        left_x = px - r * 1.15 - box_w / 2.0 - 5.0
+        above_y = py - r * 1.55 - box_h / 2.0 - 3.0 * scale
+        below_y = py + r * 1.25 + box_h / 2.0 + 3.0 * scale
+        right_x = px + r * 1.15 + box_w / 2.0 + 5.0 * scale
+        left_x = px - r * 1.15 - box_w / 2.0 - 5.0 * scale
         candidates = (
             (px, above_y),
             (px - box_w * 0.55, above_y),
@@ -828,12 +830,12 @@ def _place_point_labels(
         )
 
         chosen: Optional[QRectF] = None
-        inner = map_rect.adjusted(2.0, 2.0, -2.0, -2.0)
+        inner = map_rect.adjusted(2.0 * scale, 2.0 * scale, -2.0 * scale, -2.0 * scale)
         for cx, cy in candidates:
             rect = QRectF(cx - box_w / 2.0, cy - box_h / 2.0, box_w, box_h)
             if not inner.contains(rect):
                 continue
-            if any(rect.adjusted(-1.0, -1.0, 1.0, 1.0).intersects(other)
+            if any(rect.adjusted(-1.0 * scale, -1.0 * scale, 1.0 * scale, 1.0 * scale).intersects(other)
                    for other in placed):
                 continue
             if any(rect.intersects(icon_rects[j])
@@ -849,7 +851,14 @@ def _place_point_labels(
     return boxes
 
 
-def _draw_north_arrow(painter: QPainter, cx: float, cy: float, size: float = 18.0, font: Optional[QFont] = None) -> None:
+def _draw_north_arrow(
+    painter: QPainter,
+    cx: float,
+    cy: float,
+    size: float = 18.0,
+    font: Optional[QFont] = None,
+    scale: float = 1.0,
+) -> None:
     painter.save()
     painter.setRenderHint(QPainter.Antialiasing, True)
     # 外圈半透明底盘
@@ -873,7 +882,11 @@ def _draw_north_arrow(painter: QPainter, cx: float, cy: float, size: float = 18.
         f.setBold(True)
         painter.setFont(f)
         painter.setPen(QColor(20, 25, 35))
-        painter.drawText(QRectF(cx - 12, cy - size * 1.20, 24, 14), Qt.AlignCenter, "N")
+        painter.drawText(
+            QRectF(cx - 12 * scale, cy - size * 1.20, 24 * scale, 14 * scale),
+            Qt.AlignCenter,
+            "N",
+        )
     painter.restore()
 
 
@@ -884,6 +897,7 @@ def _draw_scale_bar(
     px_per_meter: float,
     span_m: float,
     font: QFont,
+    scale: float = 1.0,
 ) -> None:
     if px_per_meter <= 0 or span_m <= 0:
         return
@@ -893,31 +907,32 @@ def _draw_scale_bar(
     norm = target_m / mag
     nice_m = mag * (1.0 if norm < 1.5 else (2.0 if norm < 3.5 else (5.0 if norm < 7.5 else 10.0)))
     bar_px = nice_m * px_per_meter
-    if bar_px < 40 or bar_px > 260:
+    if bar_px < 40.0 * scale or bar_px > 260.0 * scale:
         return
 
     painter.save()
-    pad = 8.0
-    box = QRectF(x_right - bar_px - 2 * pad, y_bottom - 34.0, bar_px + 2 * pad, 30.0)
-    painter.setPen(QPen(QColor(90, 95, 105, 180), 0.9))
+    pad = 8.0 * scale
+    box = QRectF(x_right - bar_px - 2 * pad, y_bottom - 34.0 * scale,
+                 bar_px + 2 * pad, 30.0 * scale)
+    painter.setPen(QPen(QColor(90, 95, 105, 180), 0.9 * scale))
     painter.setBrush(QBrush(QColor(255, 255, 255, 220)))
-    painter.drawRoundedRect(box, 3.0, 3.0)
+    painter.drawRoundedRect(box, 3.0 * scale, 3.0 * scale)
 
     bx = box.left() + pad
-    by = box.bottom() - 6.0
+    by = box.bottom() - 6.0 * scale
     half = bar_px / 2.0
-    painter.setPen(QPen(QColor(25, 30, 35), 1.0))
+    painter.setPen(QPen(QColor(25, 30, 35), 1.0 * scale))
     painter.setBrush(QBrush(QColor(25, 30, 35)))
-    painter.drawRect(QRectF(bx, by - 4.5, half, 4.5))
+    painter.drawRect(QRectF(bx, by - 4.5 * scale, half, 4.5 * scale))
     painter.setBrush(QBrush(QColor(255, 255, 255)))
-    painter.drawRect(QRectF(bx + half, by - 4.5, half, 4.5))
+    painter.drawRect(QRectF(bx + half, by - 4.5 * scale, half, 4.5 * scale))
 
     label = f"{int(nice_m)} m" if nice_m < 1000 else (f"{nice_m / 1000:g} km")
     f = QFont(font)
     f.setPointSizeF(8.5)
     painter.setFont(f)
     painter.setPen(QColor(25, 30, 35))
-    painter.drawText(QRectF(bx, box.top() + 2.0, bar_px, 14.0), Qt.AlignCenter, label)
+    painter.drawText(QRectF(bx, box.top() + 2.0 * scale, bar_px, 14.0 * scale), Qt.AlignCenter, label)
     painter.restore()
 
 
@@ -1093,12 +1108,21 @@ def _paint_cloudmap(
     painter.setRenderHint(QPainter.Antialiasing, True)
     painter.setRenderHint(QPainter.TextAntialiasing, True)
 
+    # 版面缩放：QFont 以 pt 计，文字会随 QImage 的设备 DPI 放大；边距、色标、
+    # 图例、刻度框等固定像素版面必须同步放大，否则 300 DPI 导出时文字会被画布
+    # 边缘裁掉或相互遮挡（2026-12-11 用户截图：图例/坐标轴/单位压在一起）。
+    # 以 150 DPI 为基准；低于基准时不再缩小（避免小图版面进一步变挤）。
+    ui = max(1.0, float(dpi) / 150.0)
+
+    def S(v: float) -> float:
+        return float(v) * ui
+
     # 版面布局：顶部标题区（可隐藏）、左侧留白（Y 轴刻度）、右侧图例色标区、底部留白（X 轴刻度）
-    margin_top = 74.0 if show_header else 16.0
-    margin_bottom = 66.0
-    margin_left = 104.0
-    sidebar_w = 235.0
-    margin_right = 24.0 + sidebar_w
+    margin_top = S(74.0) if show_header else S(16.0)
+    margin_bottom = S(66.0)
+    margin_left = S(104.0)
+    sidebar_w = S(235.0)
+    margin_right = S(24.0) + sidebar_w
 
     avail_w = max(200.0, width - margin_left - margin_right)
     avail_h = max(200.0, height - margin_top - margin_bottom)
@@ -1126,7 +1150,7 @@ def _paint_cloudmap(
         painter.setFont(title_font)
         painter.setPen(QColor(20, 28, 38))
         painter.drawText(
-            QRectF(margin_left, 12.0, width - margin_left - 24.0, 28.0),
+            QRectF(margin_left, S(12.0), width - margin_left - S(24.0), S(28.0)),
             Qt.AlignLeft | Qt.AlignVCenter,
             main_title,
         )
@@ -1138,7 +1162,7 @@ def _paint_cloudmap(
         painter.setFont(sub_font)
         painter.setPen(QColor(88, 96, 108))
         painter.drawText(
-            QRectF(margin_left, 40.0, width - margin_left - 24.0, 22.0),
+            QRectF(margin_left, S(40.0), width - margin_left - S(24.0), S(22.0)),
             Qt.AlignLeft | Qt.AlignVCenter,
             subtitle,
         )
@@ -1167,7 +1191,7 @@ def _paint_cloudmap(
 
     painter.save()
     painter.setClipRect(map_rect)
-    grid_pen = QPen(QColor(255, 255, 255, 85), 0.8, Qt.DashLine)
+    grid_pen = QPen(QColor(255, 255, 255, 85), S(0.8), Qt.DashLine)
     painter.setPen(grid_pen)
     for xv in x_ticks:
         if grid.xmin < xv < grid.xmax:
@@ -1180,7 +1204,7 @@ def _paint_cloudmap(
     painter.restore()
 
     # 外边框
-    painter.setPen(QPen(QColor(45, 52, 64), 1.4))
+    painter.setPen(QPen(QColor(45, 52, 64), S(1.4)))
     painter.setBrush(Qt.NoBrush)
     painter.drawRect(map_rect)
 
@@ -1188,61 +1212,61 @@ def _paint_cloudmap(
     painter.setFont(axis_font)
     for xv in x_ticks:
         px, _ = _to_px(xv, grid.ymin)
-        if map_rect.left() - 2 <= px <= map_rect.right() + 2:
-            painter.setPen(QPen(QColor(45, 52, 64), 1.0))
-            painter.drawLine(QPointF(px, map_rect.bottom()), QPointF(px, map_rect.bottom() + 5.0))
-            painter.drawText(QRectF(px - 48.0, map_rect.bottom() + 7.0, 96.0, 18.0), Qt.AlignCenter, f"{xv:.0f}")
-    painter.drawText(QRectF(map_rect.left(), map_rect.bottom() + 28.0, map_rect.width(), 18.0), Qt.AlignCenter, "东坐标 Easting X (m)")
+        if map_rect.left() - S(2) <= px <= map_rect.right() + S(2):
+            painter.setPen(QPen(QColor(45, 52, 64), S(1.0)))
+            painter.drawLine(QPointF(px, map_rect.bottom()), QPointF(px, map_rect.bottom() + S(5.0)))
+            painter.drawText(QRectF(px - S(48.0), map_rect.bottom() + S(7.0), S(96.0), S(18.0)), Qt.AlignCenter, f"{xv:.0f}")
+    painter.drawText(QRectF(map_rect.left(), map_rect.bottom() + S(28.0), map_rect.width(), S(18.0)), Qt.AlignCenter, "东坐标 Easting X (m)")
 
     for yv in y_ticks:
         _, py = _to_px(grid.xmin, yv)
-        if map_rect.top() - 2 <= py <= map_rect.bottom() + 2:
-            painter.setPen(QPen(QColor(45, 52, 64), 1.0))
-            painter.drawLine(QPointF(map_rect.left() - 5.0, py), QPointF(map_rect.left(), py))
-            painter.drawText(QRectF(8.0, py - 9.0, map_rect.left() - 16.0, 18.0), Qt.AlignRight | Qt.AlignVCenter, f"{yv:.0f}")
+        if map_rect.top() - S(2) <= py <= map_rect.bottom() + S(2):
+            painter.setPen(QPen(QColor(45, 52, 64), S(1.0)))
+            painter.drawLine(QPointF(map_rect.left() - S(5.0), py), QPointF(map_rect.left(), py))
+            painter.drawText(QRectF(S(8.0), py - S(9.0), map_rect.left() - S(16.0), S(18.0)), Qt.AlignRight | Qt.AlignVCenter, f"{yv:.0f}")
 
     painter.save()
-    painter.translate(22.0, map_rect.center().y())
+    painter.translate(S(22.0), map_rect.center().y())
     painter.rotate(-90.0)
-    painter.drawText(QRectF(-120.0, -10.0, 240.0, 20.0), Qt.AlignCenter, "北坐标 Northing Y (m)")
+    painter.drawText(QRectF(-S(120.0), -S(10.0), S(240.0), S(20.0)), Qt.AlignCenter, "北坐标 Northing Y (m)")
     painter.restore()
 
     # 4. 叠加风机与测风塔点位
     rendered_points: List[Dict[str, Any]] = []
     painter.save()
-    painter.setClipRect(map_rect.adjusted(-2.0, -2.0, 2.0, 2.0))
+    painter.setClipRect(map_rect.adjusted(-S(2.0), -S(2.0), S(2.0), S(2.0)))
     entries: List[Dict[str, Any]] = []
     for pt in turbines:
         px, py = _to_px(pt.x, pt.y)
         entries.append({
             "kind": pt.kind, "label": pt.label, "x": pt.x, "y": pt.y,
-            "px": px, "py": py, "icon_r": 17.0,
+            "px": px, "py": py, "icon_r": S(17.0),
             "in_bounds": map_rect.contains(QPointF(px, py)),
         })
     for pt in masts:
         px, py = _to_px(pt.x, pt.y)
         entries.append({
             "kind": pt.kind, "label": pt.label, "x": pt.x, "y": pt.y,
-            "px": px, "py": py, "icon_r": 11.5,
+            "px": px, "py": py, "icon_r": S(11.5),
             "in_bounds": map_rect.contains(QPointF(px, py)),
         })
     visible_entries = [entry for entry in entries if entry["in_bounds"]]
-    label_boxes = _place_point_labels(painter, visible_entries, map_rect, label_font)
+    label_boxes = _place_point_labels(painter, visible_entries, map_rect, label_font, scale=ui)
 
     # 先画所有图标（测风塔置顶），再画所有标签，避免后画的图标盖住先画的标签。
     for entry in visible_entries:
         if entry["kind"] == "turbine":
-            _draw_turbine_marker(painter, entry["px"], entry["py"], radius=17.0)
+            _draw_turbine_marker(painter, entry["px"], entry["py"], radius=S(17.0))
     for entry in visible_entries:
         if entry["kind"] == "mast":
-            _draw_mast_marker(painter, entry["px"], entry["py"], size=11.5)
+            _draw_mast_marker(painter, entry["px"], entry["py"], size=S(11.5))
     for idx, entry in enumerate(visible_entries):
         box = label_boxes.get(idx)
         if box is None:
             continue
         _draw_label_with_halo(
             painter, box.center().x(), box.center().y(),
-            entry["label"], label_font,
+            entry["label"], label_font, scale=ui,
         )
     for entry in entries:
         rendered_points.append({
@@ -1253,20 +1277,23 @@ def _paint_cloudmap(
         })
 
     # 指北针（右上角）与比例尺（右下角）
-    _draw_north_arrow(painter, map_rect.right() - 28.0, map_rect.top() + 30.0, size=17.0, font=axis_font)
-    _draw_scale_bar(painter, map_rect.right() - 10.0, map_rect.bottom() - 8.0, px_per_m, span_x, axis_font)
+    _draw_north_arrow(painter, map_rect.right() - S(28.0), map_rect.top() + S(30.0),
+                      size=S(17.0), font=axis_font, scale=ui)
+    _draw_scale_bar(painter, map_rect.right() - S(10.0), map_rect.bottom() - S(8.0),
+                    px_per_m, span_x, axis_font, scale=ui)
     painter.restore()
 
     # 5. 右侧色标栏与图例面板
-    side_x = map_rect.right() + 24.0
-    cb_top = map_rect.top() + 28.0
-    cb_h = max(180.0, map_rect.height() * 0.56)
-    cb_w = 26.0
+    side_x = map_rect.right() + S(24.0)
+    # 顶部下移，给色标单位标题留出字高，避免 300 DPI 时最高刻度与标题贴住。
+    cb_top = map_rect.top() + S(40.0)
+    cb_h = max(S(180.0), map_rect.height() * 0.56)
+    cb_w = S(26.0)
 
     unit_text = f"{grid.field} ({field_unit})" if field_unit else grid.field
     painter.setFont(legend_title_font)
     painter.setPen(QColor(25, 32, 42))
-    painter.drawText(QRectF(side_x, map_rect.top(), sidebar_w - 16.0, 22.0), Qt.AlignLeft | Qt.AlignVCenter, unit_text)
+    painter.drawText(QRectF(side_x, map_rect.top(), sidebar_w - S(16.0), S(22.0)), Qt.AlignLeft | Qt.AlignVCenter, unit_text)
 
     # 垂直色条（顶部 vmax -> 底部 vmin）
     cb_steps = max(2, int(round(cb_h)))
@@ -1275,7 +1302,7 @@ def _paint_cloudmap(
     cb_img = QImage(cb_rgba.data, 2, cb_steps, 2 * 4, QImage.Format_RGBA8888).copy()
     cb_rect = QRectF(side_x, cb_top, cb_w, cb_h)
     painter.drawImage(cb_rect, cb_img)
-    painter.setPen(QPen(QColor(55, 62, 74), 1.1))
+    painter.setPen(QPen(QColor(55, 62, 74), S(1.1)))
     painter.setBrush(Qt.NoBrush)
     painter.drawRect(cb_rect)
 
@@ -1287,47 +1314,47 @@ def _paint_cloudmap(
     for tv in cb_ticks:
         frac = (tv - c_min) / (c_max - c_min)
         ty = cb_rect.bottom() - frac * cb_rect.height()
-        if any(abs(ty - prev) < 16.0 for prev in drawn_ty):
+        if any(abs(ty - prev) < S(16.0) for prev in drawn_ty):
             continue
-        if cb_rect.top() - 2 <= ty <= cb_rect.bottom() + 2:
+        if cb_rect.top() - S(2) <= ty <= cb_rect.bottom() + S(2):
             drawn_ty.append(ty)
-            painter.setPen(QPen(QColor(55, 62, 74), 1.0))
-            painter.drawLine(QPointF(cb_rect.right(), ty), QPointF(cb_rect.right() + 5.0, ty))
+            painter.setPen(QPen(QColor(55, 62, 74), S(1.0)))
+            painter.drawLine(QPointF(cb_rect.right(), ty), QPointF(cb_rect.right() + S(5.0), ty))
             painter.drawText(
-                QRectF(cb_rect.right() + 9.0, ty - 9.0, 120.0, 18.0),
+                QRectF(cb_rect.right() + S(9.0), ty - S(9.0), S(120.0), S(18.0)),
                 Qt.AlignLeft | Qt.AlignVCenter,
                 f"{tv:.{tick_prec}f}" if abs(tv) >= 1e-9 else f"{0.0:.{tick_prec}f}",
             )
 
     # 图例框（点位标记 + 可选场统计）
-    leg_top = cb_rect.bottom() + 26.0
-    leg_box_h = 168.0 if show_stats else 104.0
-    leg_box = QRectF(side_x, leg_top, sidebar_w - 20.0, leg_box_h)
-    painter.setPen(QPen(QColor(210, 215, 222), 1.0))
+    leg_top = cb_rect.bottom() + S(26.0)
+    leg_box_h = S(168.0 if show_stats else 104.0)
+    leg_box = QRectF(side_x, leg_top, sidebar_w - S(20.0), leg_box_h)
+    painter.setPen(QPen(QColor(210, 215, 222), S(1.0)))
     painter.setBrush(QBrush(QColor(248, 250, 252)))
-    painter.drawRoundedRect(leg_box, 5.0, 5.0)
+    painter.drawRoundedRect(leg_box, S(5.0), S(5.0))
 
     painter.setFont(legend_title_font)
     painter.setPen(QColor(25, 32, 42))
     leg_title = "图例与统计" if show_stats else "图例"
     painter.drawText(
-        QRectF(leg_box.left() + 10.0, leg_box.top() + 8.0, leg_box.width() - 20.0, 20.0),
+        QRectF(leg_box.left() + S(10.0), leg_box.top() + S(8.0), leg_box.width() - S(20.0), S(20.0)),
         Qt.AlignLeft | Qt.AlignVCenter,
         leg_title,
     )
 
-    _draw_turbine_marker(painter, leg_box.left() + 22.0, leg_box.top() + 44.0, radius=8.0)
+    _draw_turbine_marker(painter, leg_box.left() + S(22.0), leg_box.top() + S(44.0), radius=S(8.0))
     painter.setFont(axis_font)
     painter.setPen(QColor(35, 42, 52))
-    painter.drawText(QRectF(leg_box.left() + 40.0, leg_box.top() + 34.0, leg_box.width() - 48.0, 20.0), Qt.AlignLeft | Qt.AlignVCenter, f"风机位置 ({len(turbines)})")
+    painter.drawText(QRectF(leg_box.left() + S(40.0), leg_box.top() + S(34.0), leg_box.width() - S(48.0), S(20.0)), Qt.AlignLeft | Qt.AlignVCenter, f"风机位置 ({len(turbines)})")
 
-    _draw_mast_marker(painter, leg_box.left() + 22.0, leg_box.top() + 74.0, size=8.0)
+    _draw_mast_marker(painter, leg_box.left() + S(22.0), leg_box.top() + S(74.0), size=S(8.0))
     painter.setPen(QColor(35, 42, 52))
-    painter.drawText(QRectF(leg_box.left() + 40.0, leg_box.top() + 64.0, leg_box.width() - 48.0, 20.0), Qt.AlignLeft | Qt.AlignVCenter, f"测风塔位置 ({len(masts)})")
+    painter.drawText(QRectF(leg_box.left() + S(40.0), leg_box.top() + S(64.0), leg_box.width() - S(48.0), S(20.0)), Qt.AlignLeft | Qt.AlignVCenter, f"测风塔位置 ({len(masts)})")
 
     if show_stats:
-        painter.setPen(QPen(QColor(220, 224, 230), 0.9))
-        painter.drawLine(QPointF(leg_box.left() + 10.0, leg_box.top() + 94.0), QPointF(leg_box.right() - 10.0, leg_box.top() + 94.0))
+        painter.setPen(QPen(QColor(220, 224, 230), S(0.9)))
+        painter.drawLine(QPointF(leg_box.left() + S(10.0), leg_box.top() + S(94.0)), QPointF(leg_box.right() - S(10.0), leg_box.top() + S(94.0)))
         painter.setPen(QColor(70, 78, 90))
         stat_prec = max(field_prec + 2, 4) if abs(data_max - data_min) < 1.0 else max(field_prec + 1, 2)
         stats_lines = [
@@ -1337,7 +1364,7 @@ def _paint_cloudmap(
         ]
         for idx_s, s_line in enumerate(stats_lines):
             painter.drawText(
-                QRectF(leg_box.left() + 12.0, leg_box.top() + 101.0 + idx_s * 20.0, leg_box.width() - 24.0, 18.0),
+                QRectF(leg_box.left() + S(12.0), leg_box.top() + S(101.0) + idx_s * S(20.0), leg_box.width() - S(24.0), S(18.0)),
                 Qt.AlignLeft | Qt.AlignVCenter,
                 s_line,
             )

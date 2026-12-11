@@ -4014,6 +4014,99 @@ class LibrarySelectionHelperTests(unittest.TestCase):
         self.assertNotIn("hunter2", text)
         self.assertIn("<REDACTED>", text)
 
+    def test_prune_old_chain_workbooks_keeps_current_and_foreign_files(self):
+        """只删同名项目旧的自动产物；本次文件、其它项目与手改名的文件都保留。"""
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        deliver = os.path.join(tmp, "04-WT输出")
+        internal = os.path.join(deliver, "_链路中间")
+        os.makedirs(internal)
+        old1 = os.path.join(internal, "DEMO_全链_20260101_010101.xlsx")
+        old2 = os.path.join(internal, "DEMO_全链_20260102_010101.xlsx")
+        current = os.path.join(internal, "DEMO_全链_20260103_010101.xlsx")
+        other_project = os.path.join(internal, "OTHER_全链_20260101_010101.xlsx")
+        manual = os.path.join(internal, "DEMO_全链_最终版.xlsx")
+        legacy = os.path.join(deliver, "DEMO_全链_20251231_010101.xlsx")
+        for path in (old1, old2, current, other_project, manual, legacy):
+            with open(path, "wb") as fh:
+                fh.write(b"x")
+
+        removed, failures = WT_Launcher.LauncherApp._prune_old_chain_workbooks(
+            current, extra_dirs=(deliver,))
+        self.assertEqual(failures, [])
+        self.assertEqual(sorted(removed), sorted([old1, old2, legacy]))
+        self.assertTrue(os.path.isfile(current))
+        self.assertTrue(os.path.isfile(other_project))
+        self.assertTrue(os.path.isfile(manual))
+
+    def test_prune_old_chain_workbooks_ignores_custom_workbook_path(self):
+        """用户自选/改名的当前工作簿不触发清理（没有可信的自动产物身份）。"""
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        old = os.path.join(tmp, "DEMO_全链_20260101_010101.xlsx")
+        current = os.path.join(tmp, "my_report.xlsx")
+        for path in (old, current):
+            with open(path, "wb") as fh:
+                fh.write(b"x")
+        removed, failures = WT_Launcher.LauncherApp._prune_old_chain_workbooks(current)
+        self.assertEqual((removed, failures), ([], []))
+        self.assertTrue(os.path.isfile(old))
+
+    def test_excel_chain_worker_prunes_previous_generated_workbooks(self):
+        """每次生成新工作簿后清掉同名项目旧工作簿（含 04-WT输出 根的历史遗留）。"""
+        import mup_excel_build
+        import mup_project_excel_fill
+
+        app = object.__new__(WT_Launcher.LauncherApp)
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        deliver = os.path.join(tmp, "04-WT输出")
+        internal = os.path.join(deliver, "_链路中间")
+        os.makedirs(internal)
+        old = os.path.join(internal, "DEMO_全链_20260101_010101.xlsx")
+        legacy = os.path.join(deliver, "DEMO_全链_20251231_010101.xlsx")
+        for path in (old, legacy):
+            with open(path, "wb") as fh:
+                fh.write(b"old")
+        xlsx = os.path.join(internal, "DEMO_全链_20260102_010101.xlsx")
+
+        class _FakeResult:
+            ok = True
+            warnings = []
+            missing = []
+            errors = []
+            rows = {}
+
+        def _fake_build_workbook(work_dir, out_xlsx, template=None, overrides=None):
+            import openpyxl
+            workbook = openpyxl.Workbook()
+            workbook.active.title = "project"
+            workbook.save(str(out_xlsx))
+            result = _FakeResult()
+            result.workbook_path = str(out_xlsx)
+            return result
+
+        params = {
+            "work_dir": tmp, "mode": "build", "template": "",
+            "xlsx": xlsx, "db": "MUPLocalDb_demo_verify",
+            "out_dir": os.path.join(deliver, "excel_chain_x"),
+            "deliver_dir": deliver, "vault_root": "",
+            "site_name": "S", "synthesis_name": "",
+            "skip_synthesis": False, "apply": False,
+        }
+        with patch.object(mup_project_excel_fill, "build_workbook",
+                          _fake_build_workbook), \
+                patch.object(mup_excel_build, "run_chain", return_value={
+                    "ok": True, "warnings": [], "steps": [], "errors": [],
+                    "stopped": None, "rollback_summary": None}):
+            code, _manifest = app._excel_chain_worker(
+                params, lambda *args, **kwargs: None)
+
+        self.assertEqual(code, 0)
+        self.assertTrue(os.path.isfile(xlsx))
+        self.assertFalse(os.path.exists(old))
+        self.assertFalse(os.path.exists(legacy))
+
 
 class _SyncStartThread:
     """把 threading.Thread(...).start() 变成同步执行（测试里不启真线程）。"""

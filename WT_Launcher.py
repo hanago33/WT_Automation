@@ -20290,6 +20290,52 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             "{}_全链_{}.xlsx".format(name, stamp or cls._excel_chain_stamp()))
 
     @classmethod
+    def _prune_old_chain_workbooks(cls, xlsx_path, extra_dirs=()):
+        """清理同名项目此前自动生成的全链工作簿，只保留本次生成的那一份。
+
+        只匹配严格的自动产物名 ``<项目名>_全链_<YYYYMMDD_HHMMSS>.xlsx``：
+        用户手动改过名的、或作为 ``mode=run`` 输入的既有工作簿不会命中，因此
+        不会被删。只在本次工作簿已成功生成后调用；删除失败（例如工作簿仍被
+        Excel 占用）只报告，不影响本次链。返回 ``(removed, failures)``。
+        """
+        from pathlib import Path as _Path
+
+        pattern = re.compile(r"^(?P<name>.+)_全链_(?P<stamp>\d{8}_\d{6})\.xlsx$", re.IGNORECASE)
+        current = _Path(str(xlsx_path or ""))
+        match = pattern.match(current.name)
+        if not match:
+            return [], []
+        prefix = match.group("name")
+
+        dirs = [current.parent]
+        for raw in extra_dirs:
+            directory = _Path(str(raw or "").strip()) if str(raw or "").strip() else None
+            if directory is not None and directory not in dirs:
+                dirs.append(directory)
+
+        removed, failures = [], []
+        for directory in dirs:
+            try:
+                entries = list(directory.iterdir())
+            except OSError:
+                continue
+            for item in entries:
+                try:
+                    if not item.is_file() or item.resolve() == current.resolve():
+                        continue
+                except OSError:
+                    continue
+                item_match = pattern.match(item.name)
+                if not item_match or item_match.group("name") != prefix:
+                    continue
+                try:
+                    item.unlink()
+                    removed.append(str(item))
+                except OSError as exc:
+                    failures.append("{}: {}".format(item, exc))
+        return removed, failures
+
+    @classmethod
     def _excel_chain_default_vault(cls, out_dir):
         """默认副本 vault：落在产物目录下的 vault/ 子目录。
 
@@ -20931,6 +20977,19 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                 return 2, ""
             log("[OK] 工作簿已生成：{}（{} 个环节）".format(
                 result.workbook_path, len(result.rows)), "success")
+            # 只在本次工作簿已落盘后清理同名项目的旧自动工作簿：失败重跑不会
+            # 在项目里越积越多；本次文件与用户自选/改名的工作簿永不被删。
+            try:
+                removed, prune_failures = self._prune_old_chain_workbooks(
+                    result.workbook_path,
+                    extra_dirs=(params.get("deliver_dir"),),
+                )
+                for path in removed:
+                    log("[INFO] 已清理旧工作簿：{}".format(os.path.basename(path)), "system")
+                for failure in prune_failures:
+                    log("[WARN] 旧工作簿清理失败（可能仍被 Excel 占用）：{}".format(failure), "warning")
+            except Exception as exc:  # noqa: BLE001 —— 清理失败不影响本次链
+                log("[WARN] 旧工作簿清理异常：{}".format(exc), "warning")
             # 元素配置是「默认要建」的业务项：把本次真实行数说清楚，缺页时给出
             # 唯一原因，避免下次又靠猜（内网 2026-11-30：第 9 步被 skip）。
             config_rows = list((result.rows or {}).get("config") or [])
