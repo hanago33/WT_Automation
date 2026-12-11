@@ -10494,6 +10494,7 @@ class LauncherApp:
             return
         if getattr(self, "_wizard_running", False) or getattr(self, "_wizard_preparing", False):
             return
+        self._wizard_cancel_s4_watch()
 
         def _fire():
             self._wizard_db_check_after_id = None
@@ -11138,6 +11139,7 @@ class LauncherApp:
         label = "项目构建"
         if getattr(self, "_wizard_running", False) or getattr(self, "_wizard_preparing", False):
             return
+        self._wizard_cancel_s4_watch()
         if hasattr(self, "wizard_fail_reason_card"):
             try:
                 self.wizard_fail_reason_card.pack_forget()
@@ -12137,6 +12139,7 @@ class LauncherApp:
             self._wizard_pack_result_frame()
             self._append_log("项目构建完成：{}".format(text.splitlines()[0] if text else ""), tag=tag)
             self._datalayer_dlg("showinfo", "项目构建", text)
+            self._wizard_watch_s4_pipeline(report)
         else:
             self._wizard_set_status("项目构建没有完成。", "danger")
             self.wizard_result_frame.config(
@@ -12191,6 +12194,183 @@ class LauncherApp:
             self._wizard_pack_result_frame()
             self._append_log("项目构建失败：{}".format(self._wizard_last_error or text), tag="error")
             self._datalayer_dlg("showerror", "项目构建", text)
+
+    def _wizard_cancel_s4_watch(self):
+        """取消挂起的综合4后台产物流水线轮询并递增运行代号。"""
+        self._wizard_s4_watch_token = int(getattr(self, "_wizard_s4_watch_token", 0) or 0) + 1
+        after_id = getattr(self, "_wizard_s4_watch_after_id", None)
+        self._wizard_s4_watch_after_id = None
+        if after_id is not None:
+            root = getattr(self, "root", None)
+            if root is not None:
+                try:
+                    root.after_cancel(after_id)
+                except Exception:  # noqa: BLE001
+                    pass
+
+    @staticmethod
+    def _s4_pid_alive(pid):
+        try:
+            pid_int = int(pid)
+        except (TypeError, ValueError):
+            return False
+        if pid_int <= 0:
+            return False
+        if os.name == "nt":
+            try:
+                import ctypes
+                kernel32 = ctypes.windll.kernel32
+                handle = kernel32.OpenProcess(0x1000, False, pid_int)
+                if not handle:
+                    return ctypes.GetLastError() == 5
+                try:
+                    exit_code = ctypes.c_ulong(0)
+                    if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                        return int(exit_code.value) == 259
+                    return False
+                finally:
+                    kernel32.CloseHandle(handle)
+            except Exception:  # noqa: BLE001
+                return False
+        try:
+            os.kill(pid_int, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+        return True
+
+    def _wizard_watch_s4_pipeline(self, report):
+        """链成功收尾后每 15 秒非阻塞轮询综合4后台产物 receipt，直到终态/异常/超时。"""
+        self._wizard_cancel_s4_watch()
+        if not isinstance(report, dict):
+            return
+        s4 = (report.get("compute") or {}).get("s4Surfer") or {}
+        if not isinstance(s4, dict) or not s4:
+            return
+        receipt_path = str(s4.get("receipt") or "").strip()
+        if not receipt_path:
+            return
+        root = getattr(self, "root", None)
+        if root is None:
+            return
+        try:
+            if hasattr(root, "winfo_exists") and not root.winfo_exists():
+                return
+        except Exception:  # noqa: BLE001
+            return
+
+        token = int(getattr(self, "_wizard_s4_watch_token", 0) or 0)
+        pid = s4.get("pid")
+        log_path = str(s4.get("log") or "").strip()
+        try:
+            wait_timeout_min = float(s4.get("waitTimeoutMin") or 240.0)
+        except (TypeError, ValueError):
+            wait_timeout_min = 240.0
+        deadline_mono = time.monotonic() + max(0.0, wait_timeout_min + 30.0) * 60.0
+        state = {"dead_misses": 0, "stopped": False}
+
+        def _poll():
+            self._wizard_s4_watch_after_id = None
+            if int(getattr(self, "_wizard_s4_watch_token", 0) or 0) != token:
+                state["stopped"] = True
+                return
+            cur_root = getattr(self, "root", None)
+            if cur_root is None:
+                state["stopped"] = True
+                return
+            try:
+                if hasattr(cur_root, "winfo_exists") and not cur_root.winfo_exists():
+                    state["stopped"] = True
+                    return
+            except Exception:  # noqa: BLE001
+                state["stopped"] = True
+                return
+
+            data = None
+            if os.path.isfile(receipt_path):
+                try:
+                    with open(receipt_path, "r", encoding="utf-8") as fh:
+                        parsed = json.load(fh)
+                    if isinstance(parsed, dict):
+                        data = parsed
+                except (OSError, ValueError):
+                    data = None
+
+            status = str((data or {}).get("status") or "").strip().lower()
+            if status == "done":
+                state["stopped"] = True
+                dat_raw = str((data or {}).get("dat") or s4.get("datName") or "").strip()
+                png_raw = str((data or {}).get("png") or s4.get("pngName") or "").strip()
+                dat_disp = os.path.basename(dat_raw) or dat_raw
+                png_disp = os.path.basename(png_raw) or png_raw
+                self._append_log(
+                    "[OK] 综合4 云图已生成：{}；{}".format(dat_disp, png_disp),
+                    tag="success",
+                )
+                self._wizard_set_status("综合4 云图已生成（可打开查看器）", "success")
+                result_var = getattr(self, "wizard_result_var", None)
+                if result_var is not None:
+                    try:
+                        cur_text = str(result_var.get() or "")
+                        extra = "· 综合4 云图已生成：{}；{}（可用「🌤️ 云图查看/编辑」打开）".format(
+                            dat_disp, png_disp)
+                        result_var.set((cur_text + "\n" + extra).lstrip("\n"))
+                    except Exception:  # noqa: BLE001
+                        pass
+                return
+
+            if status == "failed":
+                state["stopped"] = True
+                err_msg = str((data or {}).get("error") or "未知错误").strip()
+                self._append_log(
+                    "[WARN] 综合4 云图生成失败：{}".format(err_msg),
+                    tag="warning",
+                )
+                self._wizard_set_status("综合4 云图生成失败（详见运行日志）", "warning")
+                return
+
+            if time.monotonic() >= deadline_mono:
+                state["stopped"] = True
+                self._append_log(
+                    "[WARN] 综合4 云图后台导出等待超时（已超过 {:.0f}+30 分钟），停止轮询（日志：{}）".format(
+                        wait_timeout_min, log_path or receipt_path),
+                    tag="warning",
+                )
+                self._wizard_set_status("综合4 云图后台导出超时（详见运行日志）", "warning")
+                return
+
+            if pid and not self._s4_pid_alive(pid):
+                state["dead_misses"] += 1
+                if state["dead_misses"] >= 2:
+                    state["stopped"] = True
+                    self._append_log(
+                        "[WARN] 综合4 云图后台进程（pid {}）已结束但未写入终态回执，停止轮询（日志：{}）".format(
+                            pid, log_path or receipt_path),
+                        tag="warning",
+                    )
+                    self._wizard_set_status("综合4 云图后台进程异常结束（详见运行日志）", "warning")
+                    return
+            else:
+                state["dead_misses"] = 0
+
+            try:
+                aid = cur_root.after(15000, _poll)
+                if (not state["stopped"]
+                        and int(getattr(self, "_wizard_s4_watch_token", 0) or 0) == token):
+                    self._wizard_s4_watch_after_id = aid
+            except Exception:  # noqa: BLE001
+                self._wizard_s4_watch_after_id = None
+
+        try:
+            aid = root.after(15000, _poll)
+            if (not state["stopped"]
+                    and int(getattr(self, "_wizard_s4_watch_token", 0) or 0) == token):
+                self._wizard_s4_watch_after_id = aid
+        except Exception:  # noqa: BLE001
+            self._wizard_s4_watch_after_id = None
 
     @staticmethod
     def _wizard_vault_choice_possible(report):
@@ -12925,6 +13105,28 @@ class LauncherApp:
                     else:
                         details.append("· 综合分析：{} 个 —— 还没有提交计算".format(
                             ok_rows["synthesis"]))
+                s4_surfer = ((report or {}).get("compute") or {}).get("s4Surfer") or {}
+                s4_fail_warn = next(
+                    (str(w) for w in ((report or {}).get("warnings") or [])
+                     if "综合4 云图" in str(w) and (
+                         "未能启动" in str(w) or "未启动" in str(w))),
+                    "",
+                )
+                if s4_fail_warn:
+                    details.append(
+                        "· 综合4 云图：后台导出未能启动（{}）。"
+                        "可稍后用「🌤️ 云图查看/编辑」手动打开 .dat，或重跑链。".format(
+                            s4_fail_warn))
+                elif isinstance(s4_surfer, dict) and s4_surfer:
+                    s4_pid = s4_surfer.get("pid") or "?"
+                    s4_dat = str(s4_surfer.get("datName") or "").strip() or "Surfer .dat"
+                    s4_png = str(s4_surfer.get("pngName") or "").strip() or "云图 .png"
+                    s4_dir = str(s4_surfer.get("outputDir") or "").strip() or "交付目录"
+                    details.append(
+                        "· 综合4 云图：仍在计算或后台导出中（pid {}）。本链已成功，"
+                        "不需要等它；完成后自动生成 {} 与 {}（{}），"
+                        "届时可用「🌤️ 云图查看/编辑」打开。".format(
+                            s4_pid, s4_dat, s4_png, s4_dir))
                 if details:
                     lines.append("主要产物：")
                     lines.extend(details)
@@ -20839,6 +21041,19 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                 log("[INFO] 目标库 {} 由连接配置声明为主库；本次运行临时并入 "
                     "MUP_PROD_DBS（写者门禁口径），结束后恢复。".format(params["db"]),
                     "system")
+            s4_output_dir = str(params.get("deliver_dir") or "").strip()
+            if not s4_output_dir:
+                work_dir_val = str(params.get("work_dir") or "").strip()
+                if work_dir_val:
+                    s4_output_dir = os.path.join(work_dir_val, "04-WT输出")
+                elif params.get("out_dir"):
+                    derived_dir = self._excel_chain_deliver_dir_from_internal(
+                        str(params.get("out_dir") or ""))
+                    if derived_dir and derived_dir != str(params.get("out_dir") or "").rstrip("\\/"):
+                        s4_output_dir = derived_dir
+                    else:
+                        s4_output_dir = os.path.join(
+                            str(_Path(params["out_dir"]).parent), "04-WT输出")
             try:
                 report = mup_excel_build.run_chain(
                     xlsx, params["db"], bool(params.get("apply")), out_dir,
@@ -20875,7 +21090,11 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                     # 内网排障能直接拿它去 HPC 侧核对。
                     on_compute=self._wizard_on_compute_log(log),
                     # P0-3：用户停止探针（步边界 + 发送等待轮询生效）。
-                    cancel_check=cancel_check)
+                    cancel_check=cancel_check,
+                    s4_surfer=True,
+                    s4_output_dir=s4_output_dir or None,
+                    s4_project_dir=str(params.get("work_dir") or ""),
+                    s4_cloudmap_field="Vmoy")
             except mup_excel_build.BuildError as exc:
                 log("[FAIL] 输入/校验失败：{}".format(exc), "error")
                 self._excel_chain_last_report = {}
@@ -30601,6 +30820,11 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         os.startfile(LOG_ARCHIVE_DIR)
 
     def _on_close(self):
+        # 取消综合4后台产物看守轮询，避免窗口销毁后再调度
+        try:
+            self._wizard_cancel_s4_watch()
+        except Exception:
+            pass
         # 先取消挂起的去抖保存并立即 flush，避免退出时丢最后一次设置改动
         pending = getattr(self, "_state_save_after_id", None)
         if pending is not None:

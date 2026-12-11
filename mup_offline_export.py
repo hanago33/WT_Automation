@@ -59,6 +59,7 @@ __all__ = [
     "db_reader_case_query",
     "resolve_case_prefix",
     "list_vault_cases",
+    "discover_wrm_for_case",
     "run_flow",
     "export_case",
     "main",
@@ -601,6 +602,28 @@ def export_case(
         warnings=warnings,
         skipped_products=products_for_output_roles(skipped),
         surfer_cloudmap=surfer_cloudmap_info,
+    )
+
+
+def discover_wrm_for_case(
+    *,
+    case: str | None,
+    synthesis: int,
+    vault: str | Path | None = None,
+    source_wrp: str | Path | None = None,
+) -> Path | None:
+    """公开包装：按 Case/综合号在 .wrp 同目录或 Vault SYNTHESIS_FILES 发现 .wrm。"""
+    if source_wrp is not None:
+        wrp_arg = Path(source_wrp)
+    elif vault:
+        wrp_arg = Path(vault) / "SYNTHESIS_FILES" / "_placeholder.wrp"
+    else:
+        wrp_arg = Path("_placeholder.wrp")
+    return _discover_wrm_for_case(
+        source_wrp=wrp_arg,
+        case=case,
+        synthesis=int(synthesis),
+        vault=vault,
     )
 
 

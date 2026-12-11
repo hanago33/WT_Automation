@@ -7878,6 +7878,19 @@ def _first_failed_check(receipt):
     return ""
 
 
+def _resolve_mapping_targets(all_ids: list[str], meta: dict) -> tuple[list[str], list[str], dict[str, str]]:
+    """按综合名后缀 ``-Mapping`` 识别 Mapping 综合（返回 unnamed, mapping_ids, {sid: name}）。"""
+    def _name_of(sid: str) -> str:
+        return str((meta.get(sid) or {}).get("name") or "").strip()
+
+    unnamed = [sid for sid in all_ids if not _name_of(sid)]
+    mapping_ids = [
+        sid for sid in all_ids if _name_of(sid).lower().endswith("-mapping")
+    ]
+    mapping_meta = {sid: _name_of(sid) for sid in mapping_ids}
+    return unnamed, mapping_ids, mapping_meta
+
+
 def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
               vault_root: Optional[str] = None, mup_dir: Optional[str] = None,
               query_rows: Optional[Callable] = None,
@@ -7909,7 +7922,11 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
               on_step_start: Optional[Callable] = None,
               on_step: Optional[Callable] = None,
               on_compute: Optional[Callable] = None,
-              cancel_check: Optional[Callable[[], bool]] = None) -> dict:
+              cancel_check: Optional[Callable[[], bool]] = None,
+              s4_surfer: bool = False,
+              s4_output_dir: Optional[str] = None,
+              s4_project_dir: Optional[str] = None,
+              s4_cloudmap_field: str = "Vmoy") -> dict:
     """主编排：校验 → 全链预检 → 按序调接口 → 探针闸 → manifest。
 
     allow_prod（`--danger-write-prod`）：显式允许目标库是生产库 MUPLocalDb。缺省
@@ -8724,6 +8741,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                 "synthesisAnalysisIds": list(compute_state.get("wra_analysis") or []),
                 "jobs": dict(compute_state.get("jobs") or {}),
                 "mappingSend": dict(compute_state.get("mapping_send") or {}),
+                "s4Surfer": dict(compute_state.get("s4_surfer") or {}),
                 "enabled": dict(compute_state.get("features") or {}),
                 # 失败重发策略（2026-12-08）：审计要能看出本轮兜底开没开、等多久。
                 "retry": {"max": int(send_retry_max or 0),
@@ -8760,6 +8778,10 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
         "wra_ids": [],
         "wra_meta": {},
         "mapping_send": {},
+        "mapping_ids": [],
+        "mapping_meta": {},
+        "mapping_resolved": False,
+        "s4_surfer": {},
         # 综合名称 → 本链实际综合号（写者新建=plan.synthesis_number，skip=回执
         # synthesis_number）。导出步据此把导出行从工作簿里的 1/2/3 绑到真实号：
         # Case 已有综合时，写者从 max+1 起编号，写死 1–3 会导出旧综合的 .wrp。
@@ -9426,25 +9448,35 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                     # <synthesis_name>-Mapping）。分不清就退回整批等待——不拿
                     # 综合号猜，也不把 1–3 误当 Mapping。
                     meta = compute_state.get("wra_meta") or {}
+                    unnamed, detected_mapping_ids, detected_meta = _resolve_mapping_targets(
+                        all_ids, meta)
                     mapping_ids: list[str] = []
                     wait_ids = all_ids
                     if skip_mapping_wait:
-                        def _name_of(sid):
-                            return str((meta.get(sid) or {}).get("name") or "").strip()
-                        unnamed = [sid for sid in all_ids if not _name_of(sid)]
-                        mapping_ids = [sid for sid in all_ids
-                                       if _name_of(sid).lower().endswith("-mapping")]
-                        if unnamed or not mapping_ids:
+                        if unnamed or not detected_mapping_ids:
                             warnings.append(
                                 "[发送] 已勾选「跳过等待综合4 Mapping」，但无法按名称"
                                 "区分 Mapping（未命名 {} 个、Mapping 命中 {} 个）：本次"
                                 "退回原有的整批发送/等待；如需分段，请让工作簿的综合名"
-                                "以 -Mapping 结尾".format(len(unnamed), len(mapping_ids)))
+                                "以 -Mapping 结尾".format(
+                                    len(unnamed), len(detected_mapping_ids)))
                             mapping_ids = []
                             wait_ids = all_ids
                         else:
+                            mapping_ids = detected_mapping_ids
                             wait_ids = [sid for sid in all_ids
                                         if sid not in mapping_ids]
+                        compute_state["mapping_ids"] = list(mapping_ids)
+                    else:
+                        compute_state["mapping_ids"] = (
+                            list(detected_mapping_ids)
+                            if (not unnamed and detected_mapping_ids) else []
+                        )
+                    compute_state["mapping_meta"] = {
+                        sid: detected_meta.get(sid, "")
+                        for sid in compute_state["mapping_ids"]
+                    }
+                    compute_state["mapping_resolved"] = True
                     if wait_ids:
                         wait_numbers = [
                             meta[sid]["number"] for sid in wait_ids
@@ -10117,6 +10149,75 @@ extra_env=interface_extra_env,
         warnings.append(
             "[journal] 收口失败：成功产物未封存。不要对本次 manifest 直接执行 "
             "--rollback-manifest（会删除已交付产物）；先人工核对 file_journals")
+    # 综合4（Mapping）后台产物流水线（.dat + 云图 PNG）：只在链成功后拉起独立后台
+    # 进程，不阻塞、不改写链的 ok/退出码/回滚；启动失败只追加 warning。
+    if apply and ok and s4_surfer:
+        if not compute_state.get("mapping_resolved") and compute_state.get("wra_ids"):
+            unnamed_wra, detected_wra, detected_wra_meta = _resolve_mapping_targets(
+                list(compute_state["wra_ids"]), compute_state.get("wra_meta") or {})
+            resolved_map_ids = (
+                list(detected_wra) if (not unnamed_wra and detected_wra) else [])
+            compute_state["mapping_ids"] = resolved_map_ids
+            compute_state["mapping_meta"] = {
+                sid: detected_wra_meta.get(sid, "") for sid in resolved_map_ids}
+            compute_state["mapping_resolved"] = True
+
+        s4_mapping_ids = list(compute_state.get("mapping_ids") or [])
+        prior_wra_dispatched = bool((compute_state.get("prior_dispatch") or {}).get("wra"))
+        if s4_mapping_ids and (send_synthesis or prior_wra_dispatched):
+            s4_out = str(s4_output_dir or "").strip()
+            if not s4_out:
+                warnings.append(
+                    "[综合4 云图] 后台导出未能启动：未指定输出目录 s4_output_dir（不影响本链结果）")
+            else:
+                target_sid = s4_mapping_ids[0]
+                target_info = (compute_state.get("wra_meta") or {}).get(target_sid) or {}
+                syn_num = target_info.get("number")
+                syn_num_int = int(syn_num) if isinstance(syn_num, int) else 4
+                syn_id_val = str(target_info.get("analysis_id") or target_sid or "").strip()
+                proj_dir_val = str(s4_project_dir or "").strip()
+                site_or_name = (
+                    str(default_site or "").strip()
+                    or (Path(proj_dir_val).name if proj_dir_val else "")
+                    or str(target_info.get("name") or "").strip()
+                    or str(compute_state.get("wra_case") or "").strip()
+                )
+                field_val = str(s4_cloudmap_field or "Vmoy").strip() or "Vmoy"
+                server_res = (
+                    any(bool(r.get("server-result"))
+                        for r in (tables.get("export-result") or []))
+                    or str(vault_root or "").strip().lower().startswith("ftp://")
+                )
+                sid_tok = re.sub(r"[^0-9A-Za-z]+", "", target_sid)[:8] or "s4"
+                run_tok = re.sub(r"[^0-9A-Za-z]+", "", run_id or "")[:8] or uuid.uuid4().hex[:8]
+                s4_dir = out_dir_path / mode / "s4-surfer-{}-{}".format(sid_tok, run_tok)
+                s4_log = str(s4_dir / "s4_surfer.log")
+                s4_receipt = str(s4_dir / "receipt.json")
+                try:
+                    import mup_s4_surfer_pipeline
+                    s4_record = mup_s4_surfer_pipeline.spawn(
+                        db=db,
+                        case=compute_state.get("wra_case") or default_site or "",
+                        synthesis=syn_num_int,
+                        synthesis_id=syn_id_val,
+                        name=site_or_name,
+                        output_dir=s4_out,
+                        project_dir=proj_dir_val or None,
+                        vault=vault_root or None,
+                        server_result=server_res,
+                        wait_timeout_min=send_timeout_min,
+                        poll_seconds=send_poll_seconds,
+                        cloudmap_field=field_val,
+                        receipt=s4_receipt,
+                        log=s4_log,
+                    )
+                    # 实际文件名带高度令牌（H<高度>），高度只有读到 .wrm 才知道，
+                    # 这里不猜；完成后的 receipt 会给出真实 dat/png 名。
+                    s4_record["waitTimeoutMin"] = float(send_timeout_min)
+                    compute_state["s4_surfer"] = s4_record
+                except Exception as exc:  # noqa: BLE001 —— 后台失败绝不影响链 ok
+                    warnings.append(
+                        "[综合4 云图] 后台导出未能启动：{}（不影响本链结果）".format(exc))
     final_status = "cancelled" if cancelled else (
         "interrupted" if interrupted else ("completed" if ok else "failed"))
     finished_at = _now_iso()
@@ -10168,6 +10269,7 @@ extra_env=interface_extra_env,
                   "synthesisAnalysisIds": list(compute_state.get("wra_analysis") or []),
                   "jobs": dict(compute_state.get("jobs") or {}),
                   "mappingSend": dict(compute_state.get("mapping_send") or {}),
+                  "s4Surfer": dict(compute_state.get("s4_surfer") or {}),
                   "enabled": dict(compute_state.get("features") or {}),
                   # 失败重发策略（2026-12-08）：报告要能看出本轮兜底开没开、等多久。
                   "retry": {"max": int(send_retry_max or 0),
