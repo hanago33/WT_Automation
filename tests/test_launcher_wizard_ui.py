@@ -1333,6 +1333,188 @@ class WizardPanelHarness(unittest.TestCase):
                 pass
             getattr(dialog, "destroy")()
 
+    def test_extreme_wind_defaults_to_five_times_max_from_tim(self):
+        """极风设置默认五倍风速法，并按测风塔 TIM 评估最大值自动填入。"""
+        import wt_extreme_wind as wew
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        tim_path = os.path.join(tmp, "M1-180m-tim.txt")
+        lines = ["Created 2026/12/14", "",
+                 "Date/Time\tSpeed 180 m Test [m/s]"]
+        for index in range(600):
+            lines.append("2024/01/01 00:00\t{:.2f}".format(3.0 + index * 0.02))
+        with open(tim_path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("\n".join(lines) + "\n")
+
+        summary = self._preview_summary(tmp)
+        summary["masts"] = [{"mastName": "M1"}]
+        summary["mast_data"] = [{"mastName": "M1", "tim": tim_path}]
+        self.app.project_work_dir = tmp
+        self.app.project_params = {}
+        self.app._wizard_project_summary_or_none = MagicMock(
+            return_value=summary)
+        self.app._wizard_open_project_preview()
+        advanced = [button for button in self._preview_buttons()
+                    if "详细设置" in str(button.cget("text"))]
+        self.assertTrue(advanced, "预览⑤必须提供「详细设置」入口")
+        advanced[0].invoke()
+
+        notebooks = []
+
+        def walk(widget):
+            for child in widget.winfo_children():
+                if "Notebook" in child.winfo_class():
+                    notebooks.append(child)
+                walk(child)
+
+        for dialog in [w for w in self.root.winfo_children()
+                       if isinstance(w, tk.Toplevel)]:
+            walk(dialog)
+        settings = [notebook for notebook in notebooks
+                    if notebook.tab(0, "text") == "CFD 设置"][0]
+        extreme_tab = self.root.nametowidget(settings.tabs()[2])
+
+        def descendants(widget):
+            out = []
+            for child in widget.winfo_children():
+                out.append(child)
+                out.extend(descendants(child))
+            return out
+
+        widgets = descendants(extreme_tab)
+        method_combo = [
+            widget for widget in widgets
+            if "Combobox" in widget.winfo_class()
+            and "五倍风速法（按测风数据）" in [
+                str(value) for value in widget.cget("values")]]
+        self.assertEqual(len(method_combo), 1)
+        method_combo = method_combo[0]
+        self.assertEqual(str(method_combo.get()), "五倍风速法（按测风数据）")
+
+        def _row_entry(label_text):
+            for row in widgets:
+                if not isinstance(row, tk.Frame):
+                    continue
+                labels = [child for child in row.winfo_children()
+                          if isinstance(child, tk.Label)]
+                if labels and str(labels[0].cget("text")) == label_text:
+                    found = [child for child in row.winfo_children()
+                             if isinstance(child, tk.Entry)]
+                    if found:
+                        return found[0]
+            return None
+
+        speed_entry = _row_entry("50 年回归风速（m/s）")
+        self.assertIsNotNone(speed_entry)
+        result = wew.evaluate_project([{"mastName": "M1", "tim": tim_path}])
+        expected = wew.method_value(result, "five_times", gust=False)
+        self.assertEqual(str(speed_entry.get()), "{:.1f}".format(expected))
+        self.assertEqual(str(speed_entry.cget("state")), "readonly")
+
+        method_combo.set("一年一遇法（按测风数据）")
+        method_combo.event_generate("<<ComboboxSelected>>")
+        expected_one = wew.method_value(result, "one_year", gust=False)
+        self.assertEqual(str(speed_entry.get()), "{:.1f}".format(expected_one))
+
+        method_combo.set("手动输入")
+        method_combo.event_generate("<<ComboboxSelected>>")
+        self.assertEqual(str(speed_entry.cget("state")), "normal")
+        texts = [str(widget.cget("text")) for widget in widgets
+                 if isinstance(widget, tk.Label)]
+        self.assertTrue(any("取最大值" in text for text in texts), texts)
+
+    def _open_detailed_settings_for_wake(self, tmp, project_params):
+        """打开详细设置并返回综合设置页里「计算尾流」下拉。"""
+        summary = self._preview_summary(tmp)
+        self.app.project_work_dir = tmp
+        self.app.project_params = dict(project_params or {})
+        self.app._wizard_project_summary_or_none = MagicMock(
+            return_value=summary)
+        self.app._wizard_open_project_preview()
+        advanced = [button for button in self._preview_buttons()
+                    if "详细设置" in str(button.cget("text"))]
+        self.assertTrue(advanced, "预览⑤必须提供「详细设置」入口")
+        advanced[0].invoke()
+
+        notebooks = []
+
+        def walk(widget):
+            for child in widget.winfo_children():
+                if "Notebook" in child.winfo_class():
+                    notebooks.append(child)
+                walk(child)
+
+        for dialog in [w for w in self.root.winfo_children()
+                       if isinstance(w, tk.Toplevel)]:
+            walk(dialog)
+        settings = [notebook for notebook in notebooks
+                    if notebook.tab(0, "text") == "CFD 设置"][0]
+        syn_tab = self.root.nametowidget(settings.tabs()[1])
+        combos = []
+
+        def collect(widget):
+            for child in widget.winfo_children():
+                if "Combobox" in child.winfo_class():
+                    combos.append(child)
+                collect(child)
+
+        collect(syn_tab)
+        wake = [combo for combo in combos
+                if "计算尾流：计算" in [str(v) for v in combo.cget("values")]]
+        self.assertEqual(len(wake), 1)
+        return wake[0]
+
+    def test_wake_default_compute_migrates_legacy_saved_false(self):
+        """旧版默认落盘的 false 不再压住新默认：打开即显示「计算」。"""
+        import wt_project_workdir_parser as wp
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        wake = self._open_detailed_settings_for_wake(
+            tmp, {"synthesisComputeWake": "false"})
+        self.assertEqual(str(wake.get()), "计算尾流：计算")
+
+        save = [button for button in self._preview_buttons()
+                if "保存详细设置" in str(button.cget("text"))]
+        self.assertTrue(save)
+        save[0].invoke()
+        params = wp.load_project_params_from_work_dir(tmp)
+        self.assertEqual(params.get("synthesisComputeWake"), "true")
+        self.assertNotIn("synthesisComputeWakeExplicit", params)
+
+    def test_wake_explicit_off_is_respected_and_marked(self):
+        """用户主动选「不计算」：保存 false + 显式标记，再次打开仍是不计算。"""
+        import wt_project_workdir_parser as wp
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        wake = self._open_detailed_settings_for_wake(tmp, {})
+        self.assertEqual(str(wake.get()), "计算尾流：计算")
+        wake.set("计算尾流：不计算")
+        wake.event_generate("<<ComboboxSelected>>")
+
+        save = [button for button in self._preview_buttons()
+                if "保存详细设置" in str(button.cget("text"))]
+        self.assertTrue(save)
+        save[0].invoke()
+        params = wp.load_project_params_from_work_dir(tmp)
+        self.assertEqual(params.get("synthesisComputeWake"), "false")
+        self.assertEqual(params.get("synthesisComputeWakeExplicit"), "1")
+
+        # 带显式标记的 false 再次打开时保持「不计算」。
+        for dialog in [w for w in self.root.winfo_children()
+                       if isinstance(w, tk.Toplevel)]:
+            try:
+                dialog.grab_release()
+            except Exception:  # noqa: BLE001
+                pass
+            getattr(dialog, "destroy")()
+        wake = self._open_detailed_settings_for_wake(
+            tmp, {"synthesisComputeWake": "false",
+                  "synthesisComputeWakeExplicit": "1"})
+        self.assertEqual(str(wake.get()), "计算尾流：不计算")
+
     def test_preview_dialog_is_notebook_with_mixed_type_tab(self):
         """P1-4：预览弹窗=页签式，第二个页签是「混排机型/版本」。"""
         tmp = tempfile.mkdtemp()

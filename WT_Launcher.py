@@ -59,6 +59,7 @@ from wt_flow_editor_utils import normalize_control_window_title
 import wt_task_queue_window
 import wt_queue_selfcheck
 import wt_project_workdir_parser
+import wt_extreme_wind
 import wt_wizard_defaults as wwd
 import wt_mixed_type_ui as wtm
 import mup_environment_plan as mep
@@ -9436,6 +9437,7 @@ class LauncherApp:
                      font=("Microsoft YaHei UI", 8), anchor="w", justify="left",
                      wraplength=wt_dpi.scale(560)).pack(side=tk.LEFT, fill=tk.X, expand=True)
             entries[key] = var
+            return widget
 
         # ── 数值枚举 → 带中文标签的下拉 ──
         # 用户口径：不要在界面上摆 0/1 让操作员自己对照，直接显示业务含义；
@@ -9490,6 +9492,13 @@ class LauncherApp:
             ("", "留空（由 50 年风速自动决定）"), ("0", "不计算（0）"), ("1", "计算（1）")])
         EXTREME_TYPE_CHOICES = _labels("synthesisExtremeWindType", [
             ("0", "平均风速（10 分钟）"), ("1", "阵风（3 秒）")])
+        # 50 年回归风速的取值方式：手动输入，或按测风塔 10 分钟时序评估。
+        # 评估方法口径见 wt_extreme_wind（对标 MicroSitingDecisionAnalyst）。
+        EXTREME_METHOD_CHOICES = _labels("synthesisExtremeWindMethod", [
+            ("manual", "手动输入"),
+            ("five_times", "五倍风速法（按测风数据）"),
+            ("one_year", "一年一遇法（按测风数据）"),
+        ])
         WAKE_LARGE_PARK_CHOICES = _labels("synthesisWakeLargePark", [
             ("", "留空（写者默认：不计算）"),
             ("0", "不计算（0）"),
@@ -9843,22 +9852,43 @@ class LauncherApp:
                "MUP 默认 0；留空 = 写者默认")
         _field(syn_tab, "synthesisSectorStep", "扇区步长（度）", "entry", "22.5",
                "MUP 默认 22.5°（16 扇区）；留空 = 写者默认")
+        # 尾流默认「计算」：写者 seed 默认不计算，但全链验收通常需要尾流结果
+        # （用户 2026-12-10 反馈）；其余三项保持默认不计算。
+        # 旧版默认是不计算，保存详细设置会把当时的默认值一并落盘；这些旧项目的
+        # false 会压住新默认。没有显式标记的 false 视为旧默认，打开时按「计算」
+        # 显示；只有用户主动改过才写 synthesisComputeWakeExplicit 标记并保留 false。
+        _wake_saved = str(current.get("synthesisComputeWake") or "").strip()
+        _wake_explicit = str(
+            current.get("synthesisComputeWakeExplicit") or "").strip()
+        if not _wake_explicit and (
+                _wake_saved.lower() == "false"
+                or _wake_saved == "计算尾流：不计算"):
+            current.pop("synthesisComputeWake", None)
+        wake_widget = None
         for key, label in (
                 ("synthesisComputeProfiles", "计算风廓线"),
                 ("synthesisComputeWake", "计算尾流"),
                 ("synthesisComputeCurtailment", "计算限功率"),
                 ("synthesisComputeTemporal", "时序合成")):
-            # 尾流默认「计算」：写者 seed 默认不计算，但全链验收通常需要尾流结果
-            # （用户 2026-12-10 反馈）；其余三项保持默认不计算。
             if key == "synthesisComputeWake":
                 default_choice = "计算尾流：计算"
                 choice_hint = "默认计算（写者 seed 默认不计算，可按需改为不计算）"
             else:
                 default_choice = "{}：不计算".format(label)
                 choice_hint = "MUP seed 默认不计算；留空 = 写者默认"
-            _field(syn_tab, key, label, "combo",
-                   default_choice, choice_hint,
-                   COMPUTE_CHOICES[key], readonly=True)
+            widget = _field(syn_tab, key, label, "combo",
+                            default_choice, choice_hint,
+                            COMPUTE_CHOICES[key], readonly=True)
+            if key == "synthesisComputeWake":
+                wake_widget = widget
+        # 用户主动选择过「计算尾流」才落显式标记；未动过的旧 false 继续按新默认
+        # 计算，避免旧项目每次打开都被压回不计算。
+        wake_explicit_var = tk.StringVar(value="1" if _wake_explicit else "")
+        entries["synthesisComputeWakeExplicit"] = wake_explicit_var
+        if wake_widget is not None:
+            wake_widget.bind(
+                "<<ComboboxSelected>>",
+                lambda _event=None: wake_explicit_var.set("1"))
         _field(syn_tab, "synthesisComputeIec", "计算 IEC", "combo", "计算（1）",
                "IEC 结果必须计算（导出 IEC 总结的前提）；留空 = 写者默认 1；"
                "只有明确不需要 IEC 时才选「不计算（0）」",
@@ -9905,14 +9935,47 @@ class LauncherApp:
                reference_mast,
                "默认第一座测风塔；留空 = 写者保持 (NULL,0) 形状",
                [""] + mast_names, readonly=True)
-        _field(extreme_tab, "synthesisExtremeWindType", "极风类型", "combo",
-               "平均风速（10 分钟）",
-               "平均风速=10 分钟平均（常用）；阵风=3 秒阵风",
-               EXTREME_TYPE_CHOICES, readonly=True)
-        _field(extreme_tab, "synthesisExtremeWindSpeed", "50 年回归风速（m/s）",
-               "entry", "",
-               "支持小数（如 38.7）；填了会自动把「计算极风」改为计算；"
-               "写者列 ExtremeWind_ReferenceSpeed")
+        extreme_type_widget = _field(
+            extreme_tab, "synthesisExtremeWindType", "极风类型", "combo",
+            "平均风速（10 分钟）",
+            "平均风速=10 分钟平均（常用）；阵风=3 秒阵风",
+            EXTREME_TYPE_CHOICES, readonly=True)
+
+        # 50 年回归风速默认取「五倍风速法」按测风塔时序评估的最大值；无可用
+        # tim 时回退手动输入。评估只读项目文件夹里已解析到的 tim 路径，纯标准库，
+        # 失败不拦详细设置（errors 写进评估依据文案）。
+        try:
+            extreme_eval = wt_extreme_wind.evaluate_project(
+                summary.get("mast_data") or [])
+        except Exception as exc:  # noqa: BLE001 —— 评估失败不拦其它详细设置
+            extreme_eval = {
+                "rows": [], "errors": ["评估异常：{}".format(exc)],
+                "five_times_v50": None, "one_year_v50": None}
+        _extreme_saved_method = str(
+            current.get("synthesisExtremeWindMethod") or "").strip()
+        _extreme_method_value = label_maps["synthesisExtremeWindMethod"].get(
+            _extreme_saved_method, _extreme_saved_method)
+        if _extreme_method_value not in ("manual", "five_times", "one_year"):
+            _extreme_method_value = (
+                "five_times" if extreme_eval.get("five_times_v50") is not None
+                else "manual")
+        _extreme_method_labels = {
+            value: label for label, value in
+            label_maps["synthesisExtremeWindMethod"].items()}
+        _extreme_method_label = _extreme_method_labels[_extreme_method_value]
+
+        extreme_method_widget = _field(
+            extreme_tab, "synthesisExtremeWindMethod", "50 年风速取值方式", "combo",
+            _extreme_method_label,
+            "默认五倍风速法：按各测风塔各测量高度评估取最大值（样本足够时用"
+            "Weibull 解析反解，否则 5×年均）；一年一遇法按年最大风速×1.25；"
+            "无 tim 数据时自动回退手动输入",
+            EXTREME_METHOD_CHOICES, readonly=True)
+        extreme_speed_widget = _field(
+            extreme_tab, "synthesisExtremeWindSpeed", "50 年回归风速（m/s）",
+            "entry", "",
+            "支持小数（如 38.7）；选择评估方法时自动填入且只读；"
+            "填了会自动把「计算极风」改为计算；写者列 ExtremeWind_ReferenceSpeed")
         _field(extreme_tab, "synthesisExtremeWindSpeed100", "100 年回归风速（m/s）",
                "entry", "",
                "支持小数（如 42.3），可留空；写者列 ExtremeWind_ReferenceSpeed100Years")
@@ -9920,6 +9983,45 @@ class LauncherApp:
                "不计算（0）",
                "默认关闭；填了 50 年风速会自动改为计算（仍可在这里显式改回）",
                EXTREME_COMPUTE_CHOICES, readonly=True)
+
+        extreme_detail_label = tk.Label(
+            extreme_tab, text="", bg=theme["bg"], fg=theme["muted"],
+            font=("Microsoft YaHei UI", 8), anchor="w", justify="left",
+            wraplength=wt_dpi.scale(900))
+        extreme_detail_label.pack(fill=tk.X, padx=(wt_dpi.scale(32), 8),
+                                  pady=(2, 6))
+
+        def _extreme_method_key():
+            label = str(entries["synthesisExtremeWindMethod"].get() or "").strip()
+            return label_maps["synthesisExtremeWindMethod"].get(label, label)
+
+        def _extreme_is_gust():
+            label = str(entries["synthesisExtremeWindType"].get() or "").strip()
+            return label_maps["synthesisExtremeWindType"].get(label, label) == "1"
+
+        def _extreme_refresh_detail():
+            extreme_detail_label.configure(
+                text=wt_extreme_wind.format_evaluation(
+                    extreme_eval, _extreme_method_key(), _extreme_is_gust()))
+
+        def _extreme_apply_method(*_args):
+            method = _extreme_method_key()
+            if method == "manual":
+                extreme_speed_widget.configure(state="normal")
+                _extreme_refresh_detail()
+                return
+            value = wt_extreme_wind.method_value(
+                extreme_eval, method, _extreme_is_gust())
+            if value is None:
+                # 评估不到数据：保持手动输入，不伪造默认值。
+                entries["synthesisExtremeWindMethod"].set(
+                    _extreme_method_labels["manual"])
+                extreme_speed_widget.configure(state="normal")
+                _extreme_refresh_detail()
+                return
+            entries["synthesisExtremeWindSpeed"].set("{:.1f}".format(value))
+            extreme_speed_widget.configure(state="readonly")
+            _extreme_refresh_detail()
 
         def _extreme_speed_edited(*_args):
             speed = str(entries["synthesisExtremeWindSpeed"].get() or "").strip()
@@ -9930,6 +10032,9 @@ class LauncherApp:
 
         entries["synthesisExtremeWindSpeed"].trace_add(
             "write", _extreme_speed_edited)
+        extreme_method_widget.bind("<<ComboboxSelected>>", _extreme_apply_method)
+        extreme_type_widget.bind("<<ComboboxSelected>>", _extreme_apply_method)
+        _extreme_apply_method()
 
         actions = tk.Frame(dialog, bg=theme["bg"], padx=16, pady=10)
         actions.pack(fill=tk.X)
