@@ -36,6 +36,7 @@ import sys
 import threading
 import time
 import urllib.parse
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -48,6 +49,20 @@ DEFAULT_WORK_ROOT = str(BASE_DIR / "logs" / "intranet_jobs")
 DEFAULT_LOG = str(BASE_DIR / "logs" / "intranet_server.log")
 MAX_BODY_BYTES = 512 * 1024
 DEFAULT_ARTIFACT_TTL = 24 * 3600
+SIMPLE_RETRY_SECONDS = 30
+
+# 简单联调提交只暴露这几项；正式平台接入仍走 /api/jobs 的完整契约。
+SIMPLE_JOB_FIELDS = frozenset({
+    "taskId",
+    "inputUrl",
+    "inputSha256",
+    "projectName",
+    "siteName",
+    "synthesisName",
+    "projectParams",
+    "runtimeConfig",
+    "idempotencyKey",
+})
 
 
 def _now() -> str:
@@ -168,6 +183,7 @@ class JobManager:
             }
             if spec.idempotency_key:
                 self._idempotency[spec.idempotency_key] = spec.task_id
+            self._write_latest_pointer(spec.task_id)
             self._queue.put(spec.task_id)
             self._log("受理作业 {}（input={}）".format(
                 spec.task_id, job.redact_url(spec.input_url)))
@@ -214,6 +230,68 @@ class JobManager:
                 statuses.append(status)
         statuses.sort(key=lambda item: str(item.get("updatedAt") or ""), reverse=True)
         return statuses[:max(1, min(int(limit or 50), 200))]
+
+    def _write_latest_pointer(self, task_id: str) -> None:
+        """固定结果链接以「最后提交的作业」为准；同秒提交也不能靠时间戳猜。"""
+        try:
+            job.write_json_atomic(
+                self.work_root / "latest_job.json",
+                {"taskId": task_id, "updatedAt": job.now_iso()})
+        except Exception as exc:  # noqa: BLE001 —— 指针失败不阻断提交
+            self._log("写 latest_job.json 失败：{}".format(exc))
+
+    def _new_simple_task_id(self) -> str:
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        while True:
+            candidate = "SIMPLE-{}-{}".format(stamp, secrets.token_hex(2))
+            with self._lock:
+                if candidate not in self._jobs:
+                    return candidate
+
+    def submit_simple(self, payload: dict) -> dict:
+        """简单联调：平台不调 API，操作员只给 inputUrl；taskId 缺省时自动生成。"""
+        data = dict(payload or {})
+        if not str(data.get("taskId") or "").strip():
+            data["taskId"] = self._new_simple_task_id()
+        return self.submit(data)
+
+    def latest_job(self) -> Optional[dict]:
+        """按最后提交指针取最近一次作业；固定结果链接以它为就绪闸门。"""
+        pointer = job.read_json(self.work_root / "latest_job.json", None)
+        if isinstance(pointer, dict):
+            pointer_id = str(pointer.get("taskId") or "").strip()
+            if pointer_id:
+                status = self.get_status(pointer_id)
+                if status:
+                    return status
+        with self._lock:
+            task_ids = list(self._jobs)
+        statuses = []
+        for task_id in task_ids:
+            status = self.get_status(task_id)
+            if status:
+                statuses.append(status)
+        if not statuses:
+            return None
+        statuses.sort(
+            key=lambda item: (
+                str(item.get("createdAt") or ""),
+                str(item.get("updatedAt") or ""),
+                str(item.get("taskId") or ""),
+            ),
+            reverse=True,
+        )
+        return statuses[0]
+
+    def result_zip(self, task_id: str) -> tuple[Optional[Path], dict]:
+        result = self.result_files(task_id)
+        if not result:
+            return None, {}
+        zip_info = result.get("zip") if isinstance(result.get("zip"), dict) else {}
+        name = str(zip_info.get("name") or "").strip()
+        if not name:
+            return None, zip_info
+        return self.artifact_path(task_id, name), zip_info
 
     def cancel(self, task_id: str) -> Optional[dict]:
         entry = self._job_entry(task_id)
@@ -387,11 +465,13 @@ class IntranetServer(ThreadingHTTPServer):
 
     def __init__(self, address, manager: JobManager, auth_token: str,
                  signing_secret: str, public_base_url: str = "",
-                 log_path: str = DEFAULT_LOG, artifact_ttl: int = DEFAULT_ARTIFACT_TTL):
+                 log_path: str = DEFAULT_LOG, artifact_ttl: int = DEFAULT_ARTIFACT_TTL,
+                 simple_key: str = ""):
         super().__init__(address, IntranetHandler)
         self.manager = manager
         self.auth_token = str(auth_token or "")
         self.signing_secret = str(signing_secret or "")
+        self.simple_key = str(simple_key or "")
         self.public_base_url = str(public_base_url or "").rstrip("/")
         self.log_path = str(log_path)
         self.artifact_ttl = max(60, int(artifact_ttl or DEFAULT_ARTIFACT_TTL))
@@ -417,13 +497,19 @@ class IntranetHandler(BaseHTTPRequestHandler):
         pass
 
     # -- 基础响应 -----------------------------------------------------------
-    def _send_json(self, payload: dict, status: int = 200) -> None:
+    def _send_json(self, payload: dict, status: int = 200,
+                   headers: Optional[list[tuple[str, str]]] = None,
+                   head_only: bool = False) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        for name, value in headers or []:
+            self.send_header(str(name), str(value))
         self.end_headers()
+        if head_only:
+            return
         try:
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError):
@@ -500,6 +586,10 @@ class IntranetHandler(BaseHTTPRequestHandler):
         if len(parts) == 5 and parts[:2] == ["api", "jobs"] and parts[3] == "artifacts":
             self._send_artifact(parts[2], parts[4])
             return
+        # 简单联调面：平台只配一个固定 URL，用 key 鉴权，不要求 Bearer。
+        if parts and parts[0] == "simple":
+            self._handle_simple_get(parts)
+            return
         if not self._require_auth():
             return
         if parts[:2] != ["api", "jobs"]:
@@ -536,10 +626,16 @@ class IntranetHandler(BaseHTTPRequestHandler):
         if len(parts) == 5 and parts[:2] == ["api", "jobs"] and parts[3] == "artifacts":
             self._send_artifact(parts[2], parts[4], head_only=True)
             return
+        if parts and parts[0] == "simple":
+            self._handle_simple_head(parts)
+            return
         self._send_error(405, "不支持 HEAD", "method_not_allowed")
 
     def do_POST(self) -> None:  # noqa: N802
         parts = self._parts()
+        if parts == ["simple", "jobs"]:
+            self._submit_simple()
+            return
         if not self._require_auth():
             return
         if parts == ["api", "jobs"]:
@@ -695,6 +791,223 @@ class IntranetHandler(BaseHTTPRequestHandler):
         if path is None:
             self._send_error(404, "产物不存在", "not_found")
             return
+        self._send_path(path, head_only=head_only)
+
+    # -- 简单联调面：固定结果链接 / 单 URL 输入 ------------------------------
+    def _simple_key_text(self) -> str:
+        return str(getattr(self.server, "simple_key", "") or "")
+
+    def _simple_key_ok(self) -> bool:
+        expected = self._simple_key_text()
+        if not expected:
+            return False
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        supplied = str((query.get("key") or [""])[0])
+        return bool(supplied) and secrets.compare_digest(supplied, expected)
+
+    def _require_simple_key(self, head_only: bool = False) -> bool:
+        if self._simple_key_ok():
+            return True
+        disabled = not self._simple_key_text()
+        self._send_json({
+            "ok": False,
+            "ready": False,
+            "code": "simple_disabled" if disabled else "forbidden",
+            "error": ("简单联调模式未启用（启动时未提供 --simple-key）"
+                      if disabled else "联调 key 无效"),
+        }, status=404 if disabled else 403, head_only=head_only)
+        return False
+
+    def _simple_urls(self, task_id: str = "") -> dict:
+        base = self._base_url()
+        key = urllib.parse.quote(self._simple_key_text(), safe="")
+        urls = {
+            "fixedResultUrl": "{}/simple/result.zip?key={}".format(base, key),
+        }
+        if task_id:
+            token = urllib.parse.quote(task_id, safe="")
+            urls["taskResultUrl"] = "{}/simple/{}/deliverables.zip?key={}".format(
+                base, token, key)
+            urls["statusUrl"] = "{}/simple/{}/status?key={}".format(
+                base, token, key)
+        return urls
+
+    def _simple_status_payload(self, status: dict) -> dict:
+        task_id = str(status.get("taskId") or "")
+        payload = {
+            "ok": True,
+            "ready": bool(status.get("status") == job.STATUS_SUCCESS
+                          and status.get("resultReady")),
+            "task": status,
+        }
+        payload.update(self._simple_urls(task_id))
+        return payload
+
+    def _send_simple_not_ready(self, status: Optional[dict],
+                               head_only: bool = False,
+                               message: str = "结果尚未就绪") -> None:
+        current = status or {}
+        task_id = str(current.get("taskId") or "")
+        state = str(current.get("status") or "")
+        headers = [("Retry-After", str(SIMPLE_RETRY_SECONDS))]
+        if task_id:
+            headers.append(("X-WT-Task-Id", task_id))
+        if state:
+            headers.append(("X-WT-Status", state))
+        self._send_json({
+            "ok": False,
+            "ready": False,
+            "taskId": task_id,
+            "status": state,
+            "stage": current.get("stage") or "",
+            "message": current.get("message") or message,
+            "error": current.get("error") or "",
+            "retryAfter": SIMPLE_RETRY_SECONDS,
+        }, status=404, headers=headers, head_only=head_only)
+
+    def _send_simple_zip_for_status(self, status: dict,
+                                    head_only: bool = False) -> None:
+        task_id = str(status.get("taskId") or "")
+        if (str(status.get("status") or "") != job.STATUS_SUCCESS
+                or not status.get("resultReady")):
+            self._send_simple_not_ready(status, head_only=head_only)
+            return
+        path, zip_info = self.server.manager.result_zip(task_id)
+        if path is None:
+            self.server._log("简单下载失败：{} 缺交付 zip".format(task_id))
+            self._send_json({
+                "ok": False,
+                "ready": False,
+                "taskId": task_id,
+                "status": job.STATUS_SUCCESS,
+                "code": "result_missing",
+                "error": "结果已标记完成但交付 zip 缺失",
+            }, status=500,
+                headers=[("X-WT-Task-Id", task_id)],
+                head_only=head_only)
+            return
+        headers = [
+            ("X-WT-Task-Id", task_id),
+            ("X-WT-Status", job.STATUS_SUCCESS),
+            ("X-WT-Completed-At", str(status.get("endedAt") or "")),
+            ("X-WT-Sha256", str(zip_info.get("sha256") or "")),
+        ]
+        self._send_path(
+            path, head_only=head_only, extra_headers=headers,
+            download_name="{}_deliverables.zip".format(task_id))
+
+    def _send_simple_latest_zip(self, head_only: bool = False) -> None:
+        status = self.server.manager.latest_job()
+        if status is None:
+            self._send_simple_not_ready(
+                None, head_only=head_only, message="还没有可下载的作业结果")
+            return
+        self._send_simple_zip_for_status(status, head_only=head_only)
+
+    def _send_simple_task_zip(self, task_id: str,
+                              head_only: bool = False) -> None:
+        status = self.server.manager.get_status(task_id)
+        if status is None:
+            self._send_json({
+                "ok": False, "ready": False, "taskId": task_id,
+                "code": "not_found", "error": "作业不存在",
+            }, status=404, head_only=head_only)
+            return
+        self._send_simple_zip_for_status(status, head_only=head_only)
+
+    def _send_simple_status(self, task_id: str) -> None:
+        status = self.server.manager.get_status(task_id)
+        if status is None:
+            self._send_json({
+                "ok": False, "ready": False, "taskId": task_id,
+                "code": "not_found", "error": "作业不存在",
+            }, status=404)
+            return
+        self._send_json(self._simple_status_payload(status))
+
+    def _send_simple_latest_status(self) -> None:
+        status = self.server.manager.latest_job()
+        if status is None:
+            self._send_json({
+                "ok": False, "ready": False,
+                "code": "no_result", "error": "还没有作业",
+            }, status=404)
+            return
+        self._send_json(self._simple_status_payload(status))
+
+    def _submit_simple(self) -> None:
+        if not self._require_simple_key():
+            return
+        payload, error = self._read_json_body()
+        if error:
+            self._send_error(400, error, "invalid_request")
+            return
+        unknown = sorted(set(payload) - SIMPLE_JOB_FIELDS)
+        if unknown:
+            self._send_error(
+                400, "简单联调作业含未知字段：{}".format("、".join(unknown)),
+                "invalid_job")
+            return
+        try:
+            status = self.server.manager.submit_simple(payload)
+        except job.IntranetJobError as exc:
+            self._send_error(400, str(exc), "invalid_job")
+            return
+        except Exception as exc:  # noqa: BLE001
+            self.server._log("简单联调提交异常：{}".format(exc))
+            self._send_error(500, "提交作业失败", "internal_error")
+            return
+        task_id = str(status.get("taskId") or "")
+        response = {
+            "ok": True,
+            "taskId": task_id,
+            "status": status.get("status"),
+            "stage": status.get("stage"),
+        }
+        response.update(self._simple_urls(task_id))
+        if status.get("idempotentReplay"):
+            response["idempotentReplay"] = True
+        self._send_json(response, status=202)
+
+    def _handle_simple_get(self, parts: list[str]) -> None:
+        if not self._require_simple_key():
+            return
+        if parts == ["simple", "result.zip"] \
+                or parts == ["simple", "latest", "deliverables.zip"]:
+            self._send_simple_latest_zip()
+            return
+        if parts == ["simple", "status"] \
+                or parts == ["simple", "latest", "status"]:
+            self._send_simple_latest_status()
+            return
+        if len(parts) == 3 and parts[0] == "simple":
+            task_id = parts[1]
+            if parts[2] == "deliverables.zip":
+                self._send_simple_task_zip(task_id)
+                return
+            if parts[2] == "status":
+                self._send_simple_status(task_id)
+                return
+        self._send_error(404, "接口不存在", "not_found")
+
+    def _handle_simple_head(self, parts: list[str]) -> None:
+        if not self._require_simple_key(head_only=True):
+            return
+        if parts == ["simple", "result.zip"] \
+                or parts == ["simple", "latest", "deliverables.zip"]:
+            self._send_simple_latest_zip(head_only=True)
+            return
+        if len(parts) == 3 and parts[0] == "simple" \
+                and parts[2] == "deliverables.zip":
+            self._send_simple_task_zip(parts[1], head_only=True)
+            return
+        self._send_json({
+            "ok": False, "code": "method_not_allowed", "error": "不支持 HEAD",
+        }, status=405, head_only=True)
+
+    def _send_path(self, path: Path, head_only: bool = False,
+                   extra_headers: Optional[list[tuple[str, str]]] = None,
+                   download_name: str = "") -> None:
         try:
             size = path.stat().st_size
         except OSError:
@@ -722,17 +1035,20 @@ class IntranetHandler(BaseHTTPRequestHandler):
             partial = True
 
         length = end - start + 1
+        filename = str(download_name or path.name).replace('"', "")
         self.send_response(206 if partial else 200)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(length))
         self.send_header("Accept-Ranges", "bytes")
         self.send_header(
             "Content-Disposition",
-            'attachment; filename="{}"'.format(path.name.replace('"', "")))
+            'attachment; filename="{}"'.format(filename))
         self.send_header("Cache-Control", "no-store")
         if partial:
             self.send_header(
                 "Content-Range", "bytes {}-{}/{}".format(start, end, size))
+        for name, value in extra_headers or []:
+            self.send_header(str(name), str(value))
         self.end_headers()
         if head_only:
             return
@@ -811,6 +1127,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--signing-secret",
                         default=os.environ.get("WT_INTRANET_SIGNING_SECRET", ""),
                         help="下载签名密钥（默认取 WT_INTRANET_SIGNING_SECRET）")
+    parser.add_argument("--simple-key",
+                        default=os.environ.get("WT_INTRANET_SIMPLE_KEY", ""),
+                        help="简单联调固定下载 key（默认取 WT_INTRANET_SIMPLE_KEY）；"
+                             "留空则关闭 /simple 接口")
     parser.add_argument("--public-base-url", default="",
                         help="平台可达的服务基址，如 http://10.102.96.20:8770；"
                              "留空则按请求 Host 推导")
@@ -833,7 +1153,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     server = IntranetServer(
         (args.host, args.port), manager, token, secret,
         public_base_url=args.public_base_url, log_path=args.log,
-        artifact_ttl=args.artifact_ttl)
+        artifact_ttl=args.artifact_ttl, simple_key=args.simple_key)
     host, port = server.server_address[:2]
     print("[OK] WT 内网作业服务已启动：http://{}:{}".format(host, port))
     print("     作业根目录：{}".format(manager.work_root))
@@ -842,6 +1162,17 @@ def main(argv: Optional[list[str]] = None) -> int:
         config.get("send_cfd"), config.get("send_synthesis")))
     print("     控制面：Authorization: Bearer <token>")
     print("     下载面：签名 URL（artifact ttl {}s）".format(args.artifact_ttl))
+    simple_key = str(args.simple_key or "").strip()
+    if simple_key:
+        base = str(args.public_base_url or "").rstrip("/")
+        if not base:
+            base = "http://<执行机IP>:{}".format(port)
+        print("     简单联调：已启用")
+        print("       固定结果链接：{}/simple/result.zip?key={}".format(
+            base, urllib.parse.quote(simple_key, safe="")))
+        print("       提交接口：POST /simple/jobs?key=<key>")
+    else:
+        print("     简单联调：未启用（加 --simple-key 或 WT_INTRANET_SIMPLE_KEY）")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

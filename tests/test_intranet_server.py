@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import threading
 import time
@@ -16,6 +17,7 @@ import pytest
 
 import wt_intranet_job as job
 import wt_intranet_server as server_mod
+import wt_intranet_simple as simple_mod
 
 
 def _sha(data: bytes) -> str:
@@ -102,7 +104,8 @@ def service(tmp_path):
         log_path=str(tmp_path / "server.log"))
     httpd = server_mod.IntranetServer(
         ("127.0.0.1", 0), manager, "tok", "sign-secret",
-        public_base_url="", log_path=str(tmp_path / "server.log"))
+        public_base_url="", log_path=str(tmp_path / "server.log"),
+        simple_key="simple-key")
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     base = "http://127.0.0.1:{}".format(httpd.server_address[1])
@@ -214,3 +217,173 @@ def test_result_not_ready_before_success(service, tmp_path):
         result = json.load(response)
     assert result["ready"] is False
     assert result["status"] != job.STATUS_SUCCESS
+
+def _simple_get(url: str):
+    return urllib.request.urlopen(url, timeout=10)
+
+
+def _simple_post(url: str, payload: dict):
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    request = urllib.request.Request(
+        url, data=data, headers={"Content-Type": "application/json"},
+        method="POST")
+    return urllib.request.urlopen(request, timeout=10)
+
+
+def _simple_status(base: str, task_id: str) -> dict:
+    with _simple_get(
+            base + "/simple/{}/status?key=simple-key".format(task_id)) as response:
+        return json.load(response)
+
+
+def _wait_simple(base: str, task_id: str, timeout: float = 10.0) -> dict:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        data = _simple_status(base, task_id)
+        task = data.get("task") or {}
+        if task.get("status") in job.TERMINAL_STATUSES:
+            return data
+        time.sleep(0.02)
+    raise AssertionError("简单联调作业未在 {} 秒内结束".format(timeout))
+
+
+def test_simple_fixed_link_404_until_success(service, tmp_path):
+    base, _ = service
+    fixed = base + "/simple/result.zip?key=simple-key"
+    with pytest.raises(urllib.error.HTTPError) as excinfo:
+        _simple_get(fixed)
+    assert excinfo.value.code == 404
+
+    input_zip = _make_zip(tmp_path / "input.zip")
+    payload = {
+        "inputUrl": input_zip.as_uri(),
+        "inputSha256": _sha(input_zip.read_bytes()),
+        "projectName": "简单联调",
+    }
+    with _simple_post(base + "/simple/jobs?key=simple-key", payload) as response:
+        assert response.status == 202
+        submitted = json.load(response)
+    task_id = submitted["taskId"]
+    assert task_id.startswith("SIMPLE-")
+    assert submitted["fixedResultUrl"] == fixed
+    assert task_id in submitted["taskResultUrl"]
+
+    data = _wait_simple(base, task_id)
+    assert data["ready"] is True
+    assert data["task"]["resultReady"] is True
+
+    with _simple_get(fixed) as response:
+        assert response.status == 200
+        assert response.headers["X-WT-Task-Id"] == task_id
+        assert response.headers["X-WT-Status"] == "success"
+        body = response.read()
+    with zipfile.ZipFile(io.BytesIO(body)) as archive:
+        names = set(archive.namelist())
+        assert "delivery_manifest.json" in names
+        assert "synthesis1_summary.xlsx" in names
+        assert len([name for name in names if name.endswith(".xlsx")]) == 4
+        assert len([name for name in names if name.endswith(".txt")]) == 2
+
+    head = urllib.request.Request(fixed, method="HEAD")
+    with _simple_get(head) as response:
+        assert response.status == 200
+        assert int(response.headers["Content-Length"]) == len(body)
+
+
+def test_simple_requires_key(service):
+    base, _ = service
+    with pytest.raises(urllib.error.HTTPError) as excinfo:
+        _simple_get(base + "/simple/result.zip?key=wrong")
+    assert excinfo.value.code == 403
+    with pytest.raises(urllib.error.HTTPError) as excinfo:
+        _simple_post(base + "/simple/jobs?key=wrong", {"inputUrl": "https://x/y.zip"})
+    assert excinfo.value.code == 403
+
+
+def test_simple_disabled_without_key(tmp_path):
+    manager = server_mod.JobManager(
+        tmp_path / "jobs", {"db": "MUPDB"}, runner=_fake_runner,
+        log_path=str(tmp_path / "server.log"))
+    httpd = server_mod.IntranetServer(
+        ("127.0.0.1", 0), manager, "tok", "sign-secret",
+        public_base_url="", log_path=str(tmp_path / "server.log"))
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    base = "http://127.0.0.1:{}".format(httpd.server_address[1])
+    try:
+        with pytest.raises(urllib.error.HTTPError) as excinfo:
+            _simple_get(base + "/simple/result.zip?key=anything")
+        assert excinfo.value.code == 404
+        payload = json.loads(excinfo.value.read().decode("utf-8"))
+        assert payload["code"] == "simple_disabled"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        manager.close()
+        thread.join(timeout=3)
+
+
+def test_simple_fixed_link_gates_on_newer_job(service, tmp_path):
+    base, manager = service
+    input_zip = _make_zip(tmp_path / "input.zip")
+    payload = {"inputUrl": input_zip.as_uri(), "projectName": "简单联调门"}
+    with _simple_post(base + "/simple/jobs?key=simple-key", payload) as response:
+        first = json.load(response)
+    _wait_simple(base, first["taskId"])
+
+    gate = threading.Event()
+
+    def gated_runner(spec, paths, config, status_cb, cancel_event):
+        gate.wait(5)
+        _fake_runner(spec, paths, config, status_cb, cancel_event)
+
+    manager.runner = gated_runner
+    fixed = base + "/simple/result.zip?key=simple-key"
+    try:
+        with _simple_post(base + "/simple/jobs?key=simple-key", payload) as response:
+            second = json.load(response)
+        assert second["taskId"] != first["taskId"]
+
+        deadline = time.time() + 10
+        state = ""
+        while time.time() < deadline:
+            state = (_simple_status(base, second["taskId"]).get("task") or {}).get(
+                "status") or ""
+            if state == job.STATUS_RUNNING:
+                break
+            time.sleep(0.02)
+        assert state == job.STATUS_RUNNING
+
+        with pytest.raises(urllib.error.HTTPError) as excinfo:
+            _simple_get(fixed)
+        assert excinfo.value.code == 404
+        assert excinfo.value.headers.get("X-WT-Status") in (
+            job.STATUS_PENDING, job.STATUS_RUNNING)
+
+        # 新作业未完成时，上一作业的专项链接仍可取（追溯用）。
+        with _simple_get(
+                base + "/simple/{}/deliverables.zip?key=simple-key".format(
+                    first["taskId"])) as response:
+            assert response.status == 200
+    finally:
+        gate.set()
+
+    _wait_simple(base, second["taskId"])
+    with _simple_get(fixed) as response:
+        assert response.status == 200
+        assert response.headers["X-WT-Task-Id"] == second["taskId"]
+
+
+def test_simple_cli_client_uses_fixed_link(service, tmp_path, capsys):
+    base, _ = service
+    input_zip = _make_zip(tmp_path / "input.zip")
+    submitted = simple_mod.submit(
+        base, "simple-key",
+        {"inputUrl": input_zip.as_uri(), "projectName": "CLI联调"})
+    assert submitted["fixedResultUrl"].endswith("/simple/result.zip?key=simple-key")
+    final = simple_mod.wait_for(
+        base, "simple-key", submitted["taskId"], interval=0.02,
+        timeout_min=1.0)
+    assert final["ready"] is True
+    assert final["task"]["status"] == job.STATUS_SUCCESS
+    assert final["fixedResultUrl"] == submitted["fixedResultUrl"]
