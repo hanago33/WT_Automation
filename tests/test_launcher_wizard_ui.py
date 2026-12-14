@@ -1526,6 +1526,45 @@ class WizardPanelHarness(unittest.TestCase):
         self.assertTrue(any("未找到可用的测风塔" in text for text in texts),
                         texts)
 
+    def test_detailed_settings_hints_follow_global_notes_switch(self):
+        """详细设置页的解释小字默认隐藏，开启总开关后才显示。"""
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        _method, _entry, extreme_tab = (
+            self._open_detailed_settings_for_extreme(
+                tmp, {}, [{"mastName": "M1", "tim": ""}]))
+
+        def hint_labels(tab):
+            labels = []
+
+            def walk(widget):
+                for child in widget.winfo_children():
+                    if isinstance(child, tk.Label):
+                        labels.append(child)
+                    walk(child)
+
+            walk(tab)
+            return [label for label in labels
+                    if "支持小数（如 38.7）" in str(label.cget("text"))
+                    or "未找到可用的测风塔" in str(label.cget("text"))]
+
+        hidden = hint_labels(extreme_tab)
+        self.assertTrue(hidden, "详细设置页应创建解释小字控件")
+        for label in hidden:
+            self.assertEqual(str(label.winfo_manager()), "",
+                             str(label.cget("text")))
+
+        self._destroy_preview_toplevels()
+        self.app._ui_notes_visible = True
+        _method, _entry, extreme_tab = (
+            self._open_detailed_settings_for_extreme(
+                tmp, {}, [{"mastName": "M1", "tim": ""}]))
+        shown = hint_labels(extreme_tab)
+        self.assertTrue(shown)
+        for label in shown:
+            self.assertEqual(str(label.winfo_manager()), "pack",
+                             str(label.cget("text")))
+
     def _open_detailed_settings_for_wake(self, tmp, project_params):
         """打开详细设置并返回综合设置页里「计算尾流」下拉。"""
         summary = self._preview_summary(tmp)

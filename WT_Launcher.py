@@ -9406,6 +9406,12 @@ class LauncherApp:
                 pass
             return inner
 
+        def _hint(widget, **pack_kwargs):
+            """解释小字：受顶部「显示详细说明（小字提示）」总开关控制，默认不显示。"""
+            if self._ui_notes_on():
+                widget.pack(**pack_kwargs)
+            return widget
+
         def _field(parent, key, label, kind, default, hint, choices=None,
                    readonly=False):
             row = tk.Frame(parent, bg=theme["bg"])
@@ -9433,9 +9439,10 @@ class LauncherApp:
                                   font=("Microsoft YaHei UI", 9), relief=tk.FLAT,
                                   highlightthickness=1, highlightbackground=theme["border"])
                 widget.pack(side=tk.LEFT, padx=(6, 8), ipady=2)
-            tk.Label(row, text=hint, bg=theme["bg"], fg=theme["muted"],
-                     font=("Microsoft YaHei UI", 8), anchor="w", justify="left",
-                     wraplength=wt_dpi.scale(560)).pack(side=tk.LEFT, fill=tk.X, expand=True)
+            _hint(tk.Label(row, text=hint, bg=theme["bg"], fg=theme["muted"],
+                           font=("Microsoft YaHei UI", 8), anchor="w",
+                           justify="left", wraplength=wt_dpi.scale(560)),
+                  side=tk.LEFT, fill=tk.X, expand=True)
             entries[key] = var
             return widget
 
@@ -9530,9 +9537,9 @@ class LauncherApp:
                                   values=mode_choices, width=22, state="readonly",
                                   font=("Microsoft YaHei UI", 9))
         mode_combo.pack(side=tk.LEFT, padx=(6, 8))
-        tk.Label(wind_row, text="参考塔：{}".format(reference_mast or "未识别"),
-                 bg=theme["bg"], fg=theme["muted"],
-                 font=("Microsoft YaHei UI", 8)).pack(side=tk.LEFT)
+        _hint(tk.Label(wind_row, text="参考塔：{}".format(reference_mast or "未识别"),
+                       bg=theme["bg"], fg=theme["muted"],
+                       font=("Microsoft YaHei UI", 8)), side=tk.LEFT)
 
         step_row = tk.Frame(cfd_tab, bg=theme["bg"])
         step_row.pack(fill=tk.X, pady=2)
@@ -9544,8 +9551,9 @@ class LauncherApp:
                                   font=("Microsoft YaHei UI", 9))
         step_combo.pack(side=tk.LEFT, padx=(6, 8))
         count_var = tk.StringVar()
-        tk.Label(step_row, textvariable=count_var, bg=theme["bg"], fg=theme["muted"],
-                 font=("Microsoft YaHei UI", 8)).pack(side=tk.LEFT)
+        _hint(tk.Label(step_row, textvariable=count_var, bg=theme["bg"],
+                       fg=theme["muted"],
+                       font=("Microsoft YaHei UI", 8)), side=tk.LEFT)
 
         dir_row = tk.Frame(cfd_tab, bg=theme["bg"])
         dir_row.pack(fill=tk.X, pady=2)
@@ -9558,9 +9566,11 @@ class LauncherApp:
                                     highlightthickness=1, highlightbackground=theme["border"])
         directions_entry.pack(side=tk.LEFT, padx=(6, 8), ipady=2)
         wind_hint_var = tk.StringVar()
-        tk.Label(dir_row, textvariable=wind_hint_var, bg=theme["bg"], fg=theme["muted"],
-                 font=("Microsoft YaHei UI", 8), anchor="w", justify="left",
-                 wraplength=wt_dpi.scale(420)).pack(side=tk.LEFT, fill=tk.X, expand=True)
+        _hint(tk.Label(dir_row, textvariable=wind_hint_var, bg=theme["bg"],
+                       fg=theme["muted"], font=("Microsoft YaHei UI", 8),
+                       anchor="w", justify="left",
+                       wraplength=wt_dpi.scale(420)),
+              side=tk.LEFT, fill=tk.X, expand=True)
         entries["cfdDirections"] = directions_var
         wind_setting = {"busy": False}
 
@@ -9723,10 +9733,10 @@ class LauncherApp:
                         "与极风参照测风塔 {}".format(extreme_pick)
                         if extreme_pick and extreme_pick != reference_mast else "",
                         drawing_label))
-            tk.Label(picker, text=hint, bg=theme["bg"], fg=theme["muted"],
-                     font=("Microsoft YaHei UI", 9), anchor="w",
-                     justify="left", wraplength=wt_dpi.scale(720)).pack(
-                         fill=tk.X, padx=14, pady=(10, 4))
+            _hint(tk.Label(picker, text=hint, bg=theme["bg"], fg=theme["muted"],
+                           font=("Microsoft YaHei UI", 9), anchor="w",
+                           justify="left", wraplength=wt_dpi.scale(720)),
+                  fill=tk.X, padx=14, pady=(10, 4))
             panes = tk.Frame(picker, bg=theme["bg"])
             panes.pack(fill=tk.BOTH, expand=True, padx=14, pady=(2, 0))
 
@@ -9827,10 +9837,11 @@ class LauncherApp:
                   pady=2, cursor="hand2", font=("Microsoft YaHei UI", 9),
                   activebackground=theme["secondary_active"]).pack(
                       side=tk.LEFT, padx=(6, 8))
-        tk.Label(element_row, textvariable=element_summary_var, bg=theme["bg"],
-                 fg=theme["muted"], font=("Microsoft YaHei UI", 8), anchor="w",
-                 justify="left", wraplength=wt_dpi.scale(560)).pack(
-                     side=tk.LEFT, fill=tk.X, expand=True)
+        _hint(tk.Label(element_row, textvariable=element_summary_var,
+                       bg=theme["bg"], fg=theme["muted"],
+                       font=("Microsoft YaHei UI", 8), anchor="w",
+                       justify="left", wraplength=wt_dpi.scale(560)),
+              side=tk.LEFT, fill=tk.X, expand=True)
 
         _field(syn_tab, "synthesisWohlerList", "Nomapping Wohler 指数", "entry",
                "1,4,10",
@@ -9994,8 +10005,8 @@ class LauncherApp:
             extreme_tab, text="", bg=theme["bg"], fg=theme["muted"],
             font=("Microsoft YaHei UI", 8), anchor="w", justify="left",
             wraplength=wt_dpi.scale(900))
-        extreme_detail_label.pack(fill=tk.X, padx=(wt_dpi.scale(32), 8),
-                                  pady=(2, 6))
+        _hint(extreme_detail_label, fill=tk.X, padx=(wt_dpi.scale(32), 8),
+              pady=(2, 6))
 
         def _extreme_method_key():
             label = str(entries["synthesisExtremeWindMethod"].get() or "").strip()
