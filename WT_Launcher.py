@@ -9852,22 +9852,43 @@ class LauncherApp:
                "MUP 默认 0；留空 = 写者默认")
         _field(syn_tab, "synthesisSectorStep", "扇区步长（度）", "entry", "22.5",
                "MUP 默认 22.5°（16 扇区）；留空 = 写者默认")
+        # 尾流默认「计算」：写者 seed 默认不计算，但全链验收通常需要尾流结果
+        # （用户 2026-12-10 反馈）；其余三项保持默认不计算。
+        # 旧版默认是不计算，保存详细设置会把当时的默认值一并落盘；这些旧项目的
+        # false 会压住新默认。没有显式标记的 false 视为旧默认，打开时按「计算」
+        # 显示；只有用户主动改过才写 synthesisComputeWakeExplicit 标记并保留 false。
+        _wake_saved = str(current.get("synthesisComputeWake") or "").strip()
+        _wake_explicit = str(
+            current.get("synthesisComputeWakeExplicit") or "").strip()
+        if not _wake_explicit and (
+                _wake_saved.lower() == "false"
+                or _wake_saved == "计算尾流：不计算"):
+            current.pop("synthesisComputeWake", None)
+        wake_widget = None
         for key, label in (
                 ("synthesisComputeProfiles", "计算风廓线"),
                 ("synthesisComputeWake", "计算尾流"),
                 ("synthesisComputeCurtailment", "计算限功率"),
                 ("synthesisComputeTemporal", "时序合成")):
-            # 尾流默认「计算」：写者 seed 默认不计算，但全链验收通常需要尾流结果
-            # （用户 2026-12-10 反馈）；其余三项保持默认不计算。
             if key == "synthesisComputeWake":
                 default_choice = "计算尾流：计算"
                 choice_hint = "默认计算（写者 seed 默认不计算，可按需改为不计算）"
             else:
                 default_choice = "{}：不计算".format(label)
                 choice_hint = "MUP seed 默认不计算；留空 = 写者默认"
-            _field(syn_tab, key, label, "combo",
-                   default_choice, choice_hint,
-                   COMPUTE_CHOICES[key], readonly=True)
+            widget = _field(syn_tab, key, label, "combo",
+                            default_choice, choice_hint,
+                            COMPUTE_CHOICES[key], readonly=True)
+            if key == "synthesisComputeWake":
+                wake_widget = widget
+        # 用户主动选择过「计算尾流」才落显式标记；未动过的旧 false 继续按新默认
+        # 计算，避免旧项目每次打开都被压回不计算。
+        wake_explicit_var = tk.StringVar(value="1" if _wake_explicit else "")
+        entries["synthesisComputeWakeExplicit"] = wake_explicit_var
+        if wake_widget is not None:
+            wake_widget.bind(
+                "<<ComboboxSelected>>",
+                lambda _event=None: wake_explicit_var.set("1"))
         _field(syn_tab, "synthesisComputeIec", "计算 IEC", "combo", "计算（1）",
                "IEC 结果必须计算（导出 IEC 总结的前提）；留空 = 写者默认 1；"
                "只有明确不需要 IEC 时才选「不计算（0）」",
