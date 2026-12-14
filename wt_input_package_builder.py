@@ -656,7 +656,7 @@ def _read_coordinate_xlsx(path):
                     continue
                 name_raw = row[mapping["name"]] if mapping["name"] < len(row) \
                     else None
-                if isinstance(name_raw, float) and name_raw.is_integer():
+                if isinstance(name_raw, float) and float(name_raw).is_integer():
                     name_raw = int(name_raw)
                 name = _cell_text(name_raw)
                 if not name or not _MAST_TOKEN_RE.match(name):
