@@ -144,6 +144,47 @@ class ExtremeWindEvalTests(unittest.TestCase):
         self.assertIn("参考评估", manual_text)
         self.assertIn("五倍风速法", manual_text)
 
+    def test_evaluate_project_finds_tim_under_raw_input_dir(self):
+        """已构建项目 tim 指向空的 03-WT输入：按塔名回到 00-原始输入 兜底。"""
+        work = os.path.join(self._tmp.name, "proj")
+        raw = os.path.join(work, "00-原始输入", "CS1801")
+        os.makedirs(raw)
+        tim_path = os.path.join(raw, "CS1801-180m-tim.txt")
+        _write_tim(tim_path, _ramp_rows(400))
+        result = wew.evaluate_project(
+            [{"mastName": "CS1801", "tim": ""}], work)
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(result["mast_count"], 1)
+        self.assertIsNotNone(result["five_times_v50"])
+        self.assertIsNotNone(result["one_year_v50"])
+
+    def test_evaluate_project_falls_back_when_tim_unparseable(self):
+        """tim 指向 03-WT输入 里不存在的文件：兜底扫描仍能评估。"""
+        work = os.path.join(self._tmp.name, "proj")
+        raw = os.path.join(work, "00-原始输入", "CS1802")
+        os.makedirs(raw)
+        _write_tim(os.path.join(raw, "CS1802-180m-tim.txt"),
+                   _ramp_rows(400, start=4.0))
+        missing = os.path.join(work, "03-WT输入", "CS1802", "CS1802-tim.txt")
+        result = wew.evaluate_project(
+            [{"mastName": "CS1802", "tim": missing}], work)
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(result["layer_count"], 1)
+
+    def test_find_project_tim_skips_output_dirs_and_other_masts(self):
+        work = os.path.join(self._tmp.name, "proj")
+        out = os.path.join(work, "04-WT输出")
+        os.makedirs(out)
+        _write_tim(os.path.join(out, "CS1801-180m-tim.txt"), _ramp_rows(100))
+        self.assertEqual(wew.find_project_tim(work, "CS1801"), "")
+        raw = os.path.join(work, "00-原始输入")
+        os.makedirs(raw)
+        _write_tim(os.path.join(raw, "CS2537-180m-tim.txt"), _ramp_rows(100))
+        self.assertEqual(wew.find_project_tim(work, "CS2536"), "")
+        # CS1801 不能误配 CS18010（塔名后紧跟数字，不是同一座塔）。
+        _write_tim(os.path.join(raw, "CS18010-180m-tim.txt"), _ramp_rows(100))
+        self.assertEqual(wew.find_project_tim(work, "CS1801"), "")
+
     def test_fit_weibull_returns_none_for_tiny_sample(self):
         self.assertIsNone(wew.fit_weibull([1.0, 2.0, 3.0]))
         fit = wew.fit_weibull([float(v) for _, values in _ramp_rows(200)

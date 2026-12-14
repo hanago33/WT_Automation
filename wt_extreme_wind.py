@@ -28,6 +28,7 @@ from typing import Any, Dict, List, Optional, Sequence
 
 import mup_text_decode as mtd
 import mup_tim_convert as timc
+import mup_weather_files as mwf
 
 #: 50 年 10 分钟段数（365.25 × 144 × 50，与参考项目 N_50_YEARS 一致）
 N_50_YEARS = 2629800
@@ -207,13 +208,73 @@ def assess_speeds(speeds: Sequence[float]) -> Optional[Dict[str, Any]]:
     }
 
 
-def evaluate_project(mast_data: Any) -> Dict[str, Any]:
+#: 项目目录兜底扫描时跳过的子目录：输出目录里有大量文件且与输入无关。
+_SKIP_WALK_DIRS = {"04-WT输出", ".git", "__pycache__", "release_out"}
+
+
+def _mast_name_in_filename(name: str, mast: str) -> bool:
+    """文件名是否含完整的塔名（前后不能紧邻字母/数字，避免 CS1801 串 CS18010）。"""
+    lower_name = str(name or "").lower()
+    lower_mast = str(mast or "").strip().lower()
+    if not lower_name or not lower_mast:
+        return False
+    start = lower_name.find(lower_mast)
+    while start >= 0:
+        end = start + len(lower_mast)
+        before_ok = start == 0 or not lower_name[start - 1].isalnum()
+        after_ok = end == len(lower_name) or not lower_name[end].isalnum()
+        if before_ok and after_ok:
+            return True
+        start = lower_name.find(lower_mast, start + 1)
+    return False
+
+
+def find_project_tim(work_dir: Any, mast_name: str) -> str:
+    """在项目目录里按测风塔名兜底查找文本 TIM。
+
+    已构建项目常把 ``-tim.txt`` 留在 ``00-原始输入``，而 ``summary.mast_data``
+    的 ``tim`` 指向 ``03-WT输入``（那里没有 TIM）。此时按塔名在
+    ``00-原始输入`` 与项目根下浅层扫描（深度 < 3），命中即返回绝对路径；
+    找不到返回空串。
+    """
+    root = str(work_dir or "").strip()
+    mast = str(mast_name or "").strip()
+    if not root or not mast or not os.path.isdir(root):
+        return ""
+    roots = []
+    raw = os.path.join(root, "00-原始输入")
+    if os.path.isdir(raw):
+        roots.append(raw)
+    roots.append(root)
+    for base in roots:
+        for dirpath, dirnames, filenames in os.walk(base):
+            relative = os.path.relpath(dirpath, base)
+            depth = 0 if relative == "." else relative.count(os.sep) + 1
+            if depth >= 3:
+                dirnames[:] = []
+            else:
+                dirnames[:] = [name for name in dirnames
+                               if name not in _SKIP_WALK_DIRS]
+            for name in filenames:
+                if mwf.weather_file_kind(name) != "mast-txt":
+                    continue
+                if mwf.mast_name_prefix_matches(name, mast) \
+                        or _mast_name_in_filename(name, mast):
+                    return os.path.join(dirpath, name)
+    return ""
+
+
+def evaluate_project(mast_data: Any, work_dir: Any = "") -> Dict[str, Any]:
     """评估项目全部测风塔的 TIM，返回两种方法各自的最大值。
 
     ``mast_data`` 接受 ``summary["mast_data"]`` 的列表形式
     （``[{"mastName": ..., "tim": ...}, ...]``）或 ``{mastName: {...}}`` 字典。
     每座塔、每个测量高度分别评估；方法的取值 = 所有结果中的最大值
     （与参考项目「全场包络取最大」口径一致）。
+
+    ``work_dir`` 非空时，``tim`` 为空或解析失败的塔会按塔名在项目目录
+    （优先 ``00-原始输入``）兜底查找文本 TIM，兼容已构建项目只保留
+    原始 TIM 的情况。
     """
     if isinstance(mast_data, dict):
         entries = []
@@ -231,13 +292,26 @@ def evaluate_project(mast_data: Any) -> Dict[str, Any]:
             continue
         mast = str(item.get("mastName") or "").strip() or "未命名测风塔"
         tim_path = str(item.get("tim") or "").strip()
-        if not tim_path:
-            errors.append("{}: 没有 tim 文件".format(mast))
-            continue
-        try:
-            layers = parse_tim_speeds(tim_path)
-        except ValueError as exc:
-            errors.append("{}: {}".format(mast, exc))
+        layers: Optional[List[Dict[str, Any]]] = None
+        last_error = ""
+        if tim_path:
+            try:
+                layers = parse_tim_speeds(tim_path)
+            except ValueError as exc:
+                last_error = str(exc)
+        else:
+            last_error = "没有 tim 文件"
+        if layers is None:
+            fallback = find_project_tim(work_dir, mast)
+            if fallback and os.path.normcase(fallback) != os.path.normcase(
+                    tim_path):
+                try:
+                    layers = parse_tim_speeds(fallback)
+                except ValueError as exc:
+                    last_error = "{}（兜底 {}）".format(
+                        exc, os.path.basename(fallback))
+        if layers is None:
+            errors.append("{}: {}".format(mast, last_error))
             continue
         for layer in layers:
             assessment = assess_speeds(layer["speeds"])

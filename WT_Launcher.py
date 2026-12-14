@@ -9946,7 +9946,7 @@ class LauncherApp:
         # 失败不拦详细设置（errors 写进评估依据文案）。
         try:
             extreme_eval = wt_extreme_wind.evaluate_project(
-                summary.get("mast_data") or [])
+                summary.get("mast_data") or [], work_dir)
         except Exception as exc:  # noqa: BLE001 —— 评估失败不拦其它详细设置
             extreme_eval = {
                 "rows": [], "errors": ["评估异常：{}".format(exc)],
@@ -9956,9 +9956,15 @@ class LauncherApp:
         _extreme_method_value = label_maps["synthesisExtremeWindMethod"].get(
             _extreme_saved_method, _extreme_saved_method)
         if _extreme_method_value not in ("manual", "five_times", "one_year"):
+            # 只有「新项目」（没有保存过风速、也没有保存过取值方式）才默认
+            # 五倍法；旧项目已有人工风速时保持手动输入，不能被新默认覆盖。
+            _extreme_saved_speed = str(
+                current.get("synthesisExtremeWindSpeed") or "").strip()
             _extreme_method_value = (
-                "five_times" if extreme_eval.get("five_times_v50") is not None
-                else "manual")
+                "manual" if _extreme_saved_speed
+                else ("five_times"
+                      if extreme_eval.get("five_times_v50") is not None
+                      else "manual"))
         _extreme_method_labels = {
             value: label for label, value in
             label_maps["synthesisExtremeWindMethod"].items()}
@@ -10013,9 +10019,8 @@ class LauncherApp:
             value = wt_extreme_wind.method_value(
                 extreme_eval, method, _extreme_is_gust())
             if value is None:
-                # 评估不到数据：保持手动输入，不伪造默认值。
-                entries["synthesisExtremeWindMethod"].set(
-                    _extreme_method_labels["manual"])
+                # 评估不到数据：保留用户选择，不静默弹回手动输入（否则表现为
+                # “点了没反应”）；输入框放开可编辑，评估依据里写明原因。
                 extreme_speed_widget.configure(state="normal")
                 _extreme_refresh_detail()
                 return

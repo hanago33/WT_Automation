@@ -1333,6 +1333,65 @@ class WizardPanelHarness(unittest.TestCase):
                 pass
             getattr(dialog, "destroy")()
 
+    def _open_detailed_settings_for_extreme(self, tmp, project_params,
+                                            mast_data):
+        """打开详细设置，返回极风页（取值方式下拉, 50 年风速输入框, 标签文本）。"""
+        summary = self._preview_summary(tmp)
+        summary["masts"] = [{"mastName": item.get("mastName", "")}
+                            for item in mast_data]
+        summary["mast_data"] = [dict(item) for item in mast_data]
+        self.app.project_work_dir = tmp
+        self.app.project_params = dict(project_params or {})
+        self.app._wizard_project_summary_or_none = MagicMock(
+            return_value=summary)
+        self.app._wizard_open_project_preview()
+        advanced = [button for button in self._preview_buttons()
+                    if "详细设置" in str(button.cget("text"))]
+        self.assertTrue(advanced, "预览⑤必须提供「详细设置」入口")
+        advanced[0].invoke()
+
+        notebooks = []
+
+        def walk(widget):
+            for child in widget.winfo_children():
+                if "Notebook" in child.winfo_class():
+                    notebooks.append(child)
+                walk(child)
+
+        for dialog in [w for w in self.root.winfo_children()
+                       if isinstance(w, tk.Toplevel)]:
+            walk(dialog)
+        settings = [notebook for notebook in notebooks
+                    if notebook.tab(0, "text") == "CFD 设置"][0]
+        extreme_tab = self.root.nametowidget(settings.tabs()[2])
+
+        widgets = []
+
+        def descendants(widget):
+            for child in widget.winfo_children():
+                widgets.append(child)
+                descendants(child)
+
+        descendants(extreme_tab)
+        method_combo = [
+            widget for widget in widgets
+            if "Combobox" in widget.winfo_class()
+            and "五倍风速法（按测风数据）" in [
+                str(value) for value in widget.cget("values")]][0]
+        speed_entry = None
+        for row in widgets:
+            if not isinstance(row, tk.Frame):
+                continue
+            labels = [child for child in row.winfo_children()
+                      if isinstance(child, tk.Label)]
+            if labels and str(labels[0].cget("text")) == "50 年回归风速（m/s）":
+                found = [child for child in row.winfo_children()
+                         if isinstance(child, tk.Entry)]
+                if found:
+                    speed_entry = found[0]
+                    break
+        return method_combo, speed_entry, extreme_tab
+
     def test_extreme_wind_defaults_to_five_times_max_from_tim(self):
         """极风设置默认五倍风速法，并按测风塔 TIM 评估最大值自动填入。"""
         import wt_extreme_wind as wew
@@ -1423,6 +1482,49 @@ class WizardPanelHarness(unittest.TestCase):
         texts = [str(widget.cget("text")) for widget in widgets
                  if isinstance(widget, tk.Label)]
         self.assertTrue(any("取最大值" in text for text in texts), texts)
+
+    def test_extreme_wind_existing_project_with_saved_speed_defaults_manual(self):
+        """旧项目已保存人工 50 年风速：默认手动输入，不被五倍法新默认覆盖。"""
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        tim_path = os.path.join(tmp, "M1-180m-tim.txt")
+        lines = ["Created 2026/12/14", "",
+                 "Date/Time\tSpeed 180 m Test [m/s]"]
+        for index in range(600):
+            lines.append("2024/01/01 00:00\t{:.2f}".format(3.0 + index * 0.02))
+        with open(tim_path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("\n".join(lines) + "\n")
+
+        method, speed_entry, _tab = self._open_detailed_settings_for_extreme(
+            tmp, {"synthesisExtremeWindSpeed": "36.5"},
+            [{"mastName": "M1", "tim": tim_path}])
+        self.assertEqual(str(method.get()), "手动输入")
+        self.assertEqual(str(speed_entry.get()), "36.5")
+        self.assertEqual(str(speed_entry.cget("state")), "normal")
+
+    def test_extreme_wind_method_switch_without_data_stays_selected(self):
+        """无 TIM 数据时切到五倍法：保持选择、输入框可编辑，不静默弹回手动。"""
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        method, speed_entry, extreme_tab = (
+            self._open_detailed_settings_for_extreme(
+                tmp, {}, [{"mastName": "M1", "tim": ""}]))
+        self.assertEqual(str(method.get()), "手动输入")
+        method.set("五倍风速法（按测风数据）")
+        method.event_generate("<<ComboboxSelected>>")
+        self.assertEqual(str(method.get()), "五倍风速法（按测风数据）")
+        self.assertEqual(str(speed_entry.cget("state")), "normal")
+        texts = []
+
+        def collect(widget):
+            for child in widget.winfo_children():
+                if isinstance(child, tk.Label):
+                    texts.append(str(child.cget("text")))
+                collect(child)
+
+        collect(extreme_tab)
+        self.assertTrue(any("未找到可用的测风塔" in text for text in texts),
+                        texts)
 
     def _open_detailed_settings_for_wake(self, tmp, project_params):
         """打开详细设置并返回综合设置页里「计算尾流」下拉。"""
