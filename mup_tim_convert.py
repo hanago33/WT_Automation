@@ -453,6 +453,25 @@ def parse_measure_height(text: str) -> Optional[float]:
     return fallback
 
 
+def speed_header_indices(headers: list[str]) -> list[int]:
+    """表头里属于风速通道的列下标（无 XML 自动识别口径）。
+
+    识别规则与 ``_auto_columns`` 同一 owner：先排除温度/气压/湿度等非风记号，
+    再匹配 m/s / Anem / Speed / 风速。供极风评估等只读消费方复用，避免
+    在别处再维护一套「什么算风速列」的口径。
+    """
+    return [index for index, header in enumerate(headers)
+            if header
+            and not _NON_WIND_RE.search(header)
+            and _SPEED_RE.search(header)]
+
+
+def header_height(header: str) -> Optional[float]:
+    """表头里的测量高度记号（``Speed 180 m ...`` → 180.0）；没有返回 None。"""
+    match = _HEIGHT_TOKEN_RE.search(header or "")
+    return float(match.group(1)) if match else None
+
+
 def _auto_columns(headers: list[str], header_idx: int
                   ) -> tuple[int, list[tuple[int, int, float]], list[str],
                              list[tuple[int, str, str]]]:
