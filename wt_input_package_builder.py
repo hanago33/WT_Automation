@@ -312,6 +312,23 @@ def scan_raw_input(root):
                 # 原始配置 XML 由生成器按 tim 重新生成，不直接沿用。
                 inventory.ignored.append(path)
                 continue
+            # 平台输入合同允许测风塔文件直接用 .tim / .ti / .tis / .tid 后缀；
+            # .tim/.tid 只有表头能识别成 TIM 时才进主时序，否则按 TI 处理。
+            if suffix == ".tim":
+                inventory.tim_files.append(path)
+                continue
+            if suffix == ".tid":
+                if _sniff_tim(path):
+                    inventory.tim_files.append(path)
+                else:
+                    inventory.ti_files.append(path)
+                continue
+            if suffix == ".ti":
+                inventory.ti_files.append(path)
+                continue
+            if suffix == ".tis":
+                inventory.tisd_files.append(path)
+                continue
             if suffix != ".txt":
                 inventory.ignored.append(path)
                 continue

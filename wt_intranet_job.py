@@ -59,7 +59,10 @@ STATUS_RUNNING = "running"
 STATUS_SUCCESS = "success"
 STATUS_FAILED = "failed"
 STATUS_CANCELED = "canceled"
-TERMINAL_STATUSES = {STATUS_SUCCESS, STATUS_FAILED, STATUS_CANCELED}
+# 自动模式专用：输入/参数无法自动决定，停在总控台等人工补充。对平台按失败处理，
+# 但状态里保留 blocked + errorCode，便于总控台区分「失败」与「待人工」。
+STATUS_BLOCKED = "blocked"
+TERMINAL_STATUSES = {STATUS_SUCCESS, STATUS_FAILED, STATUS_CANCELED, STATUS_BLOCKED}
 
 STAGE_ACCEPTED = "accepted"
 STAGE_FETCHING_INPUT = "fetching_input"
@@ -72,6 +75,7 @@ STAGE_PACKAGING = "packaging"
 STAGE_COMPLETED = "completed"
 STAGE_FAILED = "failed"
 STAGE_CANCELED = "canceled"
+STAGE_BLOCKED = "blocked"
 
 # 平台交付白名单。canonical 是 zip 内稳定文件名（ASCII，便于下游脚本解析）；
 # display_name 是给人看的中文名，同时写进 delivery_manifest.json。
@@ -130,6 +134,29 @@ class JobFailure(IntranetJobError):
         self.stage = str(stage or "")
         self.message = str(message or "")
         self.detail = str(detail or "")
+        text = self.message
+        if self.detail:
+            text = "{}：{}".format(text, self.detail)
+        super().__init__(text)
+
+
+class JobRejected(IntranetJobError):
+    """提交阶段被拒（重复任务/同名工程/工作目录已存在）；HTTP 409。"""
+
+    http_status = 409
+    code = "conflict"
+
+
+class JobBlocked(IntranetJobError):
+    """自动模式无法继续：停在总控台等人工补充材料或参数，不猜默认值。"""
+
+    def __init__(self, message: str, detail: str = "",
+                 code: str = "needs_attention",
+                 stage: str = STAGE_VALIDATING):
+        self.stage = str(stage or STAGE_VALIDATING)
+        self.message = str(message or "待人工处理")
+        self.detail = str(detail or "")
+        self.code = str(code or "needs_attention")
         text = self.message
         if self.detail:
             text = "{}：{}".format(text, self.detail)
@@ -413,16 +440,23 @@ class JobPaths:
         return self
 
 
-def job_paths(work_root: str | os.PathLike, spec: JobSpec) -> JobPaths:
+def job_paths(work_root: str | os.PathLike, spec: JobSpec,
+              workspace_root: str | os.PathLike | None = None) -> JobPaths:
     root = (Path(work_root).resolve() / _safe_name(spec.task_id, "job", 80))
     raw_name = _safe_name(
         spec.project_name or spec.site_name or "", "project", 56)
-    task_token = _safe_name(spec.task_id, "job", 24)
-    if raw_name == task_token:
-        project_name = raw_name
+    if workspace_root:
+        # 自动模式：项目目录是长期工作区（00/03/04 按项目存放），任务状态
+        # 独立放在 work_root/<taskId>，两者互不覆盖；同名工程由提交预检拒绝。
+        project_name = _safe_name(raw_name, "project", 80)
+        project_root = Path(workspace_root).resolve() / project_name
     else:
-        project_name = "{}_{}".format(raw_name, task_token)
-    project_root = root / "work" / project_name
+        task_token = _safe_name(spec.task_id, "job", 24)
+        if raw_name == task_token:
+            project_name = raw_name
+        else:
+            project_name = "{}_{}".format(raw_name, task_token)
+        project_root = root / "work" / project_name
     outbox = root / "outbox"
     return JobPaths(
         task_id=spec.task_id,
@@ -768,12 +802,16 @@ def find_input_root(package_dir: str | os.PathLike) -> tuple[Path, str]:
         "输入包内未识别到 03-WT输入 或 00-原始输入：{}".format("、".join(names)))
 
 
-def _find_project_params(package_root: Path, input_root: Path) -> dict:
+def _find_project_params(package_root: Path, input_root: Path,
+                         project_root: Optional[Path] = None) -> dict:
     candidates = [
         package_root / "project.params.json",
         input_root / "project.params.json",
         package_root / "00-原始输入" / "project.params.json",
     ]
+    if project_root is not None:
+        candidates.insert(0, project_root / "project.params.json")
+        candidates.insert(1, project_root / "00-原始输入" / "project.params.json")
     # 兼容平台带一层顶层文件夹的 zip：params 与 03-WT输入 同级。
     candidates.extend(
         path / "project.params.json" for path in _child_dirs(package_root))
@@ -801,9 +839,13 @@ def prepare_project_input(paths: JobPaths, spec: JobSpec) -> dict:
     if kind == "standard":
         shutil.copytree(input_root, project_root / "03-WT输入", dirs_exist_ok=True)
     else:
+        # 原始输入留存在项目工作区，平台下载/解压的内容可按项目追溯；
+        # 标准包由 build_package 生成到同级 03-WT输入，04-WT输出随后创建。
+        raw_copy = project_root / "00-原始输入"
+        shutil.copytree(input_root, raw_copy, dirs_exist_ok=True)
         import wt_input_package_builder as builder
         report = builder.build_package(
-            str(input_root), str(project_root), overwrite=True)
+            str(raw_copy), str(project_root), overwrite=True)
         write_json_atomic(paths.logs / "input_build_report.json", report)
         if not report.get("ok"):
             errors = [str(item) for item in (report.get("errors") or [])]
@@ -811,7 +853,7 @@ def prepare_project_input(paths: JobPaths, spec: JobSpec) -> dict:
                 STAGE_BUILDING_INPUT, "原始输入标准化失败",
                 "；".join(errors[:8]) or "未知原因")
 
-    params = _find_project_params(package_root, input_root)
+    params = _find_project_params(package_root, input_root, project_root)
     params.update(dict(spec.project_params or {}))
     if params:
         try:
@@ -850,6 +892,144 @@ def prepare_project_input(paths: JobPaths, spec: JobSpec) -> dict:
             STAGE_VALIDATING, "项目文件夹无法解析", hints or "缺少 03-WT输入 或文件命名不符合规则")
     write_json_atomic(paths.logs / "project_summary.json", summary)
     return summary
+
+
+# ---------------------------------------------------------------------------
+# 自动模式预检：输入合同 / 待人工项 / 极风默认值
+# ---------------------------------------------------------------------------
+
+
+def auto_preflight_input(paths: JobPaths, config: dict) -> None:
+    """自动模式输入合同：zip 根目录直接是 00-原始输入，且必填材料齐全。
+
+    任何缺项都抛 ``JobBlocked``（不是 failed）：作业停在总控台等人工补材料，
+    不会拿默认值继续跑。
+    """
+    if not config.get("auto_mode") or not config.get("strict_input_root", True):
+        return
+    package_root = paths.package_dir
+    raw_root = package_root / "00-原始输入"
+    if not raw_root.is_dir():
+        try:
+            children = [path.name for path in package_root.iterdir() if path.is_dir()]
+        except OSError:
+            children = []
+        raise JobBlocked(
+            "待补充材料：输入 zip 的根目录必须直接包含 00-原始输入",
+            "当前顶层目录：{}；不要多包一层项目文件夹".format(
+                "、".join(children) or "（空）"),
+            code="INPUT_LAYOUT")
+    import wt_input_package_builder as builder
+    inventory = builder.scan_raw_input(str(raw_root))
+    missing = []
+    if not inventory.tim_files:
+        missing.append("测风塔时序文件（*.tim）")
+    if not (inventory.cft_files or inventory.jwd_files):
+        missing.append("测风塔及机位点坐标")
+    if not inventory.power_curves:
+        missing.append("功率曲线 Excel")
+    try:
+        import mup_tim_convert as tim_convert
+        internal_tims = [
+            os.path.basename(str(path)) for path in inventory.tim_files
+            if str(path).lower().endswith(".tim")
+            and tim_convert.is_internal_tim(path)]
+    except Exception:  # noqa: BLE001 —— 检测不可用时不额外拦截
+        internal_tims = []
+    if internal_tims:
+        missing.append("内部二进制 .tim（请提供 Windographer 文本 tim：{}）".format(
+            "、".join(internal_tims[:3])))
+    if missing:
+        raise JobBlocked(
+            "待补充材料：输入 zip 缺少必填材料",
+            "；".join(missing),
+            code="INPUT_INCOMPLETE")
+
+
+def _best_extreme_row(result: dict, method: str, gust: bool) -> Optional[dict]:
+    key = "{}_ve50".format(method) if gust else "{}_v50".format(method)
+    rows = [row for row in (result or {}).get("rows") or []
+            if isinstance(row, dict) and row.get(key) is not None]
+    if not rows:
+        return None
+    return max(rows, key=lambda row: (float(row.get(key) or 0.0),
+                                      str(row.get("mast") or "")))
+
+
+def auto_preflight_project(paths: JobPaths, summary: dict, config: dict) -> dict:
+    """自动模式项目预检：材料/计算域/极风。
+
+    地形与粗糙度的库内挂载规则仍待单独优化；当前只接受项目本地文件，
+    没有本地层就 blocked，不自动猜库内分幅。
+    """
+    if not config.get("auto_mode"):
+        return summary
+    summary = dict(summary or {})
+    problems = []
+    if not (summary.get("masts") or []):
+        problems.append("没有测风塔条目")
+    if not (summary.get("turbines") or []):
+        problems.append("没有机位点坐标，无法建立计算域")
+    terrain_candidates = list(summary.get("terrain_candidates") or [])
+    if summary.get("terrain_ambiguous") or len(terrain_candidates) > 1:
+        problems.append("地形候选不唯一（{} 个），需人工选择".format(
+            len(terrain_candidates)))
+    elif not str(summary.get("terrain_file") or "").strip():
+        problems.append("缺少项目本地地形 DEM")
+    roughness_local = bool(summary.get("roughness_raster_files")
+                           or str(summary.get("roughness_file") or "").strip())
+    if not roughness_local:
+        problems.append("缺少项目本地粗糙度文件（库内挂载规则尚未启用）")
+    if not str(summary.get("turbine_curve") or "").strip():
+        problems.append("缺少功率曲线 Excel")
+    if problems:
+        raise JobBlocked(
+            "待人工确认：自动模式无法决定以下项目材料",
+            "；".join(problems), code="NEEDS_REVIEW")
+
+    _fill_extreme_wind_defaults(paths, summary)
+    return summary
+
+
+def _fill_extreme_wind_defaults(paths: JobPaths, summary: dict) -> None:
+    """按五倍风速法（或项目已选方法）预填极风参照塔与 50 年回归风速。"""
+    import wt_project_workdir_parser as parser
+    params = parser.load_project_params_from_work_dir(str(paths.project_root)) or {}
+    method = str(params.get("synthesisExtremeWindMethod") or "five_times").strip()
+    if method not in ("five_times", "one_year"):
+        method = "five_times"
+    gust = str(params.get("synthesisExtremeWindType") or "0").strip() == "1"
+    try:
+        import wt_extreme_wind as extreme
+        result = extreme.evaluate_project(summary.get("mast_data") or [])
+    except Exception as exc:  # noqa: BLE001 —— 无评估结果时按「没有默认值」处理
+        result = {"rows": [], "errors": ["极风评估异常：{}".format(exc)]}
+    best = _best_extreme_row(result, method, gust)
+    speed = str(params.get("synthesisExtremeWindSpeed") or "").strip()
+    if best is not None:
+        key = "{}_ve50".format(method) if gust else "{}_v50".format(method)
+        value = float(best.get(key))
+        params["synthesisExtremeWindReference"] = str(best.get("mast") or "")
+        params.setdefault("synthesisExtremeWindMethod", method)
+        params.setdefault("synthesisExtremeWindType", "1" if gust else "0")
+        if not speed:
+            params["synthesisExtremeWindSpeed"] = "{:.1f}".format(value)
+            speed = params["synthesisExtremeWindSpeed"]
+    if not speed:
+        errors = "；".join(str(item) for item in
+                           (result.get("errors") or [])[:3])
+        raise JobBlocked(
+            "极风 50 年回归风速无法自动评估",
+            errors or "没有可用的测风塔 tim 时序数据，请人工补充",
+            code="EXTREME_WIND_MISSING")
+    params["synthesisComputeExtremeWind"] = "1"
+    params["synthesisExtremeWindMethod"] = method
+    ok, message = parser.save_project_params_to_work_dir(
+        str(paths.project_root), params)
+    if not ok:
+        raise JobBlocked(
+            "极风默认值写入 project.params.json 失败", str(message),
+            code="PARAMS_WRITE_FAILED")
 
 
 # ---------------------------------------------------------------------------
@@ -1422,15 +1602,32 @@ def run_job(spec: JobSpec, paths: JobPaths, config: dict,
         write_json_atomic(paths.logs / "input_extract.json", extraction)
 
         check_cancel()
+        auto_preflight_input(paths, config)
+
+        check_cancel()
         add_stage(STAGE_BUILDING_INPUT, "原始输入 → 03-WT输入")
-        input_preparer(paths, spec)
+        summary = input_preparer(paths, spec)
+        auto_preflight_project(paths, summary, config)
 
         check_cancel()
         add_stage(STAGE_BUILDING_WORKBOOK, "项目文件夹 → 全链工作簿")
         workbook_maker(paths, spec, config)
 
         check_cancel()
-        add_stage(STAGE_RUNNING_CHAIN, "开始全链构建")
+        if config.get("two_phase_dry_run"):
+            # 自动模式：先 dry-run 校验，再正式写库/派发计算。dry-run 不写库、
+            # 不向集群派发；正式阶段才使用平台要求的长等待与派发开关。
+            dry_config = dict(config)
+            dry_config.update(apply=False, send_cfd=False, send_synthesis=False,
+                              send_retry_max=0)
+            add_stage(STAGE_RUNNING_CHAIN, "先试运行（dry-run，不写库）")
+            chain_runner(paths, spec, dry_config, add_stage, cancel_event)
+            if cancel_event is not None and cancel_event.is_set():
+                raise JobCanceled("作业已被取消")
+            check_cancel()
+            add_stage(STAGE_RUNNING_CHAIN, "试运行通过，开始正式写库并计算")
+        else:
+            add_stage(STAGE_RUNNING_CHAIN, "开始全链构建")
         report = chain_runner(paths, spec, config, add_stage, cancel_event)
         if cancel_event is not None and cancel_event.is_set():
             raise JobCanceled("作业已被取消")
@@ -1458,6 +1655,12 @@ def run_job(spec: JobSpec, paths: JobPaths, config: dict,
         update_status(
             paths, status=STATUS_CANCELED, stage=STAGE_CANCELED,
             message="作业已被取消", resultReady=False, error="cancelled")
+        raise
+    except JobBlocked as exc:
+        update_status(
+            paths, status=STATUS_BLOCKED, stage=exc.stage,
+            message=exc.message, resultReady=False,
+            error=str(exc), detail=exc.detail, errorCode=exc.code)
         raise
     except JobFailure as exc:
         update_status(

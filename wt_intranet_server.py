@@ -98,6 +98,12 @@ class JobManager:
         self._recover_jobs()
         self._worker.start()
 
+    def _paths(self, spec: job.JobSpec):
+        """作业路径；自动模式把项目工作区与任务状态目录分开。"""
+        return job.job_paths(
+            self.work_root, spec,
+            workspace_root=self.config.get("workspace_root") or None)
+
     # -- 日志 ---------------------------------------------------------------
     def _log(self, message: str) -> None:
         line = "[{}] {}\n".format(_now(), _redact(message))
@@ -124,7 +130,7 @@ class JobManager:
                 continue
             try:
                 spec = job.normalize_job_payload(payload)
-                paths = job.job_paths(self.work_root, spec)
+                paths = self._paths(spec)
             except job.IntranetJobError as exc:
                 self._log("恢复作业失败 {}：{}".format(root.name, exc))
                 continue
@@ -169,7 +175,7 @@ class JobManager:
                     existing["idempotentReplay"] = True
                     return existing
 
-            paths = job.job_paths(self.work_root, spec)
+            paths = self._paths(spec)
             if paths.job_json.exists():
                 raise job.IntranetJobError(
                     "taskId 已存在且作业记录不完整：{}".format(spec.task_id))
@@ -204,7 +210,7 @@ class JobManager:
             return None
         try:
             spec = job.normalize_job_payload(payload)
-            paths = job.job_paths(self.work_root, spec)
+            paths = self._paths(spec)
         except job.IntranetJobError:
             return None
         entry = {"spec": spec, "paths": paths, "cancel": threading.Event()}
@@ -405,6 +411,13 @@ class JobManager:
                 message=str(exc) or "作业已取消", resultReady=False,
                 cancelRequested=True, error="cancelled")
             self._log("作业 {} 已取消".format(task_id))
+        except job.JobBlocked as exc:
+            job.update_status(
+                paths, status=job.STATUS_BLOCKED, stage=exc.stage,
+                message=exc.message, resultReady=False,
+                error=str(exc), detail=exc.detail, errorCode=exc.code)
+            self._log("作业 {} 待人工处理（{}）：{}".format(
+                task_id, exc.code, exc.message))
         except job.JobFailure as exc:
             job.update_status(
                 paths, status=job.STATUS_FAILED, stage=exc.stage,
@@ -664,6 +677,10 @@ class IntranetHandler(BaseHTTPRequestHandler):
             return
         try:
             status = self.server.manager.submit(payload)
+        except job.JobRejected as exc:
+            self._send_error(getattr(exc, "http_status", 409), str(exc),
+                             getattr(exc, "code", "conflict"))
+            return
         except job.IntranetJobError as exc:
             self._send_error(400, str(exc), "invalid_job")
             return
@@ -950,6 +967,10 @@ class IntranetHandler(BaseHTTPRequestHandler):
             return
         try:
             status = self.server.manager.submit_simple(payload)
+        except job.JobRejected as exc:
+            self._send_error(getattr(exc, "http_status", 409), str(exc),
+                             getattr(exc, "code", "conflict"))
+            return
         except job.IntranetJobError as exc:
             self._send_error(400, str(exc), "invalid_job")
             return
