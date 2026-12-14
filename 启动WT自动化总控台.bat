@@ -12,6 +12,10 @@ rem stderr to logs\launcher_headless.log. Interpreter order:
 rem   1) portable Python D:\wt_python (intranet; edit the path if moved)
 rem   2) pyw -3.11 / pythonw (dev machine)
 rem   3) py / python console fallback (visible errors)
+rem
+rem NOTE: keep this file ASCII-only. cmd.exe parses .bat lines in the OEM
+rem code page (936 on Chinese Windows); UTF-8 Chinese comments split
+rem commands and print garbled "not recognized" errors in the console.
 
 rem Portable Python root (intranet). Edit this one line if extracted elsewhere.
 set "PORTABLE=D:\wt_python"
@@ -44,9 +48,11 @@ if exist "%PORTABLE%\python.exe" (
     )
 )
 
-rem 防提权死循环：提权重启时带 --elevated，被拉起的高权限实例直接进入运行段。
-rem 原因：net session 依赖 Server/LanmanServer 服务，桌面机常未启动，
-rem 即使进程已提权也会判失败，导致反复 RunAs。带标记后最多只多一次 UAC。
+rem Guard against an elevation loop: the elevated restart passes --elevated,
+rem and the elevated instance jumps straight to :run.
+rem net session depends on the Server/LanmanServer services, which are often
+rem stopped on desktop machines; an already-elevated process would still fail
+rem that check and loop through RunAs. The marker adds at most one extra UAC.
 if /i "%~1"=="--elevated" goto :run
 
 net session >nul 2>&1
