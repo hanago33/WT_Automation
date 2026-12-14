@@ -321,6 +321,39 @@ class JobManager:
         self._log("作业 {} 请求取消".format(task_id))
         return self.get_status(task_id)
 
+    def resume(self, task_id: str) -> dict:
+        """人工补齐材料后继续 blocked 作业：保留 taskId，使用项目 00-原始输入。
+
+        只允许 blocked；pending/running 说明已在队列或执行中，success/failed/
+        canceled 不走这条通道（失败需人工排查后按新作业或新版本重新提交）。
+        """
+        entry = self._job_entry(task_id)
+        if entry is None:
+            raise job.JobRejected("作业不存在：{}".format(task_id))
+        with self._lock:
+            status = job.read_status(entry["paths"])
+            if status.get("status") != job.STATUS_BLOCKED:
+                raise job.JobRejected(
+                    "只有 blocked 作业可以继续，当前状态：{}".format(
+                        status.get("status") or "unknown"))
+            if entry.get("resume_from_project"):
+                raise job.JobRejected("作业已在继续队列中：{}".format(task_id))
+            entry["cancel"] = threading.Event()
+            entry["resume_from_project"] = True
+            job.update_status(
+                entry["paths"],
+                status=job.STATUS_PENDING,
+                stage=job.STAGE_ACCEPTED,
+                message="人工已继续，等待重新校验项目 00-原始输入",
+                resultReady=False,
+                cancelRequested=False,
+                error="", detail="", errorCode="",
+                startedAt="", endedAt="",
+                progress={"current": 0, "total": 0, "percent": 0.0})
+            self._queue.put(task_id)
+            self._log("作业 {} 人工继续（使用项目 00-原始输入）".format(task_id))
+            return self.get_status(task_id) or status
+
     def artifact_path(self, task_id: str, name: str) -> Optional[Path]:
         entry = self._job_entry(task_id)
         if entry is None:
@@ -387,6 +420,10 @@ class JobManager:
         spec = entry["spec"]
         paths = entry["paths"]
         cancel_event = entry["cancel"]
+        resume_from_project = bool(entry.pop("resume_from_project", False))
+        run_config = dict(self.config)
+        if resume_from_project:
+            run_config["resume_from_project"] = True
         if cancel_event.is_set():
             job.update_status(
                 paths, status=job.STATUS_CANCELED,
@@ -403,7 +440,7 @@ class JobManager:
             job.set_stage(paths, stage, message, current, total, **extra)
 
         try:
-            self.runner(spec, paths, self.config, status_cb, cancel_event)
+            self.runner(spec, paths, run_config, status_cb, cancel_event)
         except job.JobCanceled as exc:
             job.update_status(
                 paths, status=job.STATUS_CANCELED,

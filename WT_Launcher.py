@@ -11299,6 +11299,12 @@ class LauncherApp:
         var = getattr(self, "auto_mode_status_var", None)
         if var is None:
             return
+        resume_btn = getattr(self, "btn_auto_resume", None)
+        if resume_btn is not None:
+            try:
+                resume_btn.config(state=tk.DISABLED)
+            except Exception:  # noqa: BLE001
+                pass
         if not bool(getattr(self, "auto_mode_enabled", False)):
             var.set("手动模式：使用下方向导构建。")
             label = getattr(self, "auto_mode_status_label", None)
@@ -11327,6 +11333,12 @@ class LauncherApp:
                     var.set("自动模式运行中 · 待人工：{} {}（{}）".format(
                         task, message, snap.get("submitUrl") or ""))
                     color = self.theme.get("warning")
+                    resume_btn = getattr(self, "btn_auto_resume", None)
+                    if resume_btn is not None:
+                        try:
+                            resume_btn.config(state=tk.NORMAL)
+                        except Exception:  # noqa: BLE001
+                            pass
                 elif state == "success":
                     var.set("自动模式运行中 · 最新任务 {} 已完成".format(task))
                     color = self.theme.get("success")
@@ -11410,6 +11422,31 @@ class LauncherApp:
             self._save_launcher_state()
         except Exception:  # noqa: BLE001
             pass
+
+    def _auto_mode_resume(self):
+        """blocked 作业人工补齐 00-原始输入 后，原 taskId 继续。"""
+        ctrl = self._auto_mode_controller()
+        snap = ctrl.snapshot()
+        latest = snap.get("latest") or {}
+        task_id = str(latest.get("taskId") or "").strip()
+        if not task_id or str(latest.get("status") or "") != "blocked":
+            self._auto_mode_update_status(snap)
+            return
+        if not messagebox.askyesno(
+                "继续此任务",
+                "请确认已把补充材料放入该项目的 00-原始输入。\n\n"
+                "任务：{}\n"
+                "继续后将保留 taskId，重建 03-WT输入 并重新跑全链；"
+                "确定继续吗？".format(task_id)):
+            return
+        try:
+            ctrl.resume(task_id)
+        except Exception as exc:  # noqa: BLE001
+            self._append_log("继续自动任务失败：{}".format(exc), tag="error")
+            self._datalayer_dlg("showerror", "继续此任务", str(exc))
+            return
+        self._append_log("自动任务 {} 已继续".format(task_id), tag="info")
+        self._auto_mode_update_status()
 
     def _auto_mode_open_settings(self, error=""):
         ctrl = self._auto_mode_controller()

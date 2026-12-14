@@ -118,6 +118,57 @@ def service(tmp_path):
         thread.join(timeout=3)
 
 
+def test_resume_blocked_job_uses_project_raw_flag(tmp_path):
+    seen = []
+
+    def _runner(spec, paths, config, status_cb, cancel_event):
+        seen.append(dict(config))
+        if not config.get("resume_from_project"):
+            job.update_status(
+                paths, status=job.STATUS_BLOCKED,
+                stage=job.STAGE_VALIDATING,
+                message="待补材料", resultReady=False,
+                error="待补材料", detail="缺少 tim",
+                errorCode="INPUT_INCOMPLETE")
+            return
+        job.update_status(
+            paths, status=job.STATUS_SUCCESS,
+            stage=job.STAGE_COMPLETED, message="继续完成",
+            resultReady=True, error="")
+
+    manager = server_mod.JobManager(
+        tmp_path / "jobs", {"db": "MUPDB"}, runner=_runner,
+        log_path=str(tmp_path / "server.log"))
+    try:
+        manager.submit({
+            "taskId": "task-resume",
+            "inputUrl": "https://platform.example/a.zip",
+            "projectName": "项目R",
+        })
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            status = manager.get_status("task-resume") or {}
+            if status.get("status") == job.STATUS_BLOCKED:
+                break
+            time.sleep(0.02)
+        assert (manager.get_status("task-resume") or {}).get("status") \
+            == job.STATUS_BLOCKED
+
+        manager.resume("task-resume")
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            status = manager.get_status("task-resume") or {}
+            if status.get("status") == job.STATUS_SUCCESS:
+                break
+            time.sleep(0.02)
+        assert (manager.get_status("task-resume") or {}).get("status") \
+            == job.STATUS_SUCCESS
+        assert seen[0].get("resume_from_project") is None
+        assert seen[1].get("resume_from_project") is True
+    finally:
+        manager.close()
+
+
 def test_health_without_auth(service):
     base, _ = service
     with urllib.request.urlopen(base + "/api/health", timeout=10) as response:

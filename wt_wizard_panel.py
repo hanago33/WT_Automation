@@ -372,6 +372,16 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
         activebackground=theme["secondary_active"],
     )
     app.btn_auto_settings.pack(side=tk.LEFT, padx=(wt_dpi.scale(8), 0))
+    app.btn_auto_resume = tk.Button(
+        _auto_toggle, text="↻ 继续此任务",
+        command=app._auto_mode_resume,
+        bg=theme["card"], fg=theme["muted"], relief=tk.FLAT,
+        padx=wt_dpi.scale(8), pady=wt_dpi.scale(3), cursor="hand2",
+        font=("Microsoft YaHei UI", 8),
+        activebackground=theme["secondary_active"],
+        state=tk.DISABLED,
+    )
+    app.btn_auto_resume.pack(side=tk.LEFT, padx=(wt_dpi.scale(6), 0))
     if not hasattr(app, "auto_mode_status_var"):
         app.auto_mode_status_var = tk.StringVar(value="手动模式：使用下方向导构建。")
     app.auto_mode_status_label = tk.Label(
