@@ -201,6 +201,393 @@ def case_name_for(project: str, version: str, template: str = "") -> str:
     return job._safe_name(text, "", 80)
 
 
+# 自动模式运行进度：界面（总控台遮罩）与状态行共用的 7 个可视步骤。
+# 不改变作业后端 stage 语义，只把细粒度 stage 映射成用户能看懂的阶段。
+AUTO_PROGRESS_STEPS = (
+    ("fetch", "获取输入"),
+    ("prepare", "整理校验"),
+    ("workbook", "生成工作簿"),
+    ("chain", "全链计算"),
+    ("package", "打包成果"),
+    ("upload", "回传平台"),
+    ("done", "完成"),
+)
+
+_AUTO_STAGE_STEP = {
+    job.STAGE_ACCEPTED: 0,
+    job.STAGE_FETCHING_INPUT: 0,
+    job.STAGE_EXTRACTING: 0,
+    job.STAGE_BUILDING_INPUT: 1,
+    job.STAGE_VALIDATING: 1,
+    job.STAGE_BUILDING_WORKBOOK: 2,
+    job.STAGE_RUNNING_CHAIN: 3,
+    job.STAGE_PACKAGING: 4,
+    job.STAGE_UPLOADING: 5,
+    job.STAGE_COMPLETED: 6,
+}
+
+# 没有细粒度百分比时，按阶段给出的基线百分比；全链阶段再用 current/total 在
+# 43%–86% 之间线性插值。失败/阻塞/取消永不显示 100%。
+_AUTO_STAGE_PERCENT = {
+    job.STAGE_ACCEPTED: 3,
+    job.STAGE_FETCHING_INPUT: 10,
+    job.STAGE_EXTRACTING: 18,
+    job.STAGE_BUILDING_INPUT: 22,
+    job.STAGE_VALIDATING: 27,
+    job.STAGE_BUILDING_WORKBOOK: 34,
+    job.STAGE_RUNNING_CHAIN: 46,
+    job.STAGE_PACKAGING: 88,
+    job.STAGE_UPLOADING: 94,
+    job.STAGE_COMPLETED: 100,
+}
+
+_AUTO_STAGE_VERB = {
+    job.STAGE_ACCEPTED: "准备执行",
+    job.STAGE_FETCHING_INPUT: "正在获取输入",
+    job.STAGE_EXTRACTING: "正在解压输入",
+    job.STAGE_BUILDING_INPUT: "正在整理校验",
+    job.STAGE_VALIDATING: "正在整理校验",
+    job.STAGE_BUILDING_WORKBOOK: "正在生成工作簿",
+    job.STAGE_RUNNING_CHAIN: "正在全链计算",
+    job.STAGE_PACKAGING: "正在打包成果",
+    job.STAGE_UPLOADING: "正在回传平台",
+    job.STAGE_COMPLETED: "正在完成",
+}
+
+
+def _progress_chain_ratio(latest: dict) -> Optional[float]:
+    progress = latest.get("progress")
+    if not isinstance(progress, dict):
+        return None
+    try:
+        current = float(progress.get("current") or 0)
+        total = float(progress.get("total") or 0)
+    except (TypeError, ValueError):
+        return None
+    if total <= 0 or current <= 0:
+        return None
+    return max(0.0, min(1.0, current / total))
+
+
+def _progress_stage(latest: dict, status: str) -> str:
+    stage = str(latest.get("stage") or "").strip().lower()
+    if stage in _AUTO_STAGE_STEP:
+        return stage
+    # 失败/阻塞/取消的 stage 可能只写终态名；若已有全链 current/total，
+    # 可回溯到全链阶段，让用户看到停在哪一步。
+    if stage in (job.STAGE_FAILED, job.STAGE_CANCELED, job.STAGE_BLOCKED):
+        if _progress_chain_ratio(latest) is not None:
+            return job.STAGE_RUNNING_CHAIN
+        return ""
+    return stage
+
+
+def _progress_percent(stage: str, latest: dict, status: str) -> int:
+    if status == job.STATUS_SUCCESS:
+        return 100
+    if stage == job.STAGE_RUNNING_CHAIN:
+        ratio = _progress_chain_ratio(latest)
+        if ratio is not None:
+            value = 43.0 + ratio * 43.0
+            return min(99, max(43, int(round(value))))
+        return int(_AUTO_STAGE_PERCENT[job.STAGE_RUNNING_CHAIN])
+    value = int(_AUTO_STAGE_PERCENT.get(stage, 0))
+    if status != job.STATUS_SUCCESS and value >= 100:
+        value = 99
+    return max(0, min(100, value))
+
+
+def _progress_steps(active_index: int, active_state: str,
+                    success: bool = False) -> list[dict]:
+    items: list[dict] = []
+    for idx, (key, label) in enumerate(AUTO_PROGRESS_STEPS):
+        if success:
+            state = "done"
+        elif active_index >= 0 and idx < active_index:
+            state = "done"
+        elif active_index >= 0 and idx == active_index:
+            state = active_state
+        else:
+            state = "pending"
+        items.append({"key": key, "label": label, "state": state})
+    return items
+
+
+def _short_iso_time(value: Any) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    text = text.replace("T", " ")
+    return text[:19] if len(text) > 19 else text
+
+
+def _progress_meta(latest: dict, snapshot: dict) -> str:
+    if not latest:
+        endpoint = str(snapshot.get("platformSignalUrl")
+                       or snapshot.get("submitUrl") or "").strip()
+        if endpoint:
+            return "平台开始信号 POST：{}".format(endpoint)
+        return "平台开始信号 POST 后自动进入全链构建"
+    parts = []
+    task_id = str(latest.get("taskId") or "").strip()
+    project = str(latest.get("projectName") or "").strip()
+    stamp = _short_iso_time(
+        latest.get("updatedAt") or latest.get("startedAt")
+        or latest.get("createdAt") or "")
+    if task_id:
+        parts.append("任务 {}".format(task_id))
+    if project:
+        parts.append("工程 {}".format(project))
+    if stamp:
+        parts.append("更新 {}".format(stamp))
+    return " · ".join(parts)
+
+
+def format_auto_mode_progress(snapshot: Any = None) -> dict:
+    """把 ``AutoModeController.snapshot()`` 转成遮罩进度面板可直接绘制的视图。
+
+    纯函数、无 Tk 依赖；所有状态（空闲/排队/运行/阻塞/成功/失败/取消/服务异常）
+    都返回同一套字段，界面刷新时整块重绘即可，不需要自己判断 stage。
+    """
+    snap = snapshot if isinstance(snapshot, dict) else {}
+    latest = snap.get("latest") if isinstance(snap.get("latest"), dict) else {}
+    steps = _progress_steps(-1, "pending")
+    view = {
+        "mode": "idle",
+        "status": "idle",
+        "stage": "",
+        "stepIndex": -1,
+        "stepKey": "",
+        "percent": 0,
+        "progressText": "等待平台任务",
+        "title": "等待平台下发任务",
+        "badgeText": "等待任务",
+        "badgeTone": "info",
+        "progressTone": "info",
+        "message": "平台开始信号 POST 后自动进入全链构建。",
+        "meta": _progress_meta({}, snap),
+        "taskId": "",
+        "projectName": "",
+        "alert": "",
+        "showResume": False,
+        "steps": steps,
+    }
+
+    if not snap.get("running"):
+        if not snap:
+            # 尚未拿到快照（如面板刚构建）：先显示空闲等待态，避免误报服务异常。
+            return view
+        last_error = str(snap.get("lastError") or "").strip()
+        if last_error:
+            view.update({
+                "mode": "service_error",
+                "status": "service_error",
+                "title": "自动模式服务异常",
+                "badgeText": "服务异常",
+                "badgeTone": "danger",
+                "progressTone": "danger",
+                "progressText": "服务异常",
+                "message": "自动模式服务未运行；请检查端口占用或连接配置后重启服务。",
+                "alert": ("服务错误：{}".format(last_error)
+                          if last_error else "自动模式服务不可用。"),
+            })
+        else:
+            view.update({
+                "mode": "service_stopped",
+                "status": "service_stopped",
+                "title": "自动模式服务未启动",
+                "badgeText": "未启动",
+                "badgeTone": "warning",
+                "progressTone": "warning",
+                "progressText": "服务未启动",
+                "message": "打开「连接配置 → 自动模式」保存后将自动启动服务。",
+            })
+        return view
+
+    if not latest:
+        return view
+
+    status = str(latest.get("status") or "").strip().lower() or job.STATUS_PENDING
+    raw_stage = str(latest.get("stage") or "").strip().lower()
+    stage = _progress_stage(latest, status)
+    step_index = _AUTO_STAGE_STEP.get(stage, -1)
+    task_id = str(latest.get("taskId") or "").strip()
+    project = str(latest.get("projectName") or "").strip()
+    message = str(latest.get("message") or "").strip()
+    meta = _progress_meta(latest, snap)
+    view.update({
+        "status": status,
+        "stage": raw_stage or stage,
+        "taskId": task_id,
+        "projectName": project,
+        "meta": meta,
+    })
+
+    if status == job.STATUS_SUCCESS:
+        percent = 100
+        view.update({
+            "mode": "success",
+            "stage": raw_stage or job.STAGE_COMPLETED,
+            "stepIndex": len(AUTO_PROGRESS_STEPS) - 1,
+            "stepKey": AUTO_PROGRESS_STEPS[-1][0],
+            "percent": percent,
+            "progressText": "全部 7 个步骤已完成 · 100%",
+            "title": "任务已完成",
+            "badgeText": "已完成",
+            "badgeTone": "success",
+            "progressTone": "success",
+            "message": message or "结果已上传平台并完成机型解析/保存。",
+            "alert": "",
+            "showResume": False,
+            "steps": _progress_steps(-1, "done", success=True),
+        })
+        return view
+
+    if status == job.STATUS_PENDING:
+        percent = 4
+        active = step_index if step_index >= 0 else 0
+        step_key = AUTO_PROGRESS_STEPS[active][0]
+        view.update({
+            "mode": "pending",
+            "stepIndex": active,
+            "stepKey": step_key,
+            "percent": percent,
+            "progressText": "已排队 · 等待执行 · {}%".format(percent),
+            "title": "任务已排队：等待执行",
+            "badgeText": "排队中",
+            "badgeTone": "info",
+            "progressTone": "info",
+            "message": message or "任务已受理，等待自动模式执行。",
+            "steps": _progress_steps(active, "active"),
+        })
+        return view
+
+    if status == job.STATUS_BLOCKED:
+        percent = _progress_percent(stage, latest, status)
+        active = step_index
+        step_key = AUTO_PROGRESS_STEPS[active][0] if active >= 0 else ""
+        detail = str(latest.get("detail") or "").strip()
+        error = str(latest.get("error") or "").strip()
+        code = str(latest.get("errorCode") or "").strip()
+        reason = detail or error
+        if code and reason:
+            alert = "待人工原因（{}）：{}".format(code, reason)
+        elif reason:
+            alert = "待人工原因：{}".format(reason)
+        else:
+            alert = "任务已暂停，请补齐材料后点击「继续此任务」。"
+        if active >= 0:
+            label = AUTO_PROGRESS_STEPS[active][1]
+            progress_text = "第 {}/7 步 · {}（已暂停 · {}%）".format(
+                active + 1, label, percent)
+        else:
+            progress_text = "已暂停 · {}%".format(percent)
+        view.update({
+            "mode": "blocked",
+            "stepIndex": active,
+            "stepKey": step_key,
+            "percent": percent,
+            "progressText": progress_text,
+            "title": "任务已暂停：等待人工补充材料",
+            "badgeText": "待人工",
+            "badgeTone": "warning",
+            "progressTone": "warning",
+            "message": message or "请补齐项目 00-原始输入 后点击「继续此任务」。",
+            "alert": alert,
+            "showResume": True,
+            "steps": _progress_steps(active, "blocked"),
+        })
+        return view
+
+    if status == job.STATUS_CANCELED:
+        percent = _progress_percent(stage, latest, status)
+        active = step_index
+        step_key = AUTO_PROGRESS_STEPS[active][0] if active >= 0 else ""
+        if active >= 0:
+            label = AUTO_PROGRESS_STEPS[active][1]
+            progress_text = "第 {}/7 步 · {}（已取消 · {}%）".format(
+                active + 1, label, percent)
+        else:
+            progress_text = "已取消 · {}%".format(percent)
+        view.update({
+            "mode": "canceled",
+            "stepIndex": active,
+            "stepKey": step_key,
+            "percent": percent,
+            "progressText": progress_text,
+            "title": "任务已取消",
+            "badgeText": "已取消",
+            "badgeTone": "muted",
+            "progressTone": "warning",
+            "message": message or "任务已被取消。",
+            "alert": "",
+            "showResume": False,
+            "steps": _progress_steps(active, "canceled"),
+        })
+        return view
+
+    if status == job.STATUS_RUNNING:
+        percent = _progress_percent(stage, latest, status)
+        active = step_index
+        step_key = AUTO_PROGRESS_STEPS[active][0] if active >= 0 else ""
+        if active >= 0:
+            label = AUTO_PROGRESS_STEPS[active][1]
+            progress_text = "第 {}/7 步 · {} · {}%".format(
+                active + 1, label, percent)
+            title = _AUTO_STAGE_VERB.get(stage) or "正在{}".format(label)
+        else:
+            progress_text = "运行中 · {}%".format(percent)
+            title = "自动任务运行中"
+        view.update({
+            "mode": "running",
+            "stepIndex": active,
+            "stepKey": step_key,
+            "percent": percent,
+            "progressText": progress_text,
+            "title": title,
+            "badgeText": "运行中",
+            "badgeTone": "primary",
+            "progressTone": "progress",
+            "message": message or "{}…".format(title),
+            "alert": "",
+            "showResume": False,
+            "steps": _progress_steps(active, "active"),
+        })
+        return view
+
+    # failed 或未知状态：按失败展示，保留原阶段的不完整进度，绝不显示 100%。
+    percent = _progress_percent(stage, latest, status)
+    active = step_index
+    step_key = AUTO_PROGRESS_STEPS[active][0] if active >= 0 else ""
+    detail = str(latest.get("detail") or "").strip()
+    error = str(latest.get("error") or "").strip()
+    reason = detail or error
+    alert = ("失败详情：{}".format(reason) if reason
+             else "任务执行失败，请查看运行日志或任务状态详情。")
+    if active >= 0:
+        label = AUTO_PROGRESS_STEPS[active][1]
+        progress_text = "第 {}/7 步 · {}（失败 · {}%）".format(
+            active + 1, label, percent)
+    else:
+        progress_text = "执行失败 · {}%".format(percent)
+    view.update({
+        "mode": "failed",
+        "stepIndex": active,
+        "stepKey": step_key,
+        "percent": percent,
+        "progressText": progress_text,
+        "title": "任务执行失败",
+        "badgeText": "执行失败",
+        "badgeTone": "danger",
+        "progressTone": "danger",
+        "message": message or "任务执行失败。",
+        "alert": alert,
+        "showResume": False,
+        "steps": _progress_steps(active, "failed"),
+    })
+    return view
+
+
 def _local_ip() -> str:
     try:
         probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)

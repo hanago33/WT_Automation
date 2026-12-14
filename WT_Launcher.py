@@ -3820,6 +3820,7 @@ class _WizardProgressBar(tk.Canvas):
         self._indeterminate = False
         self._phase = 0.0
         self._tone = "progress"
+        self._caption = ""
         self._timer_id = None
         self._destroyed = False
         self._track_id = None
@@ -3967,8 +3968,15 @@ class _WizardProgressBar(tk.Canvas):
                "warning": "warning", "info": "info"}.get(self._tone, "info")
         return self._theme.get(key, "#0284c7")
 
+    def set_caption(self, text):
+        """覆盖中央药丸文案（自动模式遮罩用来显示 7 步进度）。"""
+        self._caption = str(text or "")
+        self._redraw()
+
     def display_text(self):
         """当前中央文字（测试与可访问性共用；不读 Tk item）。"""
+        if self._caption:
+            return self._caption
         steps = int(round(self._value))
         total = int(round(self._maximum))
         steps = max(0, min(total, steps))
@@ -6210,15 +6218,18 @@ class LauncherApp:
             return True
 
     @staticmethod
-    def _iter_widget_tree(widget):
-        """深度优先遍历 widget 的所有子孙（含自身）。"""
+    def _iter_widget_tree(widget, skip_root=None):
+        """深度优先遍历 widget 的所有子孙（含自身）；可跳过整棵子树。"""
+        if skip_root is not None and widget is skip_root:
+            return
         yield widget
         try:
             children = list(widget.winfo_children())
         except Exception:  # noqa: BLE001 —— 已销毁控件直接跳过
             return
         for child in children:
-            for item in LauncherApp._iter_widget_tree(child):
+            for item in LauncherApp._iter_widget_tree(
+                    child, skip_root=skip_root):
                 yield item
 
     def _wizard_apply_focus_ring(self, widget, focused):
@@ -11308,12 +11319,15 @@ class LauncherApp:
         frame = getattr(self, "_wizard_manual_frame", None)
         if frame is None:
             return
+        # 遮罩卡片本身含「继续此任务」按钮，锁定手工区时必须跳过整棵遮罩子树，
+        # 否则遮罩内按钮也会被 takefocus=0，键盘用户无法触发人工续跑。
+        mask = getattr(self, "_wizard_auto_mask", None)
         if locked:
             saved = getattr(self, "_wizard_mask_takefocus", None)
             if not isinstance(saved, dict):
                 saved = {}
                 self._wizard_mask_takefocus = saved
-            for widget in self._iter_widget_tree(frame):
+            for widget in self._iter_widget_tree(frame, skip_root=mask):
                 if widget in saved:
                     continue
                 try:
@@ -11355,6 +11369,167 @@ class LauncherApp:
         self._auto_mode_refresh_after_id = None
         self._auto_mode_update_status()
 
+    def _auto_mode_paint_mask_progress(self, view):
+        """把自动模式进度视图绘制到锁定遮罩卡片（控件未构建时静默跳过）。"""
+        if not isinstance(view, dict):
+            return
+        self._auto_mode_progress_view = dict(view)
+        theme = getattr(self, "theme", {}) or {}
+        muted = theme.get("muted", "#64748b")
+        card_bg = theme.get("card", "#ffffff")
+        panel_soft = theme.get("panel_soft", "#f8fafc")
+
+        def _set_var(name, value):
+            var = getattr(self, name, None)
+            if var is None:
+                return
+            try:
+                var.set(str(value or ""))
+            except Exception:  # noqa: BLE001
+                pass
+
+        def _tone_pair(tone):
+            pairs = {
+                "primary": (theme.get("primary_soft", "#dbeafe"),
+                            theme.get("primary_text", "#1e40af")),
+                "success": (theme.get("success_soft", "#d1fae5"),
+                            theme.get("success_text", "#065f46")),
+                "warning": (theme.get("warning_soft", "#fef3c7"),
+                            theme.get("warning_text", "#92400e")),
+                "danger": (theme.get("danger_soft", "#fee2e2"),
+                           theme.get("danger_text", "#991b1b")),
+                "info": (theme.get("info_soft", "#e0f2fe"),
+                         theme.get("info_text", "#075985")),
+                "muted": (theme.get("toolbar", "#f1f5f9"), muted),
+            }
+            return pairs.get(str(tone or "muted"), pairs["muted"])
+
+        _set_var("_auto_mask_title_var", view.get("title"))
+        _set_var("_auto_mask_meta_var", view.get("meta"))
+        _set_var("_auto_mask_message_var", view.get("message"))
+
+        badge = getattr(self, "_auto_mask_badge", None)
+        if badge is not None:
+            badge_bg, badge_fg = _tone_pair(view.get("badgeTone"))
+            try:
+                badge.config(
+                    text=str(view.get("badgeText") or ""),
+                    bg=badge_bg, fg=badge_fg)
+            except Exception:  # noqa: BLE001
+                pass
+
+        steps = getattr(self, "_auto_mask_steps", None) or []
+        step_items = view.get("steps")
+        if not isinstance(step_items, list):
+            step_items = []
+        state_styles = {
+            "pending": (panel_soft, muted, "{} {}"),
+            "active": (theme.get("primary_soft", "#dbeafe"),
+                       theme.get("primary_text", "#1e40af"), "● {}"),
+            "done": (theme.get("success_soft", "#d1fae5"),
+                     theme.get("success_text", "#065f46"), "✓ {}"),
+            "blocked": (theme.get("warning_soft", "#fef3c7"),
+                        theme.get("warning_text", "#92400e"), "! {}"),
+            "failed": (theme.get("danger_soft", "#fee2e2"),
+                       theme.get("danger_text", "#991b1b"), "✕ {}"),
+            "canceled": (theme.get("toolbar", "#f1f5f9"), muted, "– {}"),
+        }
+        for idx, lbl in enumerate(steps):
+            item = {}
+            if idx < len(step_items) and isinstance(step_items[idx], dict):
+                item = step_items[idx]
+            state = str(item.get("state") or "pending")
+            step_bg, step_fg, pattern = state_styles.get(
+                state, state_styles["pending"])
+            fallback_label = (
+                wt_auto_mode.AUTO_PROGRESS_STEPS[idx][1]
+                if idx < len(wt_auto_mode.AUTO_PROGRESS_STEPS) else "")
+            base = "{} {}".format(
+                idx + 1, item.get("label") or fallback_label)
+            try:
+                lbl.config(text=pattern.format(base),
+                           bg=step_bg, fg=step_fg)
+            except Exception:  # noqa: BLE001
+                pass
+
+        progress = getattr(self, "_auto_mask_progress", None)
+        if progress is not None:
+            try:
+                progress.config(
+                    maximum=100, value=float(view.get("percent") or 0))
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                tone = str(view.get("progressTone") or "info")
+                setter = getattr(progress, "set_tone", None)
+                if callable(setter):
+                    setter(tone)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                caption = str(view.get("progressText") or "")
+                caption_setter = getattr(progress, "set_caption", None)
+                if callable(caption_setter):
+                    caption_setter(caption)
+            except Exception:  # noqa: BLE001
+                pass
+
+        alert_frame = getattr(self, "_auto_mask_alert_frame", None)
+        alert_text = str(view.get("alert") or "").strip()
+        if alert_frame is not None:
+            alert_label = getattr(self, "_auto_mask_alert_label", None)
+            actions = getattr(self, "_auto_mask_actions", None)
+            try:
+                if alert_text:
+                    mode = str(view.get("mode") or "")
+                    if mode == "service_stopped":
+                        alert_bg = theme.get("warning_soft", "#fef3c7")
+                        alert_fg = theme.get("warning_text", "#92400e")
+                        alert_br = theme.get("warning", "#d97706")
+                    elif mode in ("failed", "service_error"):
+                        alert_bg = theme.get("danger_soft", "#fee2e2")
+                        alert_fg = theme.get("danger_text", "#991b1b")
+                        alert_br = theme.get("danger", "#dc2626")
+                    elif mode == "blocked":
+                        alert_bg = theme.get("warning_soft", "#fef3c7")
+                        alert_fg = theme.get("warning_text", "#92400e")
+                        alert_br = theme.get("warning", "#d97706")
+                    else:
+                        alert_bg = theme.get("info_soft", "#e0f2fe")
+                        alert_fg = theme.get("info_text", "#075985")
+                        alert_br = theme.get("info", "#0284c7")
+                    alert_frame.config(
+                        bg=alert_bg, highlightbackground=alert_br)
+                    if alert_label is not None:
+                        alert_label.config(bg=alert_bg, fg=alert_fg)
+                    _set_var("_auto_mask_alert_var", alert_text)
+                    if not alert_frame.winfo_manager():
+                        if actions is not None and actions.winfo_manager():
+                            alert_frame.pack(
+                                fill=tk.X,
+                                pady=(wt_dpi.scale(8), 0), before=actions)
+                        else:
+                            alert_frame.pack(
+                                fill=tk.X, pady=(wt_dpi.scale(8), 0))
+                else:
+                    if alert_frame.winfo_manager():
+                        alert_frame.pack_forget()
+                    _set_var("_auto_mask_alert_var", "")
+            except Exception:  # noqa: BLE001
+                pass
+
+        resume_btn = getattr(self, "_auto_mask_resume_btn", None)
+        if resume_btn is not None:
+            try:
+                if bool(view.get("showResume")):
+                    if not resume_btn.winfo_manager():
+                        resume_btn.pack(side=tk.LEFT)
+                    resume_btn.config(state=tk.NORMAL)
+                elif resume_btn.winfo_manager():
+                    resume_btn.pack_forget()
+            except Exception:  # noqa: BLE001
+                pass
+
     def _auto_mode_update_status(self, snapshot=None):
         var = getattr(self, "auto_mode_status_var", None)
         if var is None:
@@ -11389,10 +11564,17 @@ class LauncherApp:
                     label.config(fg=self.theme.get("muted"))
                 except Exception:  # noqa: BLE001
                     pass
+            try:
+                self._auto_mode_paint_mask_progress(
+                    wt_auto_mode.format_auto_mode_progress(None))
+            except Exception:  # noqa: BLE001
+                pass
             return
         ctrl = self._auto_mode_controller()
         snap = snapshot if snapshot is not None else ctrl.snapshot()
-        self._auto_mode_last_snapshot = snap or {}
+        if snap is None:
+            snap = {}
+        self._auto_mode_last_snapshot = snap
         if not snap.get("running"):
             var.set("自动模式：服务未启动{}".format(
                 "（{}）".format(snap.get("lastError") or ctrl.last_error)
@@ -11432,6 +11614,11 @@ class LauncherApp:
                 label.config(fg=color)
             except Exception:  # noqa: BLE001
                 pass
+        try:
+            self._auto_mode_paint_mask_progress(
+                wt_auto_mode.format_auto_mode_progress(snap))
+        except Exception:  # noqa: BLE001 —— 遮罩展示失败不影响状态轮询
+            pass
         if state == "error":
             self._append_log("自动模式状态：{}".format(var.get()), tag="warning")
         self._auto_mode_schedule_refresh()

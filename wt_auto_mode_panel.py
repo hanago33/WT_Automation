@@ -1,10 +1,17 @@
 # encoding: utf-8
 """总控台自动模式设置标签页（嵌入「连接配置」对话框）。
 
-字段与原「自动设置」弹窗一致：工作目录、目标库/vault、监听地址/端口、
-平台可达基址、简单联调 key、执行策略与等待上限/优先级。配置仍写入本机
-``logs/wt_auto_mode.json``（``logs/`` 已 gitignore）；本模块不把任何密钥
-写进仓库。
+布局按职责分成三张浅底色卡片：
+  ① 工作区与目标库（蓝）
+  ② 服务与平台联调（绿）：
+       - 通用监听地址/端口/平台可达基址
+       - 2A：HTTP URL 提交模式（simple_key）
+       - 2B：平台开放接口 FilePathId 下载/上传（platform_base_url /
+         platform_api_key / notify_token，以及 4.5/4.6 输入前置获取选项）
+  ③ 执行策略（暖沙）：写库/试运行/Mapping 等待/计算超时与优先级
+
+配置仍写入本机 ``logs/wt_auto_mode.json``（``logs/`` 已 gitignore）；本模块
+不把任何密钥写进仓库。所有既有配置键名保持不变，保证读取旧配置兼容。
 """
 
 import tkinter as tk
@@ -12,6 +19,7 @@ from tkinter import messagebox, ttk
 
 import wt_auto_mode
 import wt_dpi
+import wt_theme
 
 
 def build_auto_mode_tab(app, parent, error=""):
@@ -22,6 +30,7 @@ def build_auto_mode_tab(app, parent, error=""):
     """
     theme = getattr(app, "theme", {}) or {}
     bg = theme.get("bg", "#f8fafc")
+    card_bg = theme.get("card", "#ffffff")
     text = theme.get("text", "#0f172a")
     muted = theme.get("muted", "#64748b")
     border = theme.get("border", "#e2e8f0")
@@ -33,6 +42,7 @@ def build_auto_mode_tab(app, parent, error=""):
     frame = tk.Frame(parent, bg=bg)
     frame.pack(fill=tk.BOTH, expand=True, padx=18, pady=12)
 
+    # ── 固定头部 ──────────────────────────────────────────────────────
     tk.Label(
         frame, text="自动模式：平台开始信号 → 自动全链构建",
         bg=bg, fg=text, font=("Microsoft YaHei UI", 14, "bold"), anchor="w",
@@ -51,26 +61,140 @@ def build_auto_mode_tab(app, parent, error=""):
             anchor="w", justify="left", wraplength=wt_dpi.scale(880),
         ).pack(fill=tk.X, pady=(0, 4))
 
-    vars_ = {}
-    setattr(app, "_auto_mode_settings_vars", vars_)
+    # ── 可滚动的卡片内容区（窗口较矮时仍能看到保存按钮）──────────────
+    scroll_wrap = tk.Frame(frame, bg=bg)
+    scroll_wrap.pack(fill=tk.BOTH, expand=True, pady=(6, 0))
+    canvas = tk.Canvas(
+        scroll_wrap, bg=bg, highlightthickness=0, bd=0,
+        height=wt_dpi.scale(640),
+    )
+    vbar = wt_theme.create_modern_scrollbar(
+        scroll_wrap, orient="vertical", command=canvas.yview)
+    canvas.configure(yscrollcommand=vbar.set)
+    canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+    vbar.pack(side=tk.RIGHT, fill=tk.Y)
+    body = tk.Frame(canvas, bg=bg)
+    body_id = canvas.create_window((0, 0), window=body, anchor="nw")
 
-    def _section(title):
-        wrap = tk.Frame(frame, bg=bg)
-        wrap.pack(fill=tk.X, pady=(6, 0))
+    def _on_body_configure(_event=None):
+        try:
+            canvas.configure(scrollregion=canvas.bbox("all"))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_canvas_configure(event):
+        try:
+            canvas.itemconfigure(body_id, width=max(1, int(event.width)))
+        except Exception:  # noqa: BLE001
+            pass
+
+    body.bind("<Configure>", _on_body_configure)
+    canvas.bind("<Configure>", _on_canvas_configure)
+
+    def _on_mousewheel(event):
+        try:
+            delta = int(getattr(event, "delta", 0) or 0)
+            if delta:
+                canvas.yview_scroll(int(-1 * (delta / 120)), "units")
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _bind_mousewheel(widget):
+        try:
+            widget.bind("<MouseWheel>", _on_mousewheel, add="+")
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            for child in widget.winfo_children():
+                _bind_mousewheel(child)
+        except Exception:  # noqa: BLE001
+            pass
+
+    vars_ = {}
+    rows = {}
+    checkbuttons = {}
+    setattr(app, "_auto_mode_settings_vars", vars_)
+    setattr(app, "_auto_mode_settings_rows", rows)
+    setattr(app, "_auto_mode_settings_checkbuttons", checkbuttons)
+
+    cards = {}
+    subcards = {}
+    setattr(app, "_auto_mode_settings_cards", cards)
+    setattr(app, "_auto_mode_settings_subcards", subcards)
+
+    def _card(key, title, subtitle, tint_key, border_key):
+        tint = theme.get(tint_key, card_bg)
+        border_color = theme.get(border_key, border)
+        card = tk.Frame(
+            body, bg=tint, padx=wt_dpi.scale(16), pady=wt_dpi.scale(12),
+            highlightthickness=1, highlightbackground=border_color,
+        )
+        card.pack(fill=tk.X, pady=(0, wt_dpi.scale(12)))
+        cards[key] = card
+        head = tk.Frame(card, bg=tint)
+        head.pack(fill=tk.X, anchor="w")
         tk.Label(
-            wrap, text=title, bg=bg, fg=theme.get("text_secondary", "#334155"),
+            head, text=title, bg=tint, fg=text,
+            font=("Microsoft YaHei UI", 11, "bold"), anchor="w",
+        ).pack(side=tk.LEFT)
+        if subtitle:
+            tk.Label(
+                head, text=subtitle, bg=tint, fg=muted,
+                font=("Microsoft YaHei UI", 9), anchor="w",
+            ).pack(side=tk.LEFT, padx=(wt_dpi.scale(10), 0))
+        inner = tk.Frame(card, bg=tint)
+        inner.pack(fill=tk.X, pady=(wt_dpi.scale(8), 0))
+        return inner, tint
+
+    def _subcard(parent_frame, key, badge_text, badge_tone, title, subtitle,
+                 accent_color):
+        sub_bg = card_bg
+        wrap = tk.Frame(
+            parent_frame, bg=sub_bg, padx=wt_dpi.scale(12),
+            pady=wt_dpi.scale(10), highlightthickness=1,
+            highlightbackground=theme.get("border", border),
+        )
+        wrap.pack(fill=tk.X, pady=(wt_dpi.scale(4), wt_dpi.scale(10)))
+        subcards[key] = wrap
+        accent = tk.Frame(wrap, bg=accent_color, height=wt_dpi.scale(3))
+        accent.pack(fill=tk.X, pady=(0, wt_dpi.scale(6)))
+        head = tk.Frame(wrap, bg=sub_bg)
+        head.pack(fill=tk.X)
+        tone_map = {
+            "info": (theme.get("info_soft", "#e0f2fe"),
+                     theme.get("info_text", "#075985")),
+            "primary": (theme.get("primary_soft", "#dbeafe"),
+                        theme.get("primary_text", "#1e40af")),
+            "success": (theme.get("success_soft", "#d1fae5"),
+                        theme.get("success_text", "#065f46")),
+        }
+        badge_bg, badge_fg = tone_map.get(badge_tone, tone_map["info"])
+        tk.Label(
+            head, text=badge_text, bg=badge_bg, fg=badge_fg,
+            font=("Microsoft YaHei UI", 8, "bold"), padx=8, pady=2,
+        ).pack(side=tk.LEFT)
+        tk.Label(
+            head, text=title, bg=sub_bg, fg=text,
             font=("Microsoft YaHei UI", 10, "bold"), anchor="w",
-        ).pack(fill=tk.X, pady=(0, 2))
-        body = tk.Frame(wrap, bg=bg)
-        body.pack(fill=tk.X)
-        return body
+        ).pack(side=tk.LEFT, padx=(wt_dpi.scale(8), 0))
+        if subtitle:
+            tk.Label(
+                wrap, text=subtitle, bg=sub_bg, fg=muted,
+                font=("Microsoft YaHei UI", 9), anchor="w", justify="left",
+                wraplength=wt_dpi.scale(760),
+            ).pack(fill=tk.X, pady=(wt_dpi.scale(4), wt_dpi.scale(4)))
+        inner = tk.Frame(wrap, bg=sub_bg)
+        inner.pack(fill=tk.X)
+        return inner
 
     def _entry(section, key, label, value="", browse=False, hint="",
                secret=False):
-        row = tk.Frame(section, bg=bg)
-        row.pack(fill=tk.X, pady=(2, 0))
+        section_bg = str(section.cget("bg"))
+        row = tk.Frame(section, bg=section_bg)
+        row.pack(fill=tk.X, pady=(wt_dpi.scale(2), 0))
+        rows[key] = row
         tk.Label(
-            row, text=label, bg=bg, fg=text, width=22, anchor="w",
+            row, text=label, bg=section_bg, fg=text, width=24, anchor="w",
             font=("Microsoft YaHei UI", 9, "bold"),
         ).pack(side=tk.LEFT)
         var = tk.StringVar(value=str(value or ""))
@@ -97,10 +221,26 @@ def build_auto_mode_tab(app, parent, error=""):
             ).pack(side=tk.LEFT, padx=(6, 0))
         if hint:
             tk.Label(
-                section, text=hint, bg=bg, fg=muted,
+                section, text=hint, bg=section_bg, fg=muted,
                 font=("Microsoft YaHei UI", 8), anchor="w", justify="left",
                 wraplength=wt_dpi.scale(800),
-            ).pack(fill=tk.X, pady=(0, 1))
+            ).pack(fill=tk.X, pady=(0, wt_dpi.scale(1)))
+
+    def _checkbutton(section, key, label, var, pack_side=None, wrap=0):
+        section_bg = str(section.cget("bg"))
+        cb = tk.Checkbutton(
+            section, text=label, variable=var, bg=section_bg, fg=text,
+            selectcolor="#ffffff", activebackground=section_bg,
+            activeforeground=text, font=("Microsoft YaHei UI", 9),
+            cursor="hand2", anchor="w", justify="left",
+            wraplength=wrap if wrap else 0,
+        )
+        if pack_side:
+            cb.pack(side=pack_side, padx=(0, 14))
+        else:
+            cb.pack(fill=tk.X, pady=1)
+        checkbuttons[key] = cb
+        return cb
 
     db_default = str(cfg.target_db or "").strip()
     if not db_default:
@@ -113,7 +253,12 @@ def build_auto_mode_tab(app, parent, error=""):
         if vault_var is not None:
             vault_default = str(vault_var.get() or "").strip()
 
-    storage = _section("① 工作区与目标库")
+    # ── ① 工作区与目标库 ──────────────────────────────────────────────
+    storage, _storage_bg = _card(
+        "storage", "① 工作区与目标库",
+        "输入/输出目录与目标 MUP 库、vault",
+        "card_step1", "card_step1_border",
+    )
     _entry(
         storage, "workspace", "WT Automation 工作目录",
         cfg.workspace_root or wt_auto_mode.DEFAULT_WORKSPACE, browse=True,
@@ -126,61 +271,119 @@ def build_auto_mode_tab(app, parent, error=""):
         storage, "vault", "目标 vault", vault_default,
         hint="保持现有 ftp:// 内网地址或本地路径。")
 
-    service = _section("② 服务与平台联调")
+    # ── ② 服务与平台联调 ──────────────────────────────────────────────
+    service, service_bg = _card(
+        "service", "② 服务与平台联调",
+        "通用监听地址 + 2A / 2B 两种对接模式（可同时保留配置）",
+        "card_step2", "card_step2_border",
+    )
+    tk.Label(
+        service, text="通用监听（两种接入模式共用）",
+        bg=service_bg, fg=theme.get("text_secondary", "#334155"),
+        font=("Microsoft YaHei UI", 9, "bold"), anchor="w",
+    ).pack(fill=tk.X, pady=(0, wt_dpi.scale(2)))
     _entry(service, "host", "监听地址", cfg.host or "0.0.0.0",
            hint="HTTP 服务监听地址（自动模式开启后拉起）。")
     _entry(service, "port", "监听端口", cfg.port or 8770)
     _entry(service, "public_base_url", "平台可达基址（可选）",
            cfg.public_base_url,
            hint="如 http://<执行机IP>:8770；留空按本机内网 IP 推导。")
-    _entry(service, "simple_key", "平台简单联调 key", cfg.simple_key,
-           hint="平台 POST /simple/jobs?key=...，结果固定链接也用它。")
+
+    http_inner = _subcard(
+        service, "http_url", "2A", "info",
+        "HTTP URL 提交模式（/simple 与 /api/jobs）",
+        "平台或联调工具直接把输入 zip URL 提交到本机服务；/simple 使用下面的 "
+        "simple_key 鉴权，/api/jobs 使用自动生成的控制面 token；结果通过固定"
+        "链接或签名 URL 下载。",
+        theme.get("info", "#0284c7"),
+    )
     _entry(
-        service, "platform_base_url", "平台 API 基址（BASE_URL）",
+        http_inner, "simple_key", "简单联调 key（simple_key）",
+        cfg.simple_key,
+        hint="仅 2A 的 /simple 接口使用：平台 POST /simple/jobs?key=...，"
+             "固定结果链接 /simple/result.zip?key=... 也用它；留空保存时会自动生成。")
+
+    platform_inner = _subcard(
+        service, "platform_openapi", "2B", "primary",
+        "平台开放接口（FilePathId 下载 / 上传）",
+        "平台通过 /platform/signal 触发任务；执行机用开放接口按 filePathId "
+        "拉取项目输入，完成后上传 6 件成果并解析/保存机型。",
+        theme.get("primary", "#2563eb"),
+    )
+    _entry(
+        platform_inner, "platform_base_url", "平台 API 基址（BASE_URL）",
         cfg.platform_base_url,
-        hint="平台开放接口基址，如 http://<平台地址>；实际调用 "
+        hint="仅 2B 使用：平台开放接口基址，如 http://<平台地址>；实际调用 "
              "{BASE_URL}/open/v1/...（文件清单/下载/上传/任务）。")
     _entry(
-        service, "platform_api_key", "平台 X-API-Key", cfg.platform_api_key,
-        secret=True,
+        platform_inner, "platform_api_key", "平台 X-API-Key",
+        cfg.platform_api_key, secret=True,
         hint="平台开放接口鉴权密钥（请求头 X-API-Key）；只保存在本机配置。")
     _entry(
-        service, "notify_token", "信号校验 X-Notify-Token（可选）",
+        platform_inner, "notify_token", "信号校验 X-Notify-Token（可选）",
         cfg.notify_token, secret=True,
         hint="平台 POST /platform/signal 携带；留空则不校验该请求头。")
 
-    policy = _section("③ 执行策略")
-    opts = tk.Frame(policy, bg=bg)
-    opts.pack(fill=tk.X, pady=(2, 2))
+    platform_bg = str(platform_inner.cget("bg"))
+    tk.Frame(platform_inner, bg=border, height=1).pack(
+        fill=tk.X, pady=(wt_dpi.scale(8), wt_dpi.scale(6)))
+    tk.Label(
+        platform_inner,
+        text="平台输入前置获取（仅在自动模式「获取输入」阶段执行，不属于成果上传）",
+        bg=platform_bg, fg=theme.get("text_secondary", "#334155"),
+        font=("Microsoft YaHei UI", 9, "bold"), anchor="w", justify="left",
+        wraplength=wt_dpi.scale(760),
+    ).pack(fill=tk.X, pady=(0, wt_dpi.scale(2)))
+    corrected_var = tk.BooleanVar(
+        value=bool(cfg.platform_fetch_corrected))
+    matrix_var = tk.BooleanVar(value=bool(cfg.platform_fetch_matrix))
+    _checkbutton(
+        platform_inner, "platform_fetch_corrected",
+        "前置获取：提交平台 4.5 订正测风数据任务（取回订正序列 .tim 输入）",
+        corrected_var, wrap=wt_dpi.scale(740))
+    _checkbutton(
+        platform_inner, "platform_fetch_matrix",
+        "前置获取：提交平台 4.6 湍流矩阵任务（取回 TI / TISD 输入）",
+        matrix_var, wrap=wt_dpi.scale(740))
+    note_bg = theme.get("info_soft", "#e0f2fe")
+    note = tk.Frame(platform_inner, bg=note_bg, padx=wt_dpi.scale(8),
+                    pady=wt_dpi.scale(6))
+    note.pack(fill=tk.X, pady=(wt_dpi.scale(6), 0))
+    tk.Label(
+        note,
+        text="说明：上面两项只决定“获取输入”阶段是否调用平台 4.5 / 4.6 任务，"
+             "把订正测风数据、湍流矩阵取回为本地计算用的中间输入；它们不是结果"
+             "上传步骤，也不会额外上传文件。\n"
+             "最终上传固定为 6 件交付物（filePathId 101–106）：综合1总表、"
+             "综合1 IEC 总结、综合2 IEC 总结、综合3 IEC 总结、综合1风频矩阵、"
+             "综合1湍流强度矩阵，不受这里勾选影响。",
+        bg=note_bg, fg=theme.get("info_text", "#075985"),
+        font=("Microsoft YaHei UI", 8), anchor="w", justify="left",
+        wraplength=wt_dpi.scale(740),
+    ).pack(fill=tk.X)
+
+    # ── ③ 执行策略 ────────────────────────────────────────────────────
+    policy, policy_bg = _card(
+        "policy", "③ 执行策略",
+        "写库/试运行/Mapping 等待与计算作业参数",
+        "card_step3", "card_step3_border",
+    )
+    opts = tk.Frame(policy, bg=policy_bg)
+    opts.pack(fill=tk.X, pady=(wt_dpi.scale(2), wt_dpi.scale(2)))
     prod_var = tk.BooleanVar(value=bool(cfg.allow_production_write))
     dry_var = tk.BooleanVar(value=bool(cfg.dry_run_first))
     skip_var = tk.BooleanVar(value=bool(cfg.skip_mapping_wait))
-    corrected_var = tk.BooleanVar(value=bool(cfg.platform_fetch_corrected))
-    matrix_var = tk.BooleanVar(value=bool(cfg.platform_fetch_matrix))
-    for label, var in (
-            ("允许写入主库", prod_var),
-            ("先 dry-run 再正式写库", dry_var),
-            ("跳过等待综合4 Mapping", skip_var)):
-        tk.Checkbutton(
-            opts, text=label, variable=var, bg=bg, fg=text,
-            selectcolor="#ffffff", activebackground=bg, activeforeground=text,
-            font=("Microsoft YaHei UI", 9), cursor="hand2",
-        ).pack(side=tk.LEFT, padx=(0, 14))
-    platform_opts = tk.Frame(policy, bg=bg)
-    platform_opts.pack(fill=tk.X, pady=(0, 2))
-    for label, var in (
-            ("自动提交平台订正测风数据任务", corrected_var),
-            ("自动提交平台湍流矩阵任务", matrix_var)):
-        tk.Checkbutton(
-            platform_opts, text=label, variable=var, bg=bg, fg=text,
-            selectcolor="#ffffff", activebackground=bg, activeforeground=text,
-            font=("Microsoft YaHei UI", 9), cursor="hand2",
-        ).pack(side=tk.LEFT, padx=(0, 14))
-    timeout_row = tk.Frame(policy, bg=bg)
-    timeout_row.pack(fill=tk.X, pady=(2, 0))
+    for key, label, var in (
+            ("allow_production_write", "允许写入主库", prod_var),
+            ("dry_run_first", "先 dry-run 再正式写库", dry_var),
+            ("skip_mapping_wait", "跳过等待综合4 Mapping", skip_var)):
+        _checkbutton(opts, key, label, var, pack_side=tk.LEFT)
+
+    timeout_row = tk.Frame(policy, bg=policy_bg)
+    timeout_row.pack(fill=tk.X, pady=(wt_dpi.scale(6), 0))
     tk.Label(
         timeout_row, text="CFD/综合等待上限（小时）",
-        bg=bg, fg=text, font=("Microsoft YaHei UI", 9, "bold"),
+        bg=policy_bg, fg=text, font=("Microsoft YaHei UI", 9, "bold"),
     ).pack(side=tk.LEFT)
     timeout_var = tk.StringVar(
         value="{:g}".format(float(cfg.send_timeout_min or 1440) / 60.0))
@@ -191,7 +394,7 @@ def build_auto_mode_tab(app, parent, error=""):
     ).pack(side=tk.LEFT, padx=(6, 12), ipady=2)
     priority_var = tk.StringVar(value=cfg.send_priority or "MEDIUM")
     tk.Label(
-        timeout_row, text="作业优先级", bg=bg, fg=text,
+        timeout_row, text="作业优先级", bg=policy_bg, fg=text,
         font=("Microsoft YaHei UI", 9, "bold"),
     ).pack(side=tk.LEFT)
     ttk.Combobox(
@@ -200,6 +403,15 @@ def build_auto_mode_tab(app, parent, error=""):
         font=("Microsoft YaHei UI", 9),
     ).pack(side=tk.LEFT, padx=(6, 0))
 
+    setattr(app, "_auto_mode_settings_bool_vars", {
+        "allow_production_write": prod_var,
+        "dry_run_first": dry_var,
+        "skip_mapping_wait": skip_var,
+        "platform_fetch_corrected": corrected_var,
+        "platform_fetch_matrix": matrix_var,
+    })
+
+    # ── 固定底部：状态 + 操作按钮 ────────────────────────────────────
     initial_status = ("服务运行中；保存将重启自动模式服务。" if ctrl.running
                       else "保存后将立即启动自动模式服务。")
     status_var = tk.StringVar(value=initial_status)
@@ -304,3 +516,8 @@ def build_auto_mode_tab(app, parent, error=""):
         font=("Microsoft YaHei UI", 9),
         activebackground=theme.get("border_dark", "#cbd5e1"),
     ).pack(side=tk.RIGHT, padx=(0, 8))
+
+    # 全部控件创建后再绑定滚轮，避免子控件拦截滚轮导致页面无法滚动。
+    _bind_mousewheel(body)
+    body.update_idletasks()
+    _on_body_configure()

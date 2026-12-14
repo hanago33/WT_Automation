@@ -20,6 +20,7 @@
 import tkinter as tk
 from tkinter import ttk
 
+import wt_auto_mode
 import wt_dpi
 import wt_theme
 
@@ -1319,34 +1320,127 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
     ):
         _tint_subtree(card_widget, theme.get(tint_key), theme.get(border_key), theme)
 
-    # 自动模式遮罩：覆盖整个向导手工区域，避免运行中误改参数。
+    # 自动模式遮罩：覆盖整个向导手工区域，避免运行中误改参数；遮罩卡片内嵌
+    # 7 步可视化进度，由 LauncherApp._auto_mode_update_status 每 2 秒刷新。
+    card_bg = theme["card"]
+    border_color = theme.get("border_dark", "#cbd5e1")
+    muted = theme.get("muted", "#64748b")
+    text_color = theme.get("text", "#0f172a")
+    text_secondary = theme.get("text_secondary", "#334155")
+    mask_width_px = wt_dpi.scale(600)
     mask = tk.Frame(wizard_body, bg=theme["bg"], takefocus=1)
     mask_card = tk.Frame(
-        mask, bg=theme["card"], padx=wt_dpi.scale(36), pady=wt_dpi.scale(26),
-        highlightthickness=1,
-        highlightbackground=theme.get("border_dark", "#cbd5e1"),
+        mask, bg=card_bg, padx=wt_dpi.scale(30), pady=wt_dpi.scale(22),
+        highlightthickness=1, highlightbackground=border_color,
     )
-    mask_card.place(relx=0.5, y=wt_dpi.scale(110), anchor="n")
+    mask_card.place(relx=0.5, y=wt_dpi.scale(90), anchor="n")
+
+    head = tk.Frame(mask_card, bg=card_bg)
+    head.pack(fill=tk.X)
     tk.Label(
-        mask_card, text="🔒",
-        font=("Segoe UI Emoji", 30), bg=theme["card"],
+        head, text="🔒 自动模式",
+        font=("Microsoft YaHei UI", 11, "bold"), bg=card_bg,
         fg=theme.get("primary", "#2563eb"),
-    ).pack()
+    ).pack(side=tk.LEFT)
+    app._auto_mask_badge = tk.Label(
+        head, text="等待任务", bg=theme.get("primary_soft", "#dbeafe"),
+        fg=theme.get("primary_text", "#1e40af"),
+        font=("Microsoft YaHei UI", 8, "bold"), padx=8, pady=2,
+    )
+    app._auto_mask_badge.pack(side=tk.RIGHT)
+
+    app._auto_mask_title_var = tk.StringVar(value="等待平台下发任务")
     tk.Label(
-        mask_card, text="自动模式运行中",
-        font=("Microsoft YaHei UI", 15, "bold"),
-        bg=theme["card"], fg=theme.get("text", "#0f172a"),
-    ).pack(pady=(wt_dpi.scale(6), wt_dpi.scale(4)))
+        mask_card, textvariable=app._auto_mask_title_var,
+        font=("Microsoft YaHei UI", 14, "bold"), bg=card_bg,
+        fg=text_color, anchor="w", justify="left",
+        wraplength=mask_width_px,
+    ).pack(fill=tk.X, pady=(wt_dpi.scale(8), wt_dpi.scale(2)))
+
+    app._auto_mask_meta_var = tk.StringVar(
+        value="平台开始信号 POST 后自动进入全链构建")
+    tk.Label(
+        mask_card, textvariable=app._auto_mask_meta_var,
+        font=("Microsoft YaHei UI", 9), bg=card_bg, fg=muted,
+        anchor="w", justify="left", wraplength=mask_width_px,
+    ).pack(fill=tk.X)
+
+    steps_row = tk.Frame(mask_card, bg=card_bg)
+    steps_row.pack(fill=tk.X, pady=(wt_dpi.scale(12), wt_dpi.scale(2)))
+    app._auto_mask_steps = []
+    for idx, (_step_key, step_label) in enumerate(
+            wt_auto_mode.AUTO_PROGRESS_STEPS):
+        steps_row.columnconfigure(idx, weight=1, uniform="auto_mask_step")
+        step_lbl = tk.Label(
+            steps_row, text="{} {}".format(idx + 1, step_label),
+            bg=theme.get("panel_soft", "#f8fafc"), fg=muted,
+            font=("Microsoft YaHei UI", 8, "bold"),
+            padx=wt_dpi.scale(2), pady=wt_dpi.scale(4),
+            anchor="center", justify="center", wraplength=wt_dpi.scale(76),
+        )
+        step_lbl.grid(
+            row=0, column=idx, sticky="ew",
+            padx=(0 if idx == 0 else 2, 0 if idx == 6 else 2))
+        app._auto_mask_steps.append(step_lbl)
+
+    app._auto_mask_progress = progress_bar(
+        mask_card, theme=theme, maximum=100, value=0,
+        width=mask_width_px, height=wt_dpi.scale(24), bg=card_bg,
+    )
+    app._auto_mask_progress.pack(fill=tk.X, pady=(wt_dpi.scale(8), 0))
+
+    app._auto_mask_message_var = tk.StringVar(
+        value="平台开始信号 POST 后自动进入全链构建。")
+    tk.Label(
+        mask_card, textvariable=app._auto_mask_message_var,
+        font=("Microsoft YaHei UI", 9), bg=card_bg, fg=text_secondary,
+        anchor="w", justify="left", wraplength=mask_width_px,
+    ).pack(fill=tk.X, pady=(wt_dpi.scale(8), 0))
+
+    app._auto_mask_alert_frame = tk.Frame(
+        mask_card, bg=theme.get("warning_soft", "#fef3c7"),
+        padx=wt_dpi.scale(10), pady=wt_dpi.scale(7),
+        highlightthickness=1,
+        highlightbackground=theme.get("warning", "#d97706"),
+    )
+    app._auto_mask_alert_var = tk.StringVar(value="")
+    app._auto_mask_alert_label = tk.Label(
+        app._auto_mask_alert_frame, textvariable=app._auto_mask_alert_var,
+        bg=theme.get("warning_soft", "#fef3c7"),
+        fg=theme.get("warning_text", "#92400e"),
+        font=("Microsoft YaHei UI", 9, "bold"), anchor="w", justify="left",
+        wraplength=mask_width_px - wt_dpi.scale(24),
+    )
+    app._auto_mask_alert_label.pack(fill=tk.X)
+
+    app._auto_mask_actions = tk.Frame(mask_card, bg=card_bg)
+    app._auto_mask_actions.pack(fill=tk.X, pady=(wt_dpi.scale(10), 0))
+    app._auto_mask_resume_btn = tk.Button(
+        app._auto_mask_actions, text="↻ 继续此任务（补齐 00-原始输入 后）",
+        command=app._auto_mode_resume,
+        bg=theme.get("warning", "#d97706"), fg="#ffffff", relief=tk.FLAT,
+        padx=wt_dpi.scale(14), pady=wt_dpi.scale(5), cursor="hand2",
+        font=("Microsoft YaHei UI", 9, "bold"), takefocus=1,
+        activebackground=theme.get("warning_hover", "#b45309"),
+        activeforeground="#ffffff",
+    )
     tk.Label(
         mask_card,
-        text="项目构建向导已锁定，手动参数与运行选项暂时不可编辑。\n"
-             "平台任务会自动执行；如需调整参数，请把上方开关切回「手动」。",
-        font=("Microsoft YaHei UI", 9),
-        bg=theme["card"], fg=theme.get("muted", "#64748b"),
-        justify="center", wraplength=wt_dpi.scale(430),
-    ).pack()
+        text="项目构建向导已锁定，手动参数与运行选项暂时不可编辑；"
+             "如需调整参数，请把上方开关切回「手动」。",
+        font=("Microsoft YaHei UI", 8), bg=card_bg, fg=muted,
+        anchor="w", justify="left", wraplength=mask_width_px,
+    ).pack(fill=tk.X, pady=(wt_dpi.scale(6), 0))
+
     app._wizard_auto_mask = mask
     app._wizard_mask_takefocus = {}
+    seed_paint = getattr(app, "_auto_mode_paint_mask_progress", None)
+    if callable(seed_paint):
+        try:
+            seed_paint(wt_auto_mode.format_auto_mode_progress(
+                getattr(app, "_auto_mode_last_snapshot", None)))
+        except Exception:  # noqa: BLE001 —— 初始进度绘制失败不阻断面板
+            pass
     apply_mask = getattr(app, "_wizard_apply_auto_mask", None)
     if callable(apply_mask):
         try:
