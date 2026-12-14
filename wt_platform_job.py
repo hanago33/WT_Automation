@@ -388,36 +388,15 @@ def fetch_platform_inputs(paths: job.JobPaths, spec: job.JobSpec, config: dict,
                     if target_dir.exists():
                         shutil.rmtree(target_dir)
                     job.safe_extract_zip(zip_path, target_dir)
-                    by_name = {
-                        path.name.lower(): path
-                        for path in target_dir.rglob("*") if path.is_file()
-                    }
-                    intensity = by_name.get("intensity_matrix.txt")
-                    rel_sd = by_name.get("relative_sd_matrix.txt")
-                    mapped = []
-                    if intensity is not None and rel_sd is not None:
-                        ti_target = target_dir / "{}-TI.txt".format(safe_token)
-                        tisd_target = target_dir / "{}-TISD.txt".format(
-                            safe_token)
-                        shutil.copyfile(intensity, ti_target)
-                        shutil.copyfile(rel_sd, tisd_target)
-                        mapped = [
-                            _relative(ti_target, raw_root),
-                            _relative(tisd_target, raw_root),
-                        ]
-                    else:
-                        message = (
-                            "湍流矩阵任务 {} 结果缺少 intensity_matrix.txt/"
-                            "relative_sd_matrix.txt，已跳过".format(tower_no))
-                        report["warnings"].append(message)
+                    # 原始 intensity/relative_sd/manifest 原样保留，规范 TI/TISD
+                    # 文件名由 wt_platform_weather 统一生成（按原始文件名前缀）。
                     extracted = _collect_extracted(
                         target_dir, raw_root, "matrix")
                     report["files"].extend(extracted)
                     entry.update({
                         "status": "done",
                         "archive": _relative(zip_path, paths.root),
-                        "mappedTI": mapped[0] if mapped else "",
-                        "mappedTISD": mapped[1] if len(mapped) > 1 else "",
+                        "extracted": len(extracted),
                     })
                 except job.JobCanceled:
                     raise
@@ -451,6 +430,38 @@ def fetch_platform_inputs(paths: job.JobPaths, spec: job.JobSpec, config: dict,
                         str(exc)) from exc
     else:
         report["warnings"].append("配置跳过平台湍流矩阵任务")
+
+    # 平台气象原始数据 → 规范 tim / TI / TISD（00-原始输入/平台解析/气象数据）
+    report["weather"] = {"matched": False}
+    try:
+        import wt_platform_weather as platform_weather
+        weather_report = platform_weather.prepare_platform_weather(raw_root)
+    except Exception as exc:  # noqa: BLE001
+        raise job.JobFailure(
+            job.STAGE_FETCHING_INPUT, "解析平台气象数据失败", str(exc)) from exc
+    if isinstance(weather_report, dict) and weather_report.get("matched"):
+        job.write_json_atomic(
+            paths.logs / "platform_weather_report.json", weather_report)
+        report["weather"] = {
+            "matched": True,
+            "towers": weather_report.get("towers") or [],
+            "timCount": len(weather_report.get("timFiles") or []),
+            "tiCount": len(weather_report.get("tiFiles") or []),
+            "tisdCount": len(weather_report.get("tisdFiles") or []),
+            "outputDir": weather_report.get("outputDir") or "",
+            "warnings": weather_report.get("warnings") or [],
+            "errors": weather_report.get("errors") or [],
+        }
+        _status(status_cb, job.STAGE_FETCHING_INPUT,
+                "平台气象解析完成：tim {} / TI {} / TISD {}".format(
+                    report["weather"]["timCount"],
+                    report["weather"]["tiCount"],
+                    report["weather"]["tisdCount"]))
+        if report["weather"]["errors"]:
+            raise job.JobFailure(
+                job.STAGE_FETCHING_INPUT, "平台气象数据解析失败",
+                "；".join(str(item) for item in
+                         report["weather"]["errors"][:8]))
 
     job.write_json_atomic(paths.logs / "platform_input_report.json", report)
     return report

@@ -90,13 +90,20 @@ def test_fetch_platform_inputs_downloads_categories_corrected_and_matrix(tmp_pat
     assert (raw / "平台文件" / "18_其他成果文件" / "curve2.xlsx").exists()
     assert (raw / "平台文件" / "订正测风数据" / "methodA" / "T1.tim").exists()
 
-    # T1/T2 两个湍流矩阵任务，输出被映射为 builder 可识别的 TI/TISD 名称
+    # T1/T2 两个湍流矩阵任务：原始任务文件原样保留，规范 TI/TISD 由
+    # 平台气象解析层统一生成到 平台解析/气象数据/<塔>/
     assert state.matrix_submit_bodies == [{"towerNo": "T1"},
                                           {"towerNo": "T2"}]
     t1_dir = raw / "平台文件" / "湍流矩阵" / "T1"
-    assert (t1_dir / "T1-TI.txt").read_bytes().startswith(b"25\r\n")
-    assert (t1_dir / "T1-TISD.txt").read_bytes().startswith(b"25\r\n")
-    assert (raw / "平台文件" / "湍流矩阵" / "T2" / "T2-TI.txt").exists()
+    assert (t1_dir / "intensity_matrix.txt").read_bytes().startswith(b"25")
+    assert (t1_dir / "relative_sd_matrix.txt").exists()
+    t1_parsed = raw / "平台解析" / "气象数据" / "T1"
+    assert (t1_parsed / "T1-TI.txt").read_bytes().startswith(b"25\r\n")
+    assert (t1_parsed / "T1-TISD.txt").read_bytes().startswith(b"25\r\n")
+    assert (raw / "平台解析" / "气象数据" / "T2" / "T2-TI.txt").exists()
+    assert report["weather"]["matched"] is True
+    assert report["weather"]["tiCount"] == 2
+    assert (paths.logs / "platform_weather_report.json").is_file()
 
     assert report["tasks"]["correctedSeries"]["status"] == "done"
     assert report["tasks"]["correctedSeries"]["towerNos"] == ["T1", "T2"]
@@ -349,10 +356,12 @@ def _zip_bytes(files):
 class _FakePlatformClient:
     """内存假客户端：直接产出平台文件字节，用于跑通真实输入标准化链。"""
 
-    def __init__(self, files, corrected_zip, matrix_files):
+    def __init__(self, files, corrected_zip, matrix_files,
+                 tower_nos=("CS1801", "CS1802")):
         self.files = files
         self.corrected_zip = corrected_zip
         self.matrix_files = matrix_files
+        self.tower_nos = list(tower_nos)
         self._matrix_tasks = {}
         self._matrix_seq = 0
 
@@ -397,7 +406,7 @@ class _FakePlatformClient:
 
     def get_corrected_series_task(self, project_id, version, task_id):
         return {"taskId": task_id, "status": "done", "progress": 100,
-                "towerNos": ["CS1801", "CS1802"]}
+                "towerNos": list(self.tower_nos)}
 
     def wait_task(self, poll, **kwargs):
         data = poll()
@@ -499,3 +508,72 @@ def test_platform_fetch_builds_real_03_wt_input_from_platform_files(tmp_path):
     raw_files = list((project / "00-原始输入").rglob("机位点.xlsx"))
     assert raw_files, "项目 00-原始输入 应保留平台下载的机位点.xlsx"
 
+
+
+def test_platform_fetch_parses_corrected_zip_and_builds_numeric_masts(tmp_path):
+    """平台真实气象结构：相关性法 4 列订正 tim + 长前缀矩阵 → 03-WT输入。"""
+    cft_xlsx = _xlsx_bytes([
+        ["测风塔编号", "经度", "纬度", "轮毂高度"],
+        ["010410", 118.751564, 39.174788, 160],
+        ["LD32459", 118.727875, 39.212039, 160],
+    ])
+    jwd_xlsx = _xlsx_bytes([
+        ["名称", "X", "Y", "高度"],
+        ["F1", 40392117.321, 4338650.957, 160],
+    ])
+    header = "time\tspeed_160m\tdirection_160m\tspeed_160m_corrected"
+    corrected_zip = _zip_bytes({
+        "相关性法/010410-20251201-20261201-完整年_订正后数据-相关性法-平风年.txt":
+            ("﻿" + header + "\r\n"
+             "2025/12/01 00:00:00\t8.100\t236.4\t8.027\r\n"
+             "2025/12/01 00:10:00\t9.000\t240.0\t9.111\r\n"
+             "2025/12/01 00:20:00\t\t176.1\t\r\n").encode("utf-8"),
+        "相关性法/LD32459-20251201-20261201-完整年_订正后数据-相关性法-平风年.txt":
+            ("﻿" + header + "\r\n"
+             "2025/12/01 00:00:00\t6.000\t100.0\t6.500\r\n").encode("utf-8"),
+        "比例法/010410-20251201-20261201-完整年_订正后数据-比例法-平风年.txt":
+            ("﻿" + header + "\r\n"
+             "2025/12/01 00:00:00\t1.000\t1.0\t999.999\r\n").encode("utf-8"),
+    })
+    fake = _FakePlatformClient(
+        files={
+            50: {"xx_dem.tif": b"TIFF-DEM"},
+            51: {"机位点.xlsx": jwd_xlsx},
+            18: {"机型功率曲线.xlsx": _power_curve_xlsx_bytes()},
+            55: {"测风塔坐标.xlsx": cft_xlsx},
+        },
+        corrected_zip=corrected_zip,
+        matrix_files={
+            "intensity_matrix.txt": b"25\r\n1 0.1 0.2\r\n",
+            "relative_sd_matrix.txt": b"25\r\n1 0.3 0.4\r\n",
+        },
+        tower_nos=["010410", "LD32459"],
+    )
+    spec = _platform_spec("PLAT-weather")
+    paths = _platform_paths(tmp_path, spec)
+    report = pj.fetch_platform_inputs(
+        paths, spec,
+        {"platform_task_timeout_min": 1,
+         "platform_task_poll_seconds": 0}, client=fake)
+    assert report["warnings"] == []
+    assert report["weather"]["matched"] is True
+    assert report["weather"]["towers"] == ["010410", "LD32459"]
+    assert report["weather"]["timCount"] == 2
+    assert report["weather"]["tiCount"] == 2
+    assert report["weather"]["tisdCount"] == 2
+    assert report["weather"]["errors"] == []
+
+    job.auto_preflight_input(paths, {"auto_mode": True,
+                                     "strict_input_root": True})
+    summary = job.prepare_project_input(paths, spec)
+    assert {mast["mastName"] for mast in summary["masts"]} == {
+        "010410", "LD32459"}
+
+    project = paths.project_root
+    mast_dir = project / "03-WT输入" / "测风数据" / "010410"
+    tim = mast_dir / "010410-20251201-20251202-160m-tim.txt"
+    assert tim.is_file()
+    assert "Speed 160 m [m/s]" in tim.read_text("gb18030")
+    assert (mast_dir / "010410-20251201-20251202-160m-TI.txt").is_file()
+    assert (mast_dir / "010410-20251201-20251202-160m-TISD.txt").is_file()
+    assert (mast_dir / "010410配置信息.xml").is_file()

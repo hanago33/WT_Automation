@@ -2058,6 +2058,26 @@ def run_job(spec: JobSpec, paths: JobPaths, config: dict,
             write_json_atomic(paths.logs / "input_extract.json", extraction)
 
         check_cancel()
+        if resume_from_project and is_platform:
+            project_raw = paths.project_root / "00-原始输入"
+            if project_raw.is_dir():
+                try:
+                    import wt_platform_weather as platform_weather
+                    weather_report = platform_weather.prepare_platform_weather(
+                        project_raw)
+                except Exception as exc:  # noqa: BLE001
+                    raise JobFailure(
+                        STAGE_FETCHING_INPUT, "解析平台气象数据失败",
+                        str(exc)) from exc
+                if isinstance(weather_report, dict) and weather_report.get("matched"):
+                    write_json_atomic(
+                        paths.logs / "platform_weather_report.json",
+                        weather_report)
+                    if weather_report.get("errors"):
+                        raise JobFailure(
+                            STAGE_FETCHING_INPUT, "平台气象数据解析失败",
+                            "；".join(str(item) for item in
+                                     weather_report["errors"][:8]))
         auto_preflight_input(paths, config,
                              use_project_raw=resume_from_project)
 

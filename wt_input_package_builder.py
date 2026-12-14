@@ -83,6 +83,28 @@ DEFAULT_STANDARD_DENSITY = 1.225
 _FIELD_SEP_RE = re.compile(r"[\s,，;；]+")
 _MAST_TOKEN_RE = re.compile(
     r"^(?=[A-Za-z0-9_-]*[A-Za-z])[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
+# 平台原始气象文件名前缀可能是纯数字测风塔编号（如 010410）或带 #（如 1#），
+# 不能要求必须含 ASCII 字母；仍排除日期（20251201）、小数/表头/纯高度值。
+_PLATFORM_MAST_TOKEN_RE = re.compile(r"^[A-Za-z0-9#][A-Za-z0-9#_-]{0,31}$")
+_DATE_LIKE_TOKEN_RE = re.compile(r"^(?:19|20)\d{6}$")
+
+
+def _is_mast_token(token):
+    """是否为合法测风塔编号 token（兼容平台纯数字/带 # 前缀）。"""
+    name = str(token or "").strip()
+    if not name:
+        return False
+    if _DATE_LIKE_TOKEN_RE.match(name):
+        return False
+    if re.fullmatch(r"\d+(?:\.\d+)?m?", name.lower()):
+        # 纯数字短值/高度（140、180m）不作为塔号；平台 4–12 位纯数字编号除外。
+        if not (name.isdigit() and 4 <= len(name) <= 12):
+            return False
+    if _MAST_TOKEN_RE.match(name):
+        return True
+    if not _PLATFORM_MAST_TOKEN_RE.match(name):
+        return False
+    return bool(re.search(r"[A-Za-z0-9]", name))
 _TIM_LAT_RE = re.compile(
     r"^\s*Latitude\s*=\s*([NS])\s*([+-]?\d+(?:\.\d+)?)", re.IGNORECASE)
 _TIM_LON_RE = re.compile(
@@ -200,7 +222,7 @@ def _fmt_num(value, digits=None):
 
 def _safe_name(text):
     cleaned = "".join(ch for ch in str(text or "")
-                      if ch.isalnum() or ch in ("-", "_", "（", "）", "(", ")"))
+                      if ch.isalnum() or ch in ("-", "_", "#", "（", "）", "(", ")"))
     return cleaned or "未命名"
 
 
@@ -489,7 +511,7 @@ def parse_coordinate_file(path):
         if len(parts) < 3:
             continue
         name = parts[0]
-        if not _MAST_TOKEN_RE.match(name):
+        if not _is_mast_token(name):
             continue
         try:
             x = float(parts[1])
@@ -659,7 +681,7 @@ def _read_coordinate_xlsx(path):
                 if isinstance(name_raw, float) and float(name_raw).is_integer():
                     name_raw = int(name_raw)
                 name = _cell_text(name_raw)
-                if not name or not _MAST_TOKEN_RE.match(name):
+                if not name or not _is_mast_token(name):
                     continue
                 height = None
                 if mapping["height"] >= 0 and mapping["height"] < len(row):
@@ -1245,7 +1267,7 @@ def _mast_name_candidates(path):
     """从一个 tim/TI/TISD 路径推断可能的塔名（父目录优先）。"""
     candidates = []
     parent = os.path.basename(os.path.dirname(path))
-    if parent and _MAST_TOKEN_RE.match(parent):
+    if parent and _is_mast_token(parent):
         candidates.append(parent)
     base = os.path.splitext(os.path.basename(path))[0]
     for token in re.split(r"[-_\s]+", base):
@@ -1254,11 +1276,11 @@ def _mast_name_candidates(path):
         low = token.lower()
         if low in ("tim", "ti", "tisd", "tis", "txt", "mast", "config"):
             continue
-        if _MAST_TOKEN_RE.match(token) and not re.fullmatch(r"\d+(?:\.\d+)?m?", low):
+        if _is_mast_token(token):
             candidates.append(token)
             break
     grand = os.path.basename(os.path.dirname(os.path.dirname(path)))
-    if grand and _MAST_TOKEN_RE.match(grand):
+    if grand and _is_mast_token(grand):
         candidates.append(grand)
     seen = set()
     unique = []

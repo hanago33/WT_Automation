@@ -231,6 +231,27 @@ def _basename_without_ext(path):
 # ASCII 字母——这样纯数字（坐标值/表头）和带小数点/括号的表头仍被剔除。
 _MAST_TOKEN_RE = re.compile(
     r"^(?=[A-Za-z0-9_-]*[A-Za-z])[A-Za-z0-9][A-Za-z0-9_-]{0,15}$")
+# 平台原始气象前缀可能是纯数字塔号（如 010410）或带 #（1#），生成的标准项目
+# 文件夹/CFT信息.txt 里会原样保留；仅用于识别这类明确编号，日期/短数字仍拒绝。
+_PLATFORM_MAST_TOKEN_RE = re.compile(r"^[A-Za-z0-9#][A-Za-z0-9#_-]{0,31}$")
+_DATE_LIKE_TOKEN_RE = re.compile(r"^(?:19|20)\d{6}$")
+
+
+def _is_mast_name(token):
+    """是否为测风塔编号（兼容平台纯数字/带 # 前缀）。"""
+    name = str(token or "").strip()
+    if not name:
+        return False
+    if _DATE_LIKE_TOKEN_RE.match(name):
+        return False
+    if re.fullmatch(r"\d+(?:\.\d+)?m?", name.lower()):
+        if not (name.isdigit() and 4 <= len(name) <= 12):
+            return False
+    if _MAST_TOKEN_RE.match(name):
+        return True
+    if not _PLATFORM_MAST_TOKEN_RE.match(name):
+        return False
+    return bool(re.search(r"[A-Za-z0-9]", name))
 # 坐标文件按前缀区分：CFT* = 测风塔坐标，JWD* = 机位点坐标（JWD 不属于测风塔对象编号）
 _MAST_COORD_KEYWORDS = ("cft", "测风塔", "mast")
 _TURBINE_COORD_KEYWORDS = ("jwd", "机位", "turbine")
@@ -286,7 +307,7 @@ def _parse_cft_info_file(info_path):
         if len(parts) < 2:
             continue
         mast = parts[0]
-        if not _MAST_TOKEN_RE.match(mast):
+        if not _is_mast_name(mast):
             continue
         # 7列：mast lon lat elev hub utmX utmY（后3列可缺）
         lon = parts[1] if len(parts) > 1 else ""
@@ -785,7 +806,7 @@ def _collect_name_tokens(txt_path):
         if not tokens_cells:
             continue
         token = tokens_cells[0]
-        if _MAST_TOKEN_RE.match(token):
+        if _is_mast_name(token):
             tokens.append(token)
     return tokens
 
@@ -807,13 +828,13 @@ def _collect_mast_ids(input_root, coord_txts, tim_files):
                     if os.path.isdir(os.path.join(full, sub)) and not sub.startswith("."):
                         # 只收"测风塔数据文件"对应的塔 id；目录名/容器名（如 测风塔数据 本身、
                         # TI/TISD 分目录）不满足编号规则的一律剔除，避免把目录名混进 mastIds
-                        if _MAST_TOKEN_RE.match(sub):
+                        if _is_mast_name(sub):
                             ids.add(sub)
     for path in tim_files:
         parent = os.path.basename(os.path.dirname(path))
         # 父目录须为「合理塔 id」，而非测风塔数据容器目录自身名或关键字子目录。
         # 文件直接挂在 <03-测风塔数据>/ 下时 parent 会把容器名当塔 id 混入。
-        if parent and _MAST_TOKEN_RE.match(parent):
+        if parent and _is_mast_name(parent):
             ids.add(parent)
     for path in coord_txts:
         # 只把「测风塔坐标文件」里的编号计入测风塔对象（CFT*）；JWD* 为机位点，不计入
@@ -1591,7 +1612,7 @@ def collect_points(work_dir):
             if not cells:
                 continue
             name = cells[0]
-            if not _MAST_TOKEN_RE.match(name):
+            if not _is_mast_name(name):
                 continue
             if (name, category) in seen:
                 continue
