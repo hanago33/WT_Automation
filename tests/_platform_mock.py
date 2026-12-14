@@ -172,7 +172,17 @@ def _make_handler(state: PlatformMockState):
                         ids.append(int(token))
                 categories = []
                 for fid in ids:
-                    files = list(state.files_by_category.get(fid, []))
+                    if fid in state.uploaded:
+                        info = state.uploaded[fid]
+                        files = [{
+                            "fileId": info.get("fileId") or "",
+                            "fileName": info.get("fileName") or "",
+                            "fileType": "",
+                            "size": len(info.get("content") or b""),
+                            "uploadTime": "2026-11-02 10:00:00",
+                        }]
+                    else:
+                        files = list(state.files_by_category.get(fid, []))
                     categories.append({
                         "filePathId": fid,
                         "filePathName": state.category_names.get(

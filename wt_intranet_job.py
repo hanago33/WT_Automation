@@ -72,6 +72,7 @@ STAGE_VALIDATING = "validating"
 STAGE_BUILDING_WORKBOOK = "building_workbook"
 STAGE_RUNNING_CHAIN = "running_chain"
 STAGE_PACKAGING = "packaging"
+STAGE_UPLOADING = "uploading"
 STAGE_COMPLETED = "completed"
 STAGE_FAILED = "failed"
 STAGE_CANCELED = "canceled"
@@ -282,6 +283,7 @@ class JobSpec:
     project_params: dict = field(default_factory=dict)
     runtime: dict = field(default_factory=dict)
     idempotency_key: str = ""
+    platform: dict = field(default_factory=dict)
     schema: str = JOB_SCHEMA
 
     def to_dict(self, include_input_url: bool = True) -> dict:
@@ -296,6 +298,8 @@ class JobSpec:
             "runtimeConfig": dict(self.runtime or {}),
             "idempotencyKey": self.idempotency_key,
         }
+        if self.platform:
+            payload["platform"] = dict(self.platform)
         if include_input_url:
             payload["inputUrl"] = self.input_url
         return payload
@@ -310,10 +314,76 @@ _ALLOWED_RUNTIME_KEYS = {
     "s4Surfer",
 }
 _ALLOWED_PROJECT_KEYS = {"name", "site", "case", "description"}
+_ALLOWED_PLATFORM_KEYS = {"projectId", "projectVersion", "projectName"}
+_PLATFORM_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_PLATFORM_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$")
+
+
+def normalize_platform_signal(payload: dict) -> dict:
+    """平台 4.1 流程完成信号 → 规范化的平台身份三元组。
+
+    兼容 projectId/projectVersion/projectName 的标准写法；projectVersion
+    允许数字或字符串，统一转成字符串供后续路径与版本化 Case 命名使用。
+    """
+    if not isinstance(payload, dict):
+        raise IntranetJobError("平台流程完成信号必须是 JSON 对象")
+    raw_pid = payload.get("projectId")
+    if raw_pid is None:
+        raw_pid = payload.get("projectid")
+    if raw_pid is None:
+        raw_pid = payload.get("project_id")
+    project_id = str(raw_pid if raw_pid is not None else "").strip()
+    if not project_id:
+        raise IntranetJobError("平台信号缺少 projectId")
+    if not _PLATFORM_ID_RE.match(project_id):
+        raise IntranetJobError(
+            "projectId 只允许字母/数字/点/下划线/连字符，长度 1–128：{!r}".format(
+                project_id))
+    raw_version = payload.get("projectVersion")
+    if raw_version is None:
+        raw_version = payload.get("projectversion")
+    if raw_version is None:
+        raw_version = payload.get("version")
+    version = str(raw_version if raw_version is not None else "").strip()
+    if not version:
+        raise IntranetJobError("平台信号缺少 projectVersion")
+    if not _PLATFORM_VERSION_RE.match(version):
+        raise IntranetJobError(
+            "projectVersion 只允许字母/数字/点/下划线/连字符，长度 1–40：{!r}".format(
+                version))
+    raw_name = payload.get("projectName")
+    if raw_name is None:
+        raw_name = payload.get("projectname")
+    if raw_name is None:
+        raw_name = payload.get("project_name")
+    project_name = str(raw_name if raw_name is not None else "").strip()
+    if not project_name:
+        raise IntranetJobError("平台信号缺少 projectName")
+    if len(project_name) > 120 or "\r" in project_name or "\n" in project_name:
+        raise IntranetJobError("projectName 不合法（最长 120 字符且不能含换行）")
+    return {
+        "projectId": project_id,
+        "projectVersion": version,
+        "projectName": project_name,
+    }
+
+
+def platform_task_id(project_id: str, project_version: Any) -> str:
+    """projectId + projectVersion → 确定性 taskId，重复信号天然落到同一作业。"""
+    digest = hashlib.sha256(
+        "{}\n{}".format(str(project_id or "").strip(),
+                        str(project_version or "").strip()).encode("utf-8")
+    ).hexdigest()[:16]
+    return "PLAT-{}".format(digest)
 
 
 def normalize_job_payload(payload: dict) -> JobSpec:
-    """平台 JSON → JobSpec；不合法直接抛 IntranetJobError。"""
+    """平台 JSON → JobSpec；不合法直接抛 IntranetJobError。
+
+    支持两类作业：
+        · inputUrl 输入 zip 作业（兼容简单联调/旧路线）；
+        · platform 平台作业（projectId/projectVersion 驱动平台 API 下载）。
+    """
     if not isinstance(payload, dict):
         raise IntranetJobError("作业体必须是 JSON 对象")
 
@@ -325,19 +395,45 @@ def normalize_job_payload(payload: dict) -> JobSpec:
         raise IntranetJobError(
             "taskId 只允许字母/数字/点/下划线/连字符，长度 1–80：{!r}".format(task_id))
 
+    raw_platform = raw.get("platform")
+    if raw_platform is None:
+        raw_platform = {}
+    if not isinstance(raw_platform, dict):
+        raise IntranetJobError("platform 必须是 JSON 对象")
+    _reject_secret_keys(raw_platform, "platform")
+    unknown_platform = sorted(set(raw_platform) - _ALLOWED_PLATFORM_KEYS)
+    if unknown_platform:
+        raise IntranetJobError(
+            "platform 含未知字段：{}".format("、".join(unknown_platform)))
+    platform: dict = {}
+    if raw_platform:
+        identity = normalize_platform_signal({
+            "projectId": raw_platform.get("projectId"),
+            "projectVersion": raw_platform.get("projectVersion"),
+            "projectName": raw_platform.get("projectName") or "platform",
+        })
+        platform = {
+            "projectId": identity["projectId"],
+            "projectVersion": identity["projectVersion"],
+        }
+        if raw_platform.get("projectName") not in (None, ""):
+            platform["projectName"] = identity["projectName"]
+
     input_url = str(
         raw.get("inputUrl") or raw.get("input_url") or raw.get("fileUrl") or ""
     ).strip()
-    if not input_url:
-        raise IntranetJobError("缺少 inputUrl（HTTP 签名 URL）")
-    parts = urllib.parse.urlsplit(input_url)
-    if parts.scheme.lower() not in ("http", "https", "file"):
+    if not input_url and not platform:
         raise IntranetJobError(
-            "inputUrl 只接受 http/https/file：{!r}".format(parts.scheme))
-    if parts.username or parts.password:
-        raise IntranetJobError("inputUrl 不允许内嵌用户名/口令")
-    if parts.scheme.lower() in ("http", "https") and not parts.hostname:
-        raise IntranetJobError("inputUrl 缺少主机名")
+            "缺少 inputUrl（HTTP 签名 URL）或 platform 平台作业标识")
+    if input_url:
+        parts = urllib.parse.urlsplit(input_url)
+        if parts.scheme.lower() not in ("http", "https", "file"):
+            raise IntranetJobError(
+                "inputUrl 只接受 http/https/file：{!r}".format(parts.scheme))
+        if parts.username or parts.password:
+            raise IntranetJobError("inputUrl 不允许内嵌用户名/口令")
+        if parts.scheme.lower() in ("http", "https") and not parts.hostname:
+            raise IntranetJobError("inputUrl 缺少主机名")
 
     input_sha = str(
         raw.get("inputSha256") or raw.get("input_sha256") or raw.get("sha256") or ""
@@ -395,6 +491,7 @@ def normalize_job_payload(payload: dict) -> JobSpec:
         project_params=dict(project_params),
         runtime=dict(runtime),
         idempotency_key=idempotency_key,
+        platform=platform,
     )
 
 
@@ -1888,7 +1985,9 @@ def run_job(spec: JobSpec, paths: JobPaths, config: dict,
             workbook_maker: Callable[[JobPaths, JobSpec, dict], Path] = build_workbook_for_job,
             chain_runner: Callable[..., dict] = run_chain_for_job,
             deliverable_collector: Callable[[str], list[dict]] = collect_deliverables,
-            packager: Callable[..., dict] = package_deliverables) -> dict:
+            packager: Callable[..., dict] = package_deliverables,
+            platform_fetcher: Optional[Callable[..., dict]] = None,
+            platform_uploader: Optional[Callable[..., dict]] = None) -> dict:
     """执行一次平台作业。任何失败都写 status，随后抛出异常。"""
     config = apply_runtime_config(config, spec.runtime)
     paths.ensure()
@@ -1907,7 +2006,11 @@ def run_job(spec: JobSpec, paths: JobPaths, config: dict,
         if cancel_event is not None and cancel_event.is_set():
             raise JobCanceled("作业已被取消")
 
+    def cancel_requested():
+        return bool(cancel_event is not None and cancel_event.is_set())
+
     resume_from_project = bool(config.get("resume_from_project"))
+    is_platform = bool(spec.platform)
     try:
         check_cancel()
         if resume_from_project:
@@ -1916,6 +2019,31 @@ def run_job(spec: JobSpec, paths: JobPaths, config: dict,
             for stale in (paths.chain_dir, paths.outbox):
                 if stale.exists():
                     shutil.rmtree(stale)
+        elif is_platform:
+            add_stage(STAGE_FETCHING_INPUT, "从内网平台下载项目输入文件")
+            fetch = platform_fetcher
+            if fetch is None:
+                import wt_platform_job as platform_job
+                fetch = platform_job.fetch_platform_inputs
+            input_report = fetch(
+                paths, spec, config, status_cb=add_stage,
+                cancel_check=cancel_requested)
+            # 先把平台原始输入落到项目工作区：若下一步缺材料 blocked，人工能直接
+            # 在 <项目>/00-原始输入 补齐后点「继续此任务」。
+            project_raw = paths.project_root / "00-原始输入"
+            if project_raw.exists():
+                shutil.rmtree(project_raw)
+            package_raw = paths.package_dir / "00-原始输入"
+            if package_raw.is_dir():
+                shutil.copytree(package_raw, project_raw)
+            write_json_atomic(paths.logs / "input_download.json", {
+                "source": "platform",
+                "projectId": str((spec.platform or {}).get("projectId") or ""),
+                "projectVersion": str(
+                    (spec.platform or {}).get("projectVersion") or ""),
+                "categories": (input_report or {}).get("categories") or [],
+                "warnings": (input_report or {}).get("warnings") or [],
+            })
         else:
             add_stage(STAGE_FETCHING_INPUT, "下载输入包")
             download = downloader(
@@ -1972,11 +2100,32 @@ def run_job(spec: JobSpec, paths: JobPaths, config: dict,
         run_id = str((report or {}).get("runId") or "")
         result = packager(paths, deliverables, run_id)
 
+        upload_report = None
+        if is_platform:
+            check_cancel()
+            add_stage(STAGE_UPLOADING,
+                      "上传平台 WT 文件（101-106）并解析/保存机型")
+            upload = platform_uploader
+            if upload is None:
+                import wt_platform_job as platform_job
+                upload = platform_job.upload_platform_outputs
+            upload_report = upload(
+                paths, spec, config, deliverables, status_cb=add_stage,
+                cancel_check=cancel_requested)
+
+        success_message = "交付包已生成，平台可以下载"
+        if is_platform:
+            models = ((upload_report or {}).get("analyze") or {}).get("models")
+            count = len(models) if isinstance(models, list) else \
+                int(((upload_report or {}).get("analyze") or {}).get("count")
+                    or 0)
+            success_message = "结果已上传平台并完成机型解析/保存（{} 个机型）".format(
+                count)
         update_status(
             paths,
             status=STATUS_SUCCESS,
             stage=STAGE_COMPLETED,
-            message="交付包已生成，平台可以下载",
+            message=success_message,
             resultReady=True,
             runId=run_id,
             artifacts=result.get("files") or [],
