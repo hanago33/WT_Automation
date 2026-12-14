@@ -48,6 +48,7 @@ import re
 import shutil
 import sys
 import tempfile
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -299,8 +300,15 @@ def scan_raw_input(root):
             if suffix in (".xlsx", ".xlsm", ".xls"):
                 if _looks_like_power_curve_xlsx(path):
                     inventory.power_curves.append(path)
-                else:
-                    inventory.ignored.append(path)
+                    continue
+                coord_kind = _coordinate_xlsx_kind(path, filename)
+                if coord_kind == "cft":
+                    inventory.cft_files.append(path)
+                    continue
+                if coord_kind == "jwd":
+                    inventory.jwd_files.append(path)
+                    continue
+                inventory.ignored.append(path)
                 continue
             if suffix in (".tif", ".tiff", ".asc"):
                 if _is_roughness_name(filename):
@@ -460,7 +468,17 @@ def resolve_project_target(path):
 # 坐标文件
 # ---------------------------------------------------------------------------
 def parse_coordinate_file(path):
-    """解析 ``名称 X Y [高度]`` 坐标文件；返回 CoordRow 列表（只保留合理 UTM）。"""
+    """解析坐标文件；返回 CoordRow 列表（只保留合理 UTM）。
+
+    兼容纯文本 ``名称 X Y [高度]``（平台 txt 原始输入）与 xlsx 坐标表
+    （平台 51 机位点.xlsx / 55 测风塔坐标.xlsx）。xlsx 支持 X/Y 投影坐标或
+    经度/纬度列（按 CGCS2000 3 度带反算成带号前缀的东坐标）。
+    """
+    suffix = os.path.splitext(str(path or "").lower())[1]
+    if suffix in (".xlsx", ".xlsm"):
+        return parse_coordinate_xlsx(path)
+    if suffix == ".xls":
+        return []
     text, _encoding = _read_text(path)
     rows = []
     for raw in text.splitlines():
@@ -488,6 +506,229 @@ def parse_coordinate_file(path):
                 height = None
         rows.append(CoordRow(name=name, x=x, y=y, height=height, source=path))
     return rows
+
+
+def _utm_from_lonlat(lon, lat):
+    """经纬度 → (带号前缀东坐标, 北坐标)，CGCS2000 3 度带高斯投影。
+
+    与 ``_approx_lonlat_from_utm`` 互逆（米级），供 xlsx 只给经纬度列的
+    平台坐标表使用；带号取 round(lon/3) 对应的 3 度带。
+    """
+    lon_value = float(lon)
+    lat_value = float(lat)
+    zone = int(round(lon_value / 3.0))
+    if zone < 1:
+        zone += 60
+    elif zone > 60:
+        zone -= 60
+    lon0 = math.radians(zone * 3.0)
+    lat_r = math.radians(lat_value)
+    lon_r = math.radians(lon_value)
+    a = 6378137.0
+    f = 1.0 / 298.257222101
+    e2 = 2.0 * f - f * f
+    ep2 = e2 / (1.0 - e2)
+    k0 = 1.0
+    sin_phi = math.sin(lat_r)
+    cos_phi = math.cos(lat_r)
+    tan_phi = math.tan(lat_r)
+    n1 = a / math.sqrt(1.0 - e2 * sin_phi ** 2)
+    t1 = tan_phi ** 2
+    c1 = ep2 * cos_phi ** 2
+    a_term = cos_phi * (lon_r - lon0)
+    m = a * (
+        (1.0 - e2 / 4.0 - 3.0 * e2 ** 2 / 64.0 - 5.0 * e2 ** 3 / 256.0)
+        * lat_r
+        - (3.0 * e2 / 8.0 + 3.0 * e2 ** 2 / 32.0 + 45.0 * e2 ** 3 / 1024.0)
+        * math.sin(2.0 * lat_r)
+        + (15.0 * e2 ** 2 / 256.0 + 45.0 * e2 ** 3 / 1024.0)
+        * math.sin(4.0 * lat_r)
+        - (35.0 * e2 ** 3 / 3072.0) * math.sin(6.0 * lat_r))
+    east = k0 * n1 * (
+        a_term
+        + (1.0 - t1 + c1) * a_term ** 3 / 6.0
+        + (5.0 - 18.0 * t1 + t1 ** 2 + 72.0 * c1 - 58.0 * ep2)
+        * a_term ** 5 / 120.0)
+    north = k0 * (
+        m + n1 * tan_phi * (
+            a_term ** 2 / 2.0
+            + (5.0 - t1 + 9.0 * c1 + 4.0 * c1 ** 2) * a_term ** 4 / 24.0
+            + (61.0 - 58.0 * t1 + t1 ** 2 + 600.0 * c1 - 330.0 * ep2)
+            * a_term ** 6 / 720.0))
+    return zone * 1_000_000.0 + 500000.0 + east, north
+
+
+def _coord_header_key(value):
+    text = unicodedata.normalize("NFKC", _cell_text(value)).lower()
+    return re.sub(r"[\s()（）\[\]【】:：/\\_\-]+", "", text)
+
+
+def _coord_header_index(row):
+    """识别一行是否为坐标表表头；返回列映射 dict 或 None。"""
+    keys = [_coord_header_key(value) for value in (row or [])]
+    mapping = {"name": -1, "x": -1, "y": -1, "lon": -1, "lat": -1,
+               "height": -1}
+    for index, key in enumerate(keys):
+        if not key:
+            continue
+        if mapping["name"] < 0 and (
+                key in ("名称", "名字", "编号", "塔号", "机位号", "机位编号",
+                        "测风塔", "测风塔名称", "测风塔编号", "机位名称",
+                        "机位点", "机位点名称", "name", "id", "label",
+                        "tower", "turbine", "塔名")
+                or "名称" in key or "编号" in key or key.endswith("name")):
+            mapping["name"] = index
+            continue
+        if mapping["x"] < 0 and (
+                key in ("x", "x坐标", "坐标x", "东坐标", "横坐标", "easting",
+                        "utmx", "gaussx")
+                or "东坐标" in key or "x坐标" in key):
+            mapping["x"] = index
+            continue
+        if mapping["y"] < 0 and (
+                key in ("y", "y坐标", "坐标y", "北坐标", "纵坐标", "northing",
+                        "utmy", "gaussy")
+                or "北坐标" in key or "y坐标" in key):
+            mapping["y"] = index
+            continue
+        if mapping["lon"] < 0 and (
+                key in ("经度", "lon", "lng", "longitude")
+                or "经度" in key):
+            mapping["lon"] = index
+            continue
+        if mapping["lat"] < 0 and (
+                key in ("纬度", "lat", "latitude") or "纬度" in key):
+            mapping["lat"] = index
+            continue
+        if mapping["height"] < 0 and not any(
+                token in key for token in ("海拔", "高程", "elev", "altitude",
+                                           "地面", "坐标")):
+            if (key in ("高度", "轮毂高度", "轮毂高", "塔高", "hubheight",
+                        "hub", "height", "高度m", "轮毂高度m")
+                    or "轮毂高度" in key or "轮毂高" in key):
+                mapping["height"] = index
+                continue
+    has_xy = mapping["x"] >= 0 and mapping["y"] >= 0
+    has_lonlat = mapping["lon"] >= 0 and mapping["lat"] >= 0
+    if not (has_xy or has_lonlat):
+        return None
+    if mapping["name"] < 0:
+        used = {value for value in mapping.values() if value >= 0}
+        for index in range(len(keys)):
+            if index not in used:
+                mapping["name"] = index
+                break
+    if mapping["name"] < 0:
+        return None
+    return mapping
+
+
+def _read_coordinate_xlsx(path):
+    """读取 xlsx 坐标表；返回 (CoordRow 列表, 表头文本)。"""
+    try:
+        import openpyxl
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError("需要 openpyxl 解析坐标 xlsx：{}".format(exc))
+    rows_out = []
+    header_texts = []
+    workbook = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    try:
+        for sheet in workbook.worksheets:
+            rows = []
+            for index, row in enumerate(sheet.iter_rows(values_only=True)):
+                if index >= 3000:
+                    break
+                rows.append(list(row or []))
+            header_index = -1
+            mapping = None
+            for index, row in enumerate(rows[:30]):
+                candidate = _coord_header_index(row)
+                if candidate:
+                    header_index = index
+                    mapping = candidate
+                    header_texts.append(
+                        " ".join(_cell_text(value) for value in row))
+                    break
+            if mapping is None:
+                continue
+            for row in rows[header_index + 1:]:
+                if not row:
+                    continue
+                name_raw = row[mapping["name"]] if mapping["name"] < len(row) \
+                    else None
+                if isinstance(name_raw, float) and name_raw.is_integer():
+                    name_raw = int(name_raw)
+                name = _cell_text(name_raw)
+                if not name or not _MAST_TOKEN_RE.match(name):
+                    continue
+                height = None
+                if mapping["height"] >= 0 and mapping["height"] < len(row):
+                    height = _to_float(row[mapping["height"]])
+                    if height is not None and height <= 0:
+                        height = None
+                x = y = None
+                if mapping["x"] >= 0 and mapping["y"] >= 0:
+                    if mapping["x"] < len(row):
+                        x = _to_float(row[mapping["x"]])
+                    if mapping["y"] < len(row):
+                        y = _to_float(row[mapping["y"]])
+                lon = lat = None
+                if mapping["lon"] >= 0 and mapping["lon"] < len(row):
+                    lon = _to_float(row[mapping["lon"]])
+                if mapping["lat"] >= 0 and mapping["lat"] < len(row):
+                    lat = _to_float(row[mapping["lat"]])
+                if (x is None or y is None) and lon is not None \
+                        and lat is not None:
+                    try:
+                        x, y = _utm_from_lonlat(lon, lat)
+                    except (TypeError, ValueError):
+                        x = y = None
+                if x is None or y is None:
+                    continue
+                # 经纬度 + X/Y 同时存在时，东坐标缺带号前缀则补带号。
+                if x < 1_000_000.0 and x >= 100000.0 and lon is not None:
+                    zone = int(round(float(lon) / 3.0))
+                    if zone < 1:
+                        zone += 60
+                    elif zone > 60:
+                        zone -= 60
+                    x = zone * 1_000_000.0 + x
+                if x < 100000.0 or y < 1000000.0:
+                    continue
+                rows_out.append(CoordRow(
+                    name=name, x=float(x), y=float(y), height=height,
+                    source=str(path)))
+    finally:
+        workbook.close()
+    return rows_out, " ".join(header_texts)
+
+
+def parse_coordinate_xlsx(path):
+    """解析平台 xlsx 坐标表（机位点.xlsx / 测风塔坐标.xlsx）。"""
+    rows, _headers = _read_coordinate_xlsx(path)
+    return rows
+
+
+def _coordinate_xlsx_kind(path, filename=""):
+    """xlsx 是否坐标表：返回 'cft' / 'jwd' / None；读不出表头则不误判。"""
+    try:
+        rows, header_text = _read_coordinate_xlsx(path)
+    except Exception:  # noqa: BLE001 —— 损坏/非 xlsx 一律忽略
+        return None
+    if not rows:
+        return None
+    low = str(filename or os.path.basename(str(path or ""))).lower()
+    if _is_cft_info_name(low):
+        return None
+    if _is_jwd_name(low):
+        return "jwd"
+    if _is_cft_name(low):
+        return "cft"
+    if "机位" in header_text or "turbine" in header_text.lower():
+        return "jwd"
+    if "测风塔" in header_text or "mast" in header_text.lower():
+        return "cft"
+    return None
 
 
 def zone_from_easting(x):
