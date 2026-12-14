@@ -60,6 +60,12 @@ class AutoModeConfig:
     send_poll_seconds: float = 20.0
     send_priority: str = DEFAULT_PRIORITY
     s4_surfer: bool = False
+    # 工程名口径：<projectName>-v<projectversion>；没有版本时退回 projectName。
+    # 平台若在信号里显式给 mupProjectName/caseName，则以显式值为准。
+    case_name_template: str = "{project}-v{version}"
+    # 自动模式粗糙度：索引固定 ESA2020.txt，只选 3° 的 ESA WorldCover 分幅。
+    roughness_index: str = "ESA2020.txt"
+    roughness_tile_span_degrees: float = 3.0
 
     @classmethod
     def load(cls, path: str | os.PathLike = DEFAULT_CONFIG_PATH) -> "AutoModeConfig":
@@ -136,6 +142,34 @@ def project_name_from_input_url(input_url: Any) -> str:
     return name
 
 
+def project_version_from_payload(payload: dict) -> str:
+    """平台开始信号里的版本号；兼容 projectVersion/projectversion/version。"""
+    source = payload if isinstance(payload, dict) else {}
+    for key in ("projectVersion", "projectversion", "version"):
+        value = str(source.get(key) or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def case_name_for(project: str, version: str, template: str = "") -> str:
+    """MUP 工程/站点/综合名：默认 <projectName>-v<projectversion>。
+
+    新 projectversion 必须能建出第二个 Case，因此不能与旧版本同名；
+    版本为空时保持 projectName，兼容旧的“zip 文件名即工程名”作业。
+    """
+    base = str(project or "").strip()
+    ver = str(version or "").strip()
+    if not ver:
+        return job._safe_name(base, "", 80)
+    pattern = str(template or "{project}-v{version}")
+    try:
+        text = pattern.format(project=base, version=ver)
+    except (KeyError, ValueError):
+        text = "{}-v{}".format(base, ver)
+    return job._safe_name(text, "", 80)
+
+
 def _local_ip() -> str:
     try:
         probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -192,11 +226,18 @@ class AutoJobManager(intranet_server.JobManager):
             else project_name_from_input_url(input_url)
         if not project:
             raise job.JobRejected("工程名不能为空")
-        raw["projectName"] = project
+        version = project_version_from_payload(raw)
+        explicit_case = job._safe_name(
+            str(raw.get("mupProjectName") or raw.get("caseName") or ""), "", 80)
+        case_name = explicit_case or case_name_for(
+            project, version, str(self.config.get("case_name_template") or ""))
+        if not case_name:
+            raise job.JobRejected("工程名不能为空")
+        raw["projectName"] = case_name
         if not str(raw.get("siteName") or "").strip():
-            raw["siteName"] = project
+            raw["siteName"] = case_name
         if not str(raw.get("synthesisName") or "").strip():
-            raw["synthesisName"] = project
+            raw["synthesisName"] = case_name
 
         spec = job.normalize_job_payload(raw)
         with self._lock:
@@ -284,6 +325,9 @@ class AutoModeController:
                 "strict_input_root": True,
                 "two_phase_dry_run": bool(cfg.dry_run_first),
                 "workspace_root": str(workspace),
+                "case_name_template": cfg.case_name_template,
+                "auto_roughness_index": cfg.roughness_index,
+                "auto_roughness_tile_span": float(cfg.roughness_tile_span_degrees),
             }
             manager = None
             try:
@@ -343,6 +387,13 @@ class AutoModeController:
                 except Exception:  # noqa: BLE001
                     pass
             self._started_at = ""
+
+    def resume(self, task_id: str) -> dict:
+        """人工补齐 00-原始输入 后，从 blocked 原任务继续。"""
+        with self._lock:
+            if not self.running or self._manager is None:
+                raise AutoModeError("自动模式未启动，无法继续任务")
+            return self._manager.resume(task_id)
 
     def _base_url(self) -> str:
         cfg = self.config

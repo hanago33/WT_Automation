@@ -827,22 +827,44 @@ def _find_project_params(package_root: Path, input_root: Path,
     return {}
 
 
-def prepare_project_input(paths: JobPaths, spec: JobSpec) -> dict:
-    """标准包直接落地；原始包走 wt_input_package_builder。返回解析摘要。"""
+def prepare_project_input(paths: JobPaths, spec: JobSpec,
+                          use_project_raw: bool = False) -> dict:
+    """标准包直接落地；原始包走 wt_input_package_builder。返回解析摘要。
+
+    ``use_project_raw`` = blocked 人工续跑：不重新解压 inbox，直接以项目工作区
+    已补齐的 ``00-原始输入`` 为源，重建 03-WT输入；04-WT输出与链路中间目录由
+    调用方在续跑前清理，避免旧交付物混入。
+    """
     package_root = paths.package_dir
-    input_root, kind = find_input_root(package_root)
     project_root = paths.project_root
-    if project_root.exists():
-        shutil.rmtree(project_root)
-    project_root.mkdir(parents=True, exist_ok=True)
+    if use_project_raw:
+        input_root = project_root / "00-原始输入"
+        if not input_root.is_dir():
+            raise JobBlocked(
+                "待补充材料：项目工作区的 00-原始输入 不存在",
+                "{}".format(input_root), code="INPUT_LAYOUT")
+        kind = "raw"
+        for name in ("03-WT输入", "04-WT输出"):
+            target = project_root / name
+            if target.exists():
+                shutil.rmtree(target)
+        project_root.mkdir(parents=True, exist_ok=True)
+    else:
+        input_root, kind = find_input_root(package_root)
+        if project_root.exists():
+            shutil.rmtree(project_root)
+        project_root.mkdir(parents=True, exist_ok=True)
 
     if kind == "standard":
         shutil.copytree(input_root, project_root / "03-WT输入", dirs_exist_ok=True)
     else:
         # 原始输入留存在项目工作区，平台下载/解压的内容可按项目追溯；
         # 标准包由 build_package 生成到同级 03-WT输入，04-WT输出随后创建。
-        raw_copy = project_root / "00-原始输入"
-        shutil.copytree(input_root, raw_copy, dirs_exist_ok=True)
+        if use_project_raw:
+            raw_copy = input_root
+        else:
+            raw_copy = project_root / "00-原始输入"
+            shutil.copytree(input_root, raw_copy, dirs_exist_ok=True)
         import wt_input_package_builder as builder
         report = builder.build_package(
             str(raw_copy), str(project_root), overwrite=True)
@@ -899,21 +921,31 @@ def prepare_project_input(paths: JobPaths, spec: JobSpec) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def auto_preflight_input(paths: JobPaths, config: dict) -> None:
+def auto_preflight_input(paths: JobPaths, config: dict,
+                         use_project_raw: bool = False) -> None:
     """自动模式输入合同：zip 根目录直接是 00-原始输入，且必填材料齐全。
 
     任何缺项都抛 ``JobBlocked``（不是 failed）：作业停在总控台等人工补材料，
-    不会拿默认值继续跑。
+    不会拿默认值继续跑。``use_project_raw`` 用于 blocked 续跑：此时材料已由
+    人工补到项目工作区的 00-原始输入，不再回看任务 inbox 里的原始解压包。
     """
     if not config.get("auto_mode") or not config.get("strict_input_root", True):
         return
     package_root = paths.package_dir
-    raw_root = package_root / "00-原始输入"
+    raw_root = ((paths.project_root if use_project_raw else package_root)
+                / "00-原始输入")
     if not raw_root.is_dir():
         try:
-            children = [path.name for path in package_root.iterdir() if path.is_dir()]
+            children = [path.name for path in package_root.iterdir()
+                        if path.is_dir()]
         except OSError:
             children = []
+        if use_project_raw:
+            raise JobBlocked(
+                "待补充材料：项目工作区的 00-原始输入 不存在",
+                "{}；请补齐材料后点总控台「继续此任务」".format(
+                    paths.project_root / "00-原始输入"),
+                code="INPUT_LAYOUT")
         raise JobBlocked(
             "待补充材料：输入 zip 的根目录必须直接包含 00-原始输入",
             "当前顶层目录：{}；不要多包一层项目文件夹".format(
@@ -946,6 +978,289 @@ def auto_preflight_input(paths: JobPaths, config: dict) -> None:
             code="INPUT_INCOMPLETE")
 
 
+_ESA_ROUGHNESS_TILE_RE = re.compile(
+    r"(?i)ESA_WorldCover_10m_2020_v100_([NS])(\d{1,2})([EW])(\d{1,3})_Map")
+_DEFAULT_ROUGHNESS_INDEX = "ESA2020.txt"
+_DEFAULT_ROUGHNESS_TILE_SPAN = 3.0
+
+
+def _coerce_epsg(value: Any) -> int:
+    try:
+        epsg = int(float(str(value or "0").strip()))
+    except (TypeError, ValueError):
+        return 0
+    # 32767 = user-defined，不能拿来做覆盖换算。
+    return epsg if 0 < epsg < 32767 else 0
+
+
+def _summary_epsg(summary: dict, paths: Optional[JobPaths] = None) -> int:
+    """计算域覆盖换算用的 EPSG：解析值优先，其次人工 targetEpsg。"""
+    epsg = _coerce_epsg((summary or {}).get("terrain_epsg"))
+    if epsg:
+        return epsg
+    if paths is not None:
+        try:
+            import wt_project_workdir_parser as parser
+            params = parser.load_project_params_from_work_dir(
+                str(paths.project_root)) or {}
+        except Exception:  # noqa: BLE001
+            params = {}
+        epsg = _coerce_epsg(params.get("targetEpsg"))
+    return epsg
+
+
+def _roughness_tile_bounds(name: str,
+                           span: float = _DEFAULT_ROUGHNESS_TILE_SPAN
+                           ) -> Optional[dict]:
+    """从 ESA WorldCover 3° 分幅文件名解析 WGS84 外包框。
+
+    形如 ``ESA_WorldCover_10m_2020_v100_N45E135_Map.tif``：
+    N45/E135 是分幅左下角，右上角为 N48/E138。
+    """
+    match = _ESA_ROUGHNESS_TILE_RE.search(str(name or ""))
+    if not match:
+        return None
+    ns, lat_text, ew, lon_text = match.groups()
+    try:
+        lat = float(lat_text)
+        lon = float(lon_text)
+    except (TypeError, ValueError):
+        return None
+    if ns.upper() == "S":
+        lat = -lat
+    if ew.upper() == "W":
+        lon = -lon
+    width = max(0.1, float(span))
+    bounds = {"west": lon, "south": lat,
+              "east": lon + width, "north": lat + width}
+    if not (-90.0 <= bounds["south"] < bounds["north"] <= 90.0):
+        return None
+    if not (-180.0 <= bounds["west"] < bounds["east"] <= 180.0):
+        return None
+    return bounds
+
+
+def _domain_bbox_for_auto(paths: JobPaths, summary: dict) -> dict:
+    """自动模式的计算域 WGS84 外包框；未知时 blocked（不能猜覆盖）。"""
+    import mup_environment_plan as mep
+    epsg = _summary_epsg(summary, paths)
+    if not epsg:
+        raise JobBlocked(
+            "无法判断地形/粗糙度覆盖：缺少可用 EPSG",
+            "请在地形 tif 写入投影、坐标文件带号或项目参数 targetEpsg 中给出",
+            code="COVERAGE_UNKNOWN")
+    domain = mep.domain_bbox(summary or {}, epsg)
+    target = domain.get("bbox_wgs84")
+    if not target:
+        raise JobBlocked(
+            "无法判断地形/粗糙度覆盖：计算域坐标不完整",
+            str(domain.get("note") or "缺少计算域中心/半径/外圆角点"),
+            code="COVERAGE_UNKNOWN")
+    return target
+
+
+def _check_local_terrain_coverage(paths: JobPaths, summary: dict,
+                                  config: dict) -> None:
+    """自动模式只接受项目本地 tif，且必须覆盖计算域外包框。"""
+    terrain = str((summary or {}).get("terrain_file") or "").strip()
+    if not terrain:
+        raise JobBlocked(
+            "缺少项目本地地形 tif",
+            "自动模式不接受资料库地形；请平台下载处理好的地形 tif 到 00-原始输入",
+            code="TERRAIN_MISSING")
+    target = _domain_bbox_for_auto(paths, summary)
+    import mup_environment_plan as mep
+    bounds = mep.local_raster_bounds(terrain, epsg_default=_summary_epsg(summary, paths))
+    if not bounds:
+        raise JobBlocked(
+            "地形 tif 无法解析覆盖范围",
+            "{}；请确认是带投影的 GeoTIFF".format(os.path.basename(terrain)),
+            code="TERRAIN_COVERAGE")
+    state = mep.coverage_state(target, [bounds])
+    if state.get("state") != "covers":
+        ratio = state.get("ratio")
+        detail = ("覆盖率 {:.1f}%".format(float(ratio or 0) * 100.0)
+                  if ratio is not None else "覆盖未知")
+        raise JobBlocked(
+            "地形 tif 未覆盖完整计算域",
+            "{}；{}；请补给覆盖计算域的外包框".format(
+                os.path.basename(terrain), detail),
+            code="TERRAIN_COVERAGE")
+
+
+def _coverage_grid_points(target: dict, grid: int = 32) -> list[tuple]:
+    west, east = float(target["west"]), float(target["east"])
+    south, north = float(target["south"]), float(target["north"])
+    count = max(2, int(grid))
+    return [(
+        west + (east - west) * ix / (count - 1),
+        south + (north - south) * iy / (count - 1),
+    ) for ix in range(count) for iy in range(count)]
+
+
+def _select_tiles_until_covered(candidates: list[dict],
+                                target: dict) -> list[dict]:
+    """粗糙度分幅贪心选择：没有 MIN_GAIN 门槛，直到覆盖全部采样点。
+
+    3° 分幅在边界上可能只贡献很小的一块；``mup_environment_plan.recommend_layers``
+    为避免塞满列表会忽略 <0.5% 的新增覆盖，这里不能用那个门槛。
+    """
+    import mup_environment_plan as mep
+    points = _coverage_grid_points(target)
+    pool = [item for item in candidates if item.get("bounds_wgs84")]
+    chosen = []
+    covered: set[int] = set()
+    while pool and len(covered) < len(points):
+        best_index = -1
+        best_new: set[int] = set()
+        best_title = ""
+        for index, item in enumerate(pool):
+            hits = {
+                point_index for point_index, (lon, lat) in enumerate(points)
+                if mep.point_in_bounds(lon, lat, item["bounds_wgs84"])
+            }
+            new = hits - covered
+            title = str(item.get("title") or "").lower()
+            if (len(new) > len(best_new)
+                    or (len(new) == len(best_new) and new
+                        and (best_index < 0 or title < best_title))):
+                best_index, best_new, best_title = index, new, title
+        if best_index < 0 or not best_new:
+            break
+        chosen.append(pool.pop(best_index))
+        covered |= best_new
+    return chosen
+
+
+def _auto_select_roughness_layers(paths: JobPaths, summary: dict,
+                                  config: dict) -> list[dict]:
+    """自动模式粗糙度：固定索引 ESA2020.txt，扫描资料库选 3° 分幅直到全覆盖。
+
+    优先尊重 project.params.json 里显式给出的 roughnessLayers；否则扫
+    ``dbo.GeoData`` 的粗糙度条目，只收 ESA WorldCover 3° 分幅，按计算域外包框
+    贪心选最少的新增覆盖分幅。未登记（vault-only）分幅不能直接挂载，会被
+    明确列在 blocked 原因里，要求先登记进资料库。
+    """
+    import wt_project_workdir_parser as parser
+    params = parser.load_project_params_from_work_dir(
+        str(paths.project_root)) or {}
+    explicit = params.get("roughnessLayers")
+    if isinstance(explicit, list) and explicit:
+        params.setdefault(
+            "roughnessIndexFile",
+            str(config.get("auto_roughness_index") or _DEFAULT_ROUGHNESS_INDEX))
+        ok, message = parser.save_project_params_to_work_dir(
+            str(paths.project_root), params)
+        if not ok:
+            raise JobBlocked("粗糙度参数写入失败", str(message),
+                             code="PARAMS_WRITE_FAILED")
+        return explicit
+
+    db = str(config.get("db") or "").strip()
+    if not db:
+        raise JobBlocked(
+            "无法自动选择粗糙度分幅：未配置目标 MUP 库",
+            "自动模式设置里填写目标库后才能扫描资料库",
+            code="ROUGHNESS_LIBRARY")
+    target = _domain_bbox_for_auto(paths, summary)
+    span = float(config.get("auto_roughness_tile_span")
+                 or _DEFAULT_ROUGHNESS_TILE_SPAN)
+    try:
+        import mup_environment_library as mel
+        entries = mel.scan(
+            db, mel.NATURE_ROUGHNESS,
+            vault_root=str(config.get("vault_root") or "").strip() or None)
+    except Exception as exc:  # noqa: BLE001 —— 扫描失败按待人工处理
+        raise JobBlocked(
+            "无法扫描粗糙度资料库",
+            "{}；请检查目标库/vault 连接".format(exc),
+            code="ROUGHNESS_LIBRARY") from exc
+
+    import mup_environment_plan as mep
+    candidates = []
+    vault_only = []
+    for entry in entries or []:
+        bounds = _roughness_tile_bounds(
+            getattr(entry, "file_name", "") or getattr(entry, "title", ""),
+            span)
+        if not bounds:
+            continue
+        kind = str(getattr(entry, "kind", "") or "").lower()
+        if kind not in ("file", "ogc"):
+            if kind == "vault":
+                vault_only.append(entry)
+            continue
+        if getattr(entry, "bounds_wgs84", None):
+            bounds = dict(entry.bounds_wgs84)
+        candidates.append({
+            "selector": str(getattr(entry, "id", "") or ""),
+            "title": str(getattr(entry, "title", "") or ""),
+            "bounds_wgs84": bounds,
+            "entry": entry,
+        })
+    picked = _select_tiles_until_covered(candidates, target)
+    if not picked:
+        if vault_only:
+            names = "、".join(
+                str(getattr(entry, "title", "") or getattr(entry, "file_name", ""))
+                for entry in vault_only[:6])
+            raise JobBlocked(
+                "粗糙度分幅尚未登记进资料库",
+                "vault 中发现 {} 个 3° 分幅但不可直接挂载：{}；"
+                "请先登记为 GeoData 后再继续".format(len(vault_only), names),
+                code="ROUGHNESS_UNREGISTERED")
+        raise JobBlocked(
+            "没有覆盖计算域的 3° 粗糙度分幅",
+            "资料库中未找到与计算域相交的 ESA WorldCover 3° 分幅",
+            code="ROUGHNESS_COVERAGE")
+
+    selected_bounds = [item.get("bounds_wgs84") for item in picked]
+    state = mep.coverage_state(target, selected_bounds)
+    if state.get("state") != "covers":
+        ratio = state.get("ratio")
+        detail = ("覆盖率 {:.1f}%".format(float(ratio or 0) * 100.0)
+                  if ratio is not None else "覆盖未知")
+        raise JobBlocked(
+            "粗糙度分幅未覆盖完整计算域",
+            "已选 {} 个分幅，{}；请补充相邻 3° 分幅".format(len(picked), detail),
+            code="ROUGHNESS_COVERAGE")
+
+    layers = []
+    for item in picked:
+        entry = item["entry"]
+        layer = {
+            "kind": "library",
+            "selector": item["selector"],
+            "title": item["title"] or item["selector"],
+            "origin": "library",
+            "bounds_wgs84": item.get("bounds_wgs84"),
+        }
+        kind = str(getattr(entry, "kind", "") or "").lower()
+        if kind in ("file", "ogc"):
+            layer["file_kind"] = kind
+        layers.append(layer)
+    params["roughnessLayers"] = layers
+    params.setdefault(
+        "roughnessIndexFile",
+        str(config.get("auto_roughness_index") or _DEFAULT_ROUGHNESS_INDEX))
+    ok, message = parser.save_project_params_to_work_dir(
+        str(paths.project_root), params)
+    if not ok:
+        raise JobBlocked("粗糙度参数写入失败", str(message),
+                         code="PARAMS_WRITE_FAILED")
+    write_json_atomic(paths.logs / "roughness_selection.json", {
+        "index": params.get("roughnessIndexFile"),
+        "targetBboxWgs84": target,
+        "candidates": len(candidates),
+        "selected": [
+            {"selector": layer["selector"], "title": layer["title"],
+             "bounds_wgs84": layer.get("bounds_wgs84")}
+            for layer in layers],
+        "coverage": state,
+    })
+    return layers
+
+
 def _best_extreme_row(result: dict, method: str, gust: bool) -> Optional[dict]:
     key = "{}_ve50".format(method) if gust else "{}_v50".format(method)
     rows = [row for row in (result or {}).get("rows") or []
@@ -975,17 +1290,18 @@ def auto_preflight_project(paths: JobPaths, summary: dict, config: dict) -> dict
         problems.append("地形候选不唯一（{} 个），需人工选择".format(
             len(terrain_candidates)))
     elif not str(summary.get("terrain_file") or "").strip():
-        problems.append("缺少项目本地地形 DEM")
-    roughness_local = bool(summary.get("roughness_raster_files")
-                           or str(summary.get("roughness_file") or "").strip())
-    if not roughness_local:
-        problems.append("缺少项目本地粗糙度文件（库内挂载规则尚未启用）")
+        problems.append("缺少项目本地地形 tif")
     if not str(summary.get("turbine_curve") or "").strip():
         problems.append("缺少功率曲线 Excel")
     if problems:
         raise JobBlocked(
             "待人工确认：自动模式无法决定以下项目材料",
             "；".join(problems), code="NEEDS_REVIEW")
+
+    # 用户 2026-12-14 口径：地形只收本地 tif 且必须覆盖计算域；
+    # 粗糙度索引固定 ESA2020.txt，分幅自动从资料库选 3° 瓦片直到全覆盖。
+    _check_local_terrain_coverage(paths, summary, config)
+    _auto_select_roughness_layers(paths, summary, config)
 
     _fill_extreme_wind_defaults(paths, summary)
     return summary
@@ -998,7 +1314,11 @@ def _fill_extreme_wind_defaults(paths: JobPaths, summary: dict) -> None:
     method = str(params.get("synthesisExtremeWindMethod") or "five_times").strip()
     if method not in ("five_times", "one_year"):
         method = "five_times"
-    gust = str(params.get("synthesisExtremeWindType") or "0").strip() == "1"
+    # 用户 2026-12-14 口径：自动模式默认 V50 平均风，不要求 100 年风速。
+    # 若项目落盘的是阵风类型，清掉旧值并按 V50 重算，避免类型与数值不一致。
+    if str(params.get("synthesisExtremeWindType") or "0").strip() == "1":
+        params.pop("synthesisExtremeWindSpeed", None)
+    gust = False
     try:
         import wt_extreme_wind as extreme
         result = extreme.evaluate_project(summary.get("mast_data") or [])
@@ -1007,11 +1327,10 @@ def _fill_extreme_wind_defaults(paths: JobPaths, summary: dict) -> None:
     best = _best_extreme_row(result, method, gust)
     speed = str(params.get("synthesisExtremeWindSpeed") or "").strip()
     if best is not None:
-        key = "{}_ve50".format(method) if gust else "{}_v50".format(method)
+        key = "{}_v50".format(method)
         value = float(best.get(key))
         params["synthesisExtremeWindReference"] = str(best.get("mast") or "")
         params.setdefault("synthesisExtremeWindMethod", method)
-        params.setdefault("synthesisExtremeWindType", "1" if gust else "0")
         if not speed:
             params["synthesisExtremeWindSpeed"] = "{:.1f}".format(value)
             speed = params["synthesisExtremeWindSpeed"]
@@ -1024,6 +1343,7 @@ def _fill_extreme_wind_defaults(paths: JobPaths, summary: dict) -> None:
             code="EXTREME_WIND_MISSING")
     params["synthesisComputeExtremeWind"] = "1"
     params["synthesisExtremeWindMethod"] = method
+    params["synthesisExtremeWindType"] = "0"
     ok, message = parser.save_project_params_to_work_dir(
         str(paths.project_root), params)
     if not ok:
@@ -1587,26 +1907,39 @@ def run_job(spec: JobSpec, paths: JobPaths, config: dict,
         if cancel_event is not None and cancel_event.is_set():
             raise JobCanceled("作业已被取消")
 
+    resume_from_project = bool(config.get("resume_from_project"))
     try:
         check_cancel()
-        add_stage(STAGE_FETCHING_INPUT, "下载输入包")
-        download = downloader(
-            spec.input_url, paths.input_zip, spec.input_sha256)
-        write_json_atomic(paths.logs / "input_download.json", download)
+        if resume_from_project:
+            add_stage(STAGE_FETCHING_INPUT,
+                      "人工继续：使用项目 00-原始输入（不重新下载）")
+            for stale in (paths.chain_dir, paths.outbox):
+                if stale.exists():
+                    shutil.rmtree(stale)
+        else:
+            add_stage(STAGE_FETCHING_INPUT, "下载输入包")
+            download = downloader(
+                spec.input_url, paths.input_zip, spec.input_sha256)
+            write_json_atomic(paths.logs / "input_download.json", download)
+
+            check_cancel()
+            add_stage(STAGE_EXTRACTING, "解压输入包")
+            if paths.package_dir.exists():
+                shutil.rmtree(paths.package_dir)
+            extraction = extractor(paths.input_zip, paths.package_dir)
+            write_json_atomic(paths.logs / "input_extract.json", extraction)
 
         check_cancel()
-        add_stage(STAGE_EXTRACTING, "解压输入包")
-        if paths.package_dir.exists():
-            shutil.rmtree(paths.package_dir)
-        extraction = extractor(paths.input_zip, paths.package_dir)
-        write_json_atomic(paths.logs / "input_extract.json", extraction)
-
-        check_cancel()
-        auto_preflight_input(paths, config)
+        auto_preflight_input(paths, config,
+                             use_project_raw=resume_from_project)
 
         check_cancel()
         add_stage(STAGE_BUILDING_INPUT, "原始输入 → 03-WT输入")
-        summary = input_preparer(paths, spec)
+        if resume_from_project:
+            summary = prepare_project_input(
+                paths, spec, use_project_raw=True)
+        else:
+            summary = input_preparer(paths, spec)
         auto_preflight_project(paths, summary, config)
 
         check_cancel()

@@ -5,6 +5,8 @@ import zipfile
 
 import pytest
 
+import mup_environment_library as mel
+import mup_environment_plan as mep
 import wt_auto_mode as auto
 import wt_intranet_job as job
 
@@ -225,7 +227,7 @@ def test_auto_preflight_project_blocks_missing_turbines_and_terrain(tmp_path):
             {"auto_mode": True})
     assert "机位点坐标" in excinfo.value.detail
     assert "地形" in excinfo.value.detail
-    assert "粗糙度" in excinfo.value.detail
+    assert "功率曲线" in excinfo.value.detail
 
 
 def test_best_extreme_row_picks_max_value_and_mast():
@@ -251,3 +253,169 @@ def test_scan_raw_input_accepts_tim_ti_tis_extensions(tmp_path):
     assert len(inventory.tim_files) == 1
     assert len(inventory.ti_files) == 1
     assert len(inventory.tisd_files) == 1
+
+
+def test_case_name_includes_project_version(tmp_path):
+    manager = auto.AutoJobManager(
+        tmp_path / "_任务",
+        {"db": "MUPDB", "workspace_root": str(tmp_path / "workspace")},
+        runner=lambda *args: {},
+        project_probe=lambda db, name: "")
+    try:
+        manager.submit({
+            "taskId": "task-versioned",
+            "inputUrl": "https://platform.example/风电场A.zip",
+            "projectVersion": "V2",
+        })
+        paths = manager._paths(manager._jobs["task-versioned"]["spec"])
+        payload = json.loads(paths.job_json.read_text("utf-8"))
+        assert payload["projectName"] == "风电场A-vV2"
+        assert payload["siteName"] == "风电场A-vV2"
+        assert payload["synthesisName"] == "风电场A-vV2"
+    finally:
+        manager.close()
+
+
+def test_roughness_tile_bounds_from_esa_filename():
+    bounds = job._roughness_tile_bounds(
+        "ESA_WorldCover_10m_2020_v100_N45E135_Map.tif")
+    assert bounds == {"west": 135.0, "south": 45.0,
+                      "east": 138.0, "north": 48.0}
+    assert job._roughness_tile_bounds("other.tif") is None
+
+
+def test_auto_preflight_requires_terrain_cover_domain(tmp_path, monkeypatch):
+    paths = _paths(tmp_path, "task-cover", "项目D")
+    terrain = paths.project_root / "地形图" / "dem.tif"
+    terrain.parent.mkdir(parents=True)
+    terrain.write_bytes(b"fake")
+    summary = {"terrain_file": str(terrain), "terrain_epsg": "4531"}
+    target = {"west": 135.0, "south": 45.0, "east": 138.0, "north": 48.0}
+    monkeypatch.setattr(job, "_domain_bbox_for_auto", lambda *_: target)
+    monkeypatch.setattr(
+        mep, "local_raster_bounds",
+        lambda *args, **kwargs: {"west": 134.0, "south": 44.0,
+                                 "east": 139.0, "north": 49.0})
+    job._check_local_terrain_coverage(paths, summary, {})
+
+    monkeypatch.setattr(
+        mep, "local_raster_bounds",
+        lambda *args, **kwargs: {"west": 135.0, "south": 45.0,
+                                 "east": 136.0, "north": 46.0})
+    with pytest.raises(job.JobBlocked) as excinfo:
+        job._check_local_terrain_coverage(paths, summary, {})
+    assert excinfo.value.code == "TERRAIN_COVERAGE"
+
+
+class _LibraryTile:
+    def __init__(self, ident, name, kind="file"):
+        self.id = ident
+        self.title = name
+        self.file_name = name
+        self.kind = kind
+        self.bounds_wgs84 = None
+
+
+def test_auto_roughness_selects_3_degree_tile_and_sets_esa2020(tmp_path, monkeypatch):
+    paths = _paths(tmp_path, "task-rough", "项目E")
+    paths.project_root.mkdir(parents=True)
+    target = {"west": 135.5, "south": 45.5, "east": 137.5, "north": 47.5}
+    monkeypatch.setattr(job, "_domain_bbox_for_auto", lambda *_: target)
+    entries = [
+        _LibraryTile("g1", "ESA_WorldCover_10m_2020_v100_N45E135_Map.tif"),
+        _LibraryTile("g2", "ESA_WorldCover_10m_2020_v100_N48E138_Map.tif"),
+    ]
+    monkeypatch.setattr(mel, "scan", lambda *args, **kwargs: entries)
+    layers = job._auto_select_roughness_layers(
+        paths, {"terrain_epsg": "4531"},
+        {"db": "MUPDB", "auto_roughness_index": "ESA2020.txt"})
+    assert [layer["selector"] for layer in layers] == ["g1"]
+    params = json.loads(
+        (paths.project_root / "project.params.json").read_text("utf-8"))
+    assert params["roughnessIndexFile"] == "ESA2020.txt"
+    assert params["roughnessLayers"][0]["selector"] == "g1"
+
+
+def test_auto_roughness_selects_multiple_tiles_until_covered(tmp_path, monkeypatch):
+    paths = _paths(tmp_path, "task-rough-2", "项目E2")
+    paths.project_root.mkdir(parents=True)
+    target = {"west": 136.5, "south": 45.5, "east": 139.5, "north": 47.5}
+    monkeypatch.setattr(job, "_domain_bbox_for_auto", lambda *_: target)
+    entries = [
+        _LibraryTile("g1", "ESA_WorldCover_10m_2020_v100_N45E135_Map.tif"),
+        _LibraryTile("g2", "ESA_WorldCover_10m_2020_v100_N45E138_Map.tif"),
+    ]
+    monkeypatch.setattr(mel, "scan", lambda *args, **kwargs: entries)
+    layers = job._auto_select_roughness_layers(
+        paths, {"terrain_epsg": "4531"},
+        {"db": "MUPDB", "auto_roughness_index": "ESA2020.txt"})
+    assert {layer["selector"] for layer in layers} == {"g1", "g2"}
+
+
+def test_auto_roughness_blocks_unregistered_vault_tiles(tmp_path, monkeypatch):
+    paths = _paths(tmp_path, "task-vault", "项目F")
+    paths.project_root.mkdir(parents=True)
+    monkeypatch.setattr(job, "_domain_bbox_for_auto", lambda *_:
+                        {"west": 135.0, "south": 45.0,
+                         "east": 138.0, "north": 48.0})
+    entries = [_LibraryTile(
+        "v1", "ESA_WorldCover_10m_2020_v100_N45E135_Map.tif", kind="vault")]
+    monkeypatch.setattr(mel, "scan", lambda *args, **kwargs: entries)
+    with pytest.raises(job.JobBlocked) as excinfo:
+        job._auto_select_roughness_layers(
+            paths, {"terrain_epsg": "4531"},
+            {"db": "MUPDB"})
+    assert excinfo.value.code == "ROUGHNESS_UNREGISTERED"
+
+
+def test_resume_run_uses_project_raw_and_skips_download(tmp_path, monkeypatch):
+    project_name = "项目G"
+    spec = job.normalize_job_payload({
+        "taskId": "task-resume-raw",
+        "inputUrl": "https://platform.example/a.zip",
+        "projectName": project_name,
+    })
+    paths = job.job_paths(
+        tmp_path / "_任务", spec,
+        workspace_root=tmp_path / "workspace")
+    raw = paths.project_root / "00-原始输入"
+    raw.mkdir(parents=True)
+    (raw / "README.txt").write_text("fixed", encoding="utf-8")
+
+    built_from = []
+
+    def _fake_build(input_root, output_root, overwrite=False):
+        built_from.append(input_root)
+        (paths.project_root / "03-WT输入").mkdir(
+            parents=True, exist_ok=True)
+        return {"ok": True, "errors": [], "warnings": []}
+
+    monkeypatch.setattr(
+        "wt_input_package_builder.build_package", _fake_build)
+    monkeypatch.setattr(
+        "wt_project_workdir_parser.summarize_project_work_dir",
+        lambda *_args, **_kwargs: {"masts": [{"mastName": "M1"}],
+                                   "turbines": [{"name": "T1"}]})
+
+    def _no_download(*_args, **_kwargs):
+        raise AssertionError("resume 不应重新下载")
+
+    def _no_extract(*_args, **_kwargs):
+        raise AssertionError("resume 不应重新解压")
+
+    def _fake_workbook(paths_, spec_, config):
+        return paths_.chain_dir / "workbook.xlsx"
+
+    def _fake_chain(paths_, spec_, config, status_cb, cancel_event):
+        _six_deliverables(paths_.project_root / "04-WT输出")
+        return {"ok": True, "runId": "resume-run"}
+
+    status = job.run_job(
+        spec, paths, {"resume_from_project": True},
+        downloader=_no_download, extractor=_no_extract,
+        workbook_maker=_fake_workbook, chain_runner=_fake_chain)
+    assert status["status"] == job.STATUS_SUCCESS
+    assert built_from and built_from[0] == str(raw)
+    assert (raw / "README.txt").read_text("utf-8") == "fixed"
+    assert (paths.project_root / "03-WT输入").is_dir()
+    assert (paths.project_root / "04-WT输出").is_dir()
