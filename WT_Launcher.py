@@ -71,6 +71,7 @@ import wt_simple_options
 import wt_mast_config_xml
 import wt_ui_state
 import wt_build_info
+import wt_auto_mode
 import wt_wizard_panel
 from wt_flow_graph import FlowGraphWindow
 
@@ -4223,6 +4224,11 @@ class LauncherApp:
         self._simple_remote_total = 0
         # 市场项目工作文件夹（自动解析键入值，仅在选择后对 Simple 环节运行生效；未指定不影响现有流程）
         self.project_work_dir = str(launcher_state.get("projectWorkDir") or "").strip()
+        # 自动模式开关（配合平台 POST）；服务配置/密钥落在 gitignore 的
+        # logs/wt_auto_mode.json，launcher_state 只记开关状态。
+        self.auto_mode_enabled = bool(launcher_state.get("autoModeEnabled", False))
+        self._auto_mode_refresh_after_id = None
+        self._auto_mode_last_snapshot = {}
         self.project_params = launcher_state.get("projectParams") or {}
         if not isinstance(self.project_params, dict):
             self.project_params = {}
@@ -4400,6 +4406,7 @@ class LauncherApp:
             # 进主循环后再刷新，避免启动时同步解析项目/查库拖慢首屏
             self.root.after(150, self._wizard_refresh)
         self.root.after(120, self._poll_output_queue)
+        self.root.after(300, self._auto_mode_restore)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _build_ui(self):
@@ -11240,8 +11247,392 @@ class LauncherApp:
         except Exception as exc:  # noqa: BLE001 —— 检查不可用按失败处理
             return "配对检查不可用：{}".format(exc)
 
+    # ── 自动模式（平台 POST → 自动全链）────────────────────────────────
+    def _auto_mode_controller(self):
+        return wt_auto_mode.get_controller()
+
+    def _auto_mode_paint_toggle(self):
+        """刷新开关配色与状态行；控件可能尚未构建（首屏/其它模式）。"""
+        enabled = bool(getattr(self, "auto_mode_enabled", False))
+        if hasattr(self, "auto_mode_var"):
+            try:
+                self.auto_mode_var.set(enabled)
+            except Exception:  # noqa: BLE001
+                pass
+        theme = getattr(self, "theme", {}) or {}
+        for name, active in (("auto_manual_btn", not enabled),
+                             ("auto_auto_btn", enabled)):
+            btn = getattr(self, name, None)
+            if btn is None:
+                continue
+            try:
+                btn.config(
+                    bg=theme.get("primary") if active else theme.get("secondary"),
+                    fg="#ffffff" if active else theme.get("text"),
+                    activebackground=(theme.get("primary_hover") if active
+                                      else theme.get("secondary_active")),
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        self._auto_mode_update_status()
+
+    def _auto_mode_schedule_refresh(self):
+        pending = getattr(self, "_auto_mode_refresh_after_id", None)
+        if pending is not None:
+            try:
+                self.root.after_cancel(pending)
+            except Exception:  # noqa: BLE001
+                pass
+        self._auto_mode_refresh_after_id = None
+        if bool(getattr(self, "auto_mode_enabled", False)):
+            try:
+                self._auto_mode_refresh_after_id = self.root.after(
+                    2000, self._auto_mode_tick)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _auto_mode_tick(self):
+        self._auto_mode_refresh_after_id = None
+        self._auto_mode_update_status()
+
+    def _auto_mode_update_status(self, snapshot=None):
+        var = getattr(self, "auto_mode_status_var", None)
+        if var is None:
+            return
+        if not bool(getattr(self, "auto_mode_enabled", False)):
+            var.set("手动模式：使用下方向导构建。")
+            label = getattr(self, "auto_mode_status_label", None)
+            if label is not None:
+                try:
+                    label.config(fg=self.theme.get("muted"))
+                except Exception:  # noqa: BLE001
+                    pass
+            return
+        ctrl = self._auto_mode_controller()
+        snap = snapshot if snapshot is not None else ctrl.snapshot()
+        self._auto_mode_last_snapshot = snap or {}
+        if not snap.get("running"):
+            var.set("自动模式：服务未启动{}".format(
+                "（{}）".format(snap.get("lastError") or ctrl.last_error)
+                if (snap.get("lastError") or ctrl.last_error) else ""))
+            color = self.theme.get("danger")
+            state = "error"
+        else:
+            latest = snap.get("latest") or {}
+            if latest:
+                task = str(latest.get("taskId") or "")
+                state = str(latest.get("status") or "")
+                message = str(latest.get("message") or "").strip()
+                if state == "blocked":
+                    var.set("自动模式运行中 · 待人工：{} {}（{}）".format(
+                        task, message, snap.get("submitUrl") or ""))
+                    color = self.theme.get("warning")
+                elif state == "success":
+                    var.set("自动模式运行中 · 最新任务 {} 已完成".format(task))
+                    color = self.theme.get("success")
+                elif state in ("pending", "running"):
+                    var.set("自动模式运行中 · 最新任务 {} [{}] {}".format(
+                        task, state, message))
+                    color = self.theme.get("muted")
+                else:
+                    var.set("自动模式运行中 · 最新任务 {} [{}] {}".format(
+                        task, state, message))
+                    color = self.theme.get("danger")
+            else:
+                var.set("自动模式运行中 · 等待平台 POST：{}".format(
+                    snap.get("submitUrl") or ""))
+                color = self.theme.get("muted")
+                state = "idle"
+        label = getattr(self, "auto_mode_status_label", None)
+        if label is not None:
+            try:
+                label.config(fg=color)
+            except Exception:  # noqa: BLE001
+                pass
+        if state == "error":
+            self._append_log("自动模式状态：{}".format(var.get()), tag="warning")
+        self._auto_mode_schedule_refresh()
+
+    def _auto_mode_restore(self):
+        """启动时恢复上次的自动模式；失败则退回手动并记录原因。"""
+        if not bool(getattr(self, "auto_mode_enabled", False)):
+            self._auto_mode_paint_toggle()
+            return
+        ctrl = self._auto_mode_controller()
+        try:
+            if not ctrl.running:
+                ctrl.start(ctrl.config)
+        except Exception as exc:  # noqa: BLE001
+            self.auto_mode_enabled = False
+            ctrl.last_error = str(exc)
+            self._append_log("自动模式恢复失败，已退回手动：{}".format(exc),
+                             tag="error")
+            try:
+                self._save_launcher_state()
+            except Exception:  # noqa: BLE001
+                pass
+        self._auto_mode_paint_toggle()
+
+    def _auto_mode_switch(self, enabled):
+        enabled = bool(enabled)
+        if enabled == bool(getattr(self, "auto_mode_enabled", False)):
+            return
+        ctrl = self._auto_mode_controller()
+        if enabled:
+            cfg = ctrl.config
+            problems = cfg.validate()
+            if problems:
+                self._auto_mode_open_settings()
+                return
+            try:
+                ctrl.start(cfg)
+            except Exception as exc:  # noqa: BLE001
+                self._append_log("自动模式启动失败：{}".format(exc), tag="error")
+                self._auto_mode_open_settings(error=str(exc))
+                return
+            self.auto_mode_enabled = True
+            self._auto_mode_paint_toggle()
+        else:
+            if ctrl.running:
+                snap = ctrl.snapshot()
+                latest = snap.get("latest") or {}
+                if str(latest.get("status") or "") in ("pending", "running"):
+                    if not messagebox.askyesno(
+                            "关闭自动模式",
+                            "自动模式仍有任务在排队/运行。关闭会停止 HTTP 服务"
+                            "并取消当前任务，确定继续吗？"):
+                        self._auto_mode_paint_toggle()
+                        return
+            ctrl.stop()
+            self.auto_mode_enabled = False
+            self._auto_mode_paint_toggle()
+        try:
+            self._save_launcher_state()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _auto_mode_open_settings(self, error=""):
+        ctrl = self._auto_mode_controller()
+        cfg = ctrl.config
+        theme = self.theme
+        dlg = tk.Toplevel(self.root)
+        dlg.title("自动模式设置")
+        dlg.transient(self.root)
+        dlg.configure(bg=theme["bg"])
+        dlg.geometry("{}x{}".format(wt_dpi.scale(760), wt_dpi.scale(560)))
+        body = tk.Frame(dlg, bg=theme["bg"], padx=16, pady=14)
+        body.pack(fill=tk.BOTH, expand=True)
+
+        tk.Label(
+            body, text="自动模式：平台 POST 输入 zip URL → 自动全链构建",
+            bg=theme["bg"], fg=theme["text"],
+            font=("Microsoft YaHei UI", 14, "bold"), anchor="w").pack(fill=tk.X)
+        tk.Label(
+            body,
+            text="服务随开关启动；token / signing-secret / simple-key 只保存在本机 "
+                 "logs/wt_auto_mode.json（logs/ 已 gitignore）。",
+            bg=theme["bg"], fg=theme["muted"], font=("Microsoft YaHei UI", 9),
+            anchor="w", justify="left", wraplength=wt_dpi.scale(710),
+        ).pack(fill=tk.X, pady=(2, 8))
+        if error:
+            tk.Label(
+                body, text="启动失败：{}".format(error), bg=theme["bg"],
+                fg=theme.get("danger"), font=("Microsoft YaHei UI", 9, "bold"),
+                anchor="w", justify="left", wraplength=wt_dpi.scale(710),
+            ).pack(fill=tk.X, pady=(0, 6))
+
+        grid = tk.Frame(body, bg=theme["bg"])
+        grid.pack(fill=tk.BOTH, expand=True)
+        grid.columnconfigure(1, weight=1)
+        vars_ = {}
+        row = {"n": 0}
+
+        def _entry(key, label, value="", browse=False, hint=""):
+            tk.Label(grid, text=label, bg=theme["bg"], fg=theme["text"],
+                     font=("Microsoft YaHei UI", 9, "bold"), anchor="w",
+                     width=22).grid(row=row["n"], column=0, sticky="w",
+                                    pady=(4, 2))
+            var = tk.StringVar(value=str(value or ""))
+            vars_[key] = var
+            line = tk.Frame(grid, bg=theme["bg"])
+            line.grid(row=row["n"], column=1, sticky="ew", pady=(4, 2))
+            line.columnconfigure(0, weight=1)
+            tk.Entry(line, textvariable=var, font=("Microsoft YaHei UI", 9),
+                     relief=tk.FLAT, highlightthickness=1,
+                     highlightbackground=theme["border"]).grid(
+                         row=0, column=0, sticky="ew", ipady=3)
+            if browse:
+                def _browse_dir(v=var):
+                    chosen = self._simple_pick_directory(
+                        initial_dir=v.get(), title="选择 WT Automation 工作目录",
+                        require_project_dir=False, parent=dlg)
+                    if chosen:
+                        v.set(chosen)
+
+                tk.Button(
+                    line, text="浏览…", command=_browse_dir,
+                    bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
+                    padx=8, pady=2, cursor="hand2",
+                    font=("Microsoft YaHei UI", 8),
+                    activebackground=theme["secondary_active"],
+                ).grid(row=0, column=1, padx=(6, 0))
+            if hint:
+                tk.Label(grid, text=hint, bg=theme["bg"], fg=theme["muted"],
+                         font=("Microsoft YaHei UI", 8), anchor="w",
+                         justify="left", wraplength=wt_dpi.scale(520)).grid(
+                             row=row["n"] + 1, column=1, sticky="w",
+                             pady=(0, 3))
+                row["n"] += 1
+            row["n"] += 1
+
+        db_default = str(cfg.target_db or "").strip()
+        if not db_default:
+            db_var = getattr(self, "wizard_db_var", None)
+            if db_var is not None:
+                db_default = str(db_var.get() or "").strip()
+        vault_default = str(cfg.target_vault or "").strip()
+        if not vault_default:
+            vault_var = getattr(self, "wizard_vault_var", None)
+            if vault_var is not None:
+                vault_default = str(vault_var.get() or "").strip()
+        _entry("workspace", "WT Automation 工作目录",
+               cfg.workspace_root or wt_auto_mode.DEFAULT_WORKSPACE,
+               browse=True,
+               hint="<工作目录>/<项目名>/ 下保存 00-原始输入、03-WT输入、04-WT输出；任务状态在 _任务/。")
+        _entry("db", "目标 MUP 库", db_default,
+               hint="自动模式允许写主库；同名工程/站点会在提交时拒绝。")
+        _entry("vault", "目标 vault", vault_default,
+               hint="保持现有 ftp:// 内网地址或本地路径。")
+        _entry("host", "监听地址", cfg.host or "0.0.0.0")
+        _entry("port", "监听端口", cfg.port or 8770)
+        _entry("public_base_url", "平台可达基址（可选）",
+               cfg.public_base_url,
+               hint="如 http://<执行机IP>:8770；留空按本机内网 IP 推导。")
+        _entry("simple_key", "平台简单联调 key", cfg.simple_key,
+               hint="平台 POST /simple/jobs?key=...，结果固定链接也用它。")
+
+        opts = tk.Frame(body, bg=theme["bg"])
+        opts.pack(fill=tk.X, pady=(8, 4))
+        prod_var = tk.BooleanVar(value=bool(cfg.allow_production_write))
+        dry_var = tk.BooleanVar(value=bool(cfg.dry_run_first))
+        skip_var = tk.BooleanVar(value=bool(cfg.skip_mapping_wait))
+        for text, var in (
+                ("允许写入主库", prod_var),
+                ("先 dry-run 再正式写库", dry_var),
+                ("跳过等待综合4 Mapping", skip_var)):
+            tk.Checkbutton(
+                opts, text=text, variable=var, bg=theme["bg"],
+                fg=theme["text"], selectcolor=theme["bg"],
+                activebackground=theme["bg"], activeforeground=theme["text"],
+                font=("Microsoft YaHei UI", 9), cursor="hand2",
+            ).pack(side=tk.LEFT, padx=(0, 14))
+        timeout_row = tk.Frame(body, bg=theme["bg"])
+        timeout_row.pack(fill=tk.X, pady=(2, 6))
+        tk.Label(timeout_row, text="CFD/综合等待上限（小时）",
+                 bg=theme["bg"], fg=theme["text"],
+                 font=("Microsoft YaHei UI", 9, "bold")).pack(side=tk.LEFT)
+        timeout_var = tk.StringVar(
+            value="{:g}".format(float(cfg.send_timeout_min or 1440) / 60.0))
+        tk.Entry(timeout_row, textvariable=timeout_var, width=8,
+                 font=("Microsoft YaHei UI", 9), relief=tk.FLAT,
+                 highlightthickness=1,
+                 highlightbackground=theme["border"]).pack(
+                     side=tk.LEFT, padx=(6, 12), ipady=2)
+        priority_var = tk.StringVar(value=cfg.send_priority or "MEDIUM")
+        tk.Label(timeout_row, text="作业优先级", bg=theme["bg"],
+                 fg=theme["text"], font=("Microsoft YaHei UI", 9, "bold")).pack(
+                     side=tk.LEFT)
+        ttk.Combobox(
+            timeout_row, textvariable=priority_var, width=12, state="readonly",
+            values=("VERYLOW", "LOW", "MEDIUM", "HIGH", "CRITICAL"),
+            font=("Microsoft YaHei UI", 9)).pack(side=tk.LEFT, padx=(6, 0))
+
+        status_var = tk.StringVar(value="保存后将立即启动服务。")
+        tk.Label(body, textvariable=status_var, bg=theme["bg"],
+                 fg=theme["muted"], font=("Microsoft YaHei UI", 9),
+                 anchor="w", justify="left",
+                 wraplength=wt_dpi.scale(710)).pack(fill=tk.X, pady=(4, 0))
+        actions = tk.Frame(body, bg=theme["bg"])
+        actions.pack(fill=tk.X, pady=(10, 0))
+
+        def _save_and_start():
+            try:
+                new_cfg = wt_auto_mode.AutoModeConfig(**cfg.to_dict())
+                new_cfg.workspace_root = str(vars_["workspace"].get() or "").strip()
+                new_cfg.target_db = str(vars_["db"].get() or "").strip()
+                new_cfg.target_vault = str(vars_["vault"].get() or "").strip()
+                new_cfg.host = str(vars_["host"].get() or "").strip()
+                new_cfg.port = int(str(vars_["port"].get() or "8770").strip())
+                new_cfg.public_base_url = str(
+                    vars_["public_base_url"].get() or "").strip()
+                new_cfg.simple_key = str(vars_["simple_key"].get() or "").strip()
+                new_cfg.allow_production_write = bool(prod_var.get())
+                new_cfg.dry_run_first = bool(dry_var.get())
+                new_cfg.skip_mapping_wait = bool(skip_var.get())
+                new_cfg.send_timeout_min = max(
+                    1.0, float(str(timeout_var.get() or "24").strip()) * 60.0)
+                new_cfg.send_priority = str(priority_var.get() or "MEDIUM")
+                new_cfg.ensure_secrets()
+                problems = new_cfg.validate()
+                if problems:
+                    status_var.set("；".join(problems))
+                    return
+            except Exception as exc:  # noqa: BLE001
+                status_var.set("配置不合法：{}".format(exc))
+                return
+            try:
+                if ctrl.running:
+                    latest = ctrl.snapshot().get("latest") or {}
+                    if str(latest.get("status") or "") in ("pending", "running"):
+                        if not messagebox.askyesno(
+                                "重启自动模式",
+                                "自动模式仍有任务在排队/运行。保存并重启会停止"
+                                "HTTP 服务并取消当前任务，确定继续吗？"):
+                            status_var.set("已取消：未重启服务。")
+                            return
+                    ctrl.stop()
+                snap = ctrl.start(new_cfg)
+            except Exception as exc:  # noqa: BLE001
+                status_var.set("启动失败：{}".format(exc))
+                return
+            self.auto_mode_enabled = True
+            try:
+                self._save_launcher_state()
+            except Exception:  # noqa: BLE001
+                pass
+            self._auto_mode_paint_toggle()
+            status_var.set("已启动：{}".format(snap.get("submitUrl") or ""))
+            self._append_log("自动模式已启动：{}".format(
+                snap.get("submitUrl") or ""), tag="info")
+            dlg.destroy()
+
+        tk.Button(
+            actions, text="保存并启动", command=_save_and_start,
+            bg=theme["primary"], fg="#ffffff", relief=tk.FLAT,
+            padx=18, pady=6, cursor="hand2",
+            font=("Microsoft YaHei UI", 10, "bold"),
+            activebackground=theme["primary_hover"],
+        ).pack(side=tk.RIGHT)
+        tk.Button(
+            actions, text="取消", command=dlg.destroy,
+            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
+            padx=14, pady=6, cursor="hand2",
+            font=("Microsoft YaHei UI", 9),
+            activebackground=theme["secondary_active"],
+        ).pack(side=tk.RIGHT, padx=(0, 8))
+        try:
+            dlg.grab_set()
+        except Exception:  # noqa: BLE001
+            pass
+
     def _wizard_start(self):
         label = "项目构建"
+        if bool(getattr(self, "auto_mode_enabled", False)):
+            self._datalayer_dlg(
+                "showinfo", label,
+                "自动模式正在运行：平台任务会自动构建。\n"
+                "要使用手工向导，请先把标题旁的开关切回「手动」。")
+            return
         if getattr(self, "_wizard_running", False) or getattr(self, "_wizard_preparing", False):
             return
         self._wizard_cancel_s4_watch()
@@ -26779,6 +27170,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                 "historyServerUrls": getattr(self, "history_server_urls", []),
                 "simpleRemoteTaskUrl": getattr(self, "simple_remote_task_url", ""),
                 "uiMode": self.ui_mode_var.get() if hasattr(self, "ui_mode_var") else "wizard",
+                "autoModeEnabled": bool(getattr(self, "auto_mode_enabled", False)),
                 "uiModeV2": True,
                 "uiNotesVisible": bool(getattr(self, "_ui_notes_visible", False)),
                 "dryRunPassed": dict(getattr(self, "_dry_run_passed", None) or {}),
@@ -31001,6 +31393,18 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             self._save_launcher_state()
         except Exception:
             pass
+        if bool(getattr(self, "auto_mode_enabled", False)):
+            try:
+                ctrl = self._auto_mode_controller()
+                if ctrl.running:
+                    if not messagebox.askyesno(
+                            "退出总控台",
+                            "自动模式 HTTP 服务仍在运行。退出会停止服务并取消"
+                            "当前自动任务，确定继续吗？"):
+                        return
+                    ctrl.stop()
+            except Exception as exc:  # noqa: BLE001 —— 退出不因停止失败阻塞
+                self._append_log("停止自动模式失败：{}".format(exc), tag="warning")
         if self.process and self.process.poll() is None:
             should_close = messagebox.askyesno(
                 "退出总控台",

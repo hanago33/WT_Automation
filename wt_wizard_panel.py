@@ -332,10 +332,55 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
     top.pack(fill=tk.X, pady=(0, 10))
     left = tk.Frame(top, bg=theme["bg"])
     left.pack(side=tk.LEFT, fill=tk.X, expand=True)
+    title_row = tk.Frame(left, bg=theme["bg"])
+    title_row.pack(anchor="w")
     tk.Label(
-        left, text="🚀 项目构建", font=("Microsoft YaHei UI", 19, "bold"),
+        title_row, text="🚀 项目构建", font=("Microsoft YaHei UI", 19, "bold"),
         bg=theme["bg"], fg=theme["text"],
-    ).pack(anchor="w")
+    ).pack(side=tk.LEFT)
+    # 手动/自动开关：自动模式由平台 POST 触发，服务随开关启动/停止。
+    if not hasattr(app, "auto_mode_var"):
+        app.auto_mode_var = tk.BooleanVar(
+            value=bool(getattr(app, "auto_mode_enabled", False)))
+    _auto_toggle = tk.Frame(
+        title_row, bg=theme["bg"], padx=wt_dpi.scale(10), pady=0)
+    _auto_toggle.pack(side=tk.LEFT, padx=(wt_dpi.scale(12), 0))
+    app.auto_manual_btn = tk.Button(
+        _auto_toggle, text="手动",
+        command=lambda: app._auto_mode_switch(False),
+        bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
+        padx=wt_dpi.scale(12), pady=wt_dpi.scale(3), cursor="hand2",
+        font=("Microsoft YaHei UI", 9, "bold"),
+        activebackground=theme["secondary_active"],
+    )
+    app.auto_manual_btn.pack(side=tk.LEFT)
+    app.auto_auto_btn = tk.Button(
+        _auto_toggle, text="自动",
+        command=lambda: app._auto_mode_switch(True),
+        bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
+        padx=wt_dpi.scale(12), pady=wt_dpi.scale(3), cursor="hand2",
+        font=("Microsoft YaHei UI", 9, "bold"),
+        activebackground=theme["secondary_active"],
+    )
+    app.auto_auto_btn.pack(side=tk.LEFT, padx=(wt_dpi.scale(4), 0))
+    app.btn_auto_settings = tk.Button(
+        _auto_toggle, text="⚙ 自动设置",
+        command=app._auto_mode_open_settings,
+        bg=theme["card"], fg=theme["muted"], relief=tk.FLAT,
+        padx=wt_dpi.scale(8), pady=wt_dpi.scale(3), cursor="hand2",
+        font=("Microsoft YaHei UI", 8),
+        activebackground=theme["secondary_active"],
+    )
+    app.btn_auto_settings.pack(side=tk.LEFT, padx=(wt_dpi.scale(8), 0))
+    if not hasattr(app, "auto_mode_status_var"):
+        app.auto_mode_status_var = tk.StringVar(value="手动模式：使用下方向导构建。")
+    app.auto_mode_status_label = tk.Label(
+        left, textvariable=app.auto_mode_status_var, bg=theme["bg"],
+        fg=theme["muted"], font=("Microsoft YaHei UI", 9),
+        anchor="w", justify="left", wraplength=wt_dpi.scale(760),
+    )
+    app.auto_mode_status_label.pack(anchor="w", pady=(wt_dpi.scale(3), 0))
+    app._auto_mode_paint_toggle()
     right = tk.Frame(top, bg=theme["bg"])
     right.pack(side=tk.RIGHT)
     if not hasattr(app, "mup_profile_var"):
