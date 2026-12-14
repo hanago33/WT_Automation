@@ -516,12 +516,13 @@ class IntranetServer(ThreadingHTTPServer):
     def __init__(self, address, manager: JobManager, auth_token: str,
                  signing_secret: str, public_base_url: str = "",
                  log_path: str = DEFAULT_LOG, artifact_ttl: int = DEFAULT_ARTIFACT_TTL,
-                 simple_key: str = ""):
+                 simple_key: str = "", notify_token: str = ""):
         super().__init__(address, IntranetHandler)
         self.manager = manager
         self.auth_token = str(auth_token or "")
         self.signing_secret = str(signing_secret or "")
         self.simple_key = str(simple_key or "")
+        self.notify_token = str(notify_token or "")
         self.public_base_url = str(public_base_url or "").rstrip("/")
         self.log_path = str(log_path)
         self.artifact_ttl = max(60, int(artifact_ttl or DEFAULT_ARTIFACT_TTL))
@@ -686,6 +687,9 @@ class IntranetHandler(BaseHTTPRequestHandler):
         if parts == ["simple", "jobs"]:
             self._submit_simple()
             return
+        if parts == ["platform", "signal"]:
+            self._submit_platform_signal()
+            return
         if not self._require_auth():
             return
         if parts == ["api", "jobs"]:
@@ -738,6 +742,53 @@ class IntranetHandler(BaseHTTPRequestHandler):
         if status.get("idempotentReplay"):
             payload["idempotentReplay"] = True
         self._send_json(payload, status=202)
+
+    def _notify_token_ok(self) -> bool:
+        expected = str(getattr(self.server, "notify_token", "") or "")
+        if not expected:
+            return True
+        supplied = str(self.headers.get("X-Notify-Token") or "").strip()
+        return bool(supplied) and secrets.compare_digest(supplied, expected)
+
+    def _submit_platform_signal(self) -> None:
+        """4.1 流程完成信号：任意 2xx 即成功；重复 projectId+version 幂等 2xx。"""
+        if not self._notify_token_ok():
+            self._send_error(
+                401, "未授权：缺少或错误的 X-Notify-Token", "unauthorized")
+            return
+        payload, error = self._read_json_body()
+        if error:
+            self._send_error(400, error, "invalid_request")
+            return
+        submit_signal = getattr(
+            self.server.manager, "submit_platform_signal", None)
+        if not callable(submit_signal):
+            self._send_error(
+                500, "当前作业管理器不支持平台流程完成信号", "unsupported")
+            return
+        try:
+            status = submit_signal(payload)
+        except job.JobRejected as exc:
+            self._send_error(getattr(exc, "http_status", 409), str(exc),
+                             getattr(exc, "code", "conflict"))
+            return
+        except job.IntranetJobError as exc:
+            self._send_error(400, str(exc), "invalid_signal")
+            return
+        except Exception as exc:  # noqa: BLE001
+            self.server._log("接收平台流程完成信号异常：{}".format(exc))
+            self._send_error(500, "接收平台流程完成信号失败", "internal_error")
+            return
+        task_id = str(status.get("taskId") or "")
+        duplicate = bool(status.get("platformDuplicate"))
+        self._send_json({
+            "ok": True,
+            "accepted": True,
+            "duplicate": duplicate,
+            "taskId": task_id,
+            "status": status.get("status"),
+            "stage": status.get("stage"),
+        }, status=200 if duplicate else 202)
 
     def _send_task(self, task_id: str) -> None:
         status = self.server.manager.get_status(task_id)
@@ -1189,6 +1240,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                         default=os.environ.get("WT_INTRANET_SIMPLE_KEY", ""),
                         help="简单联调固定下载 key（默认取 WT_INTRANET_SIMPLE_KEY）；"
                              "留空则关闭 /simple 接口")
+    parser.add_argument("--notify-token",
+                        default=os.environ.get("WT_INTRANET_NOTIFY_TOKEN", ""),
+                        help="平台流程完成信号的 X-Notify-Token 校验值"
+                             "（默认取 WT_INTRANET_NOTIFY_TOKEN）；留空则不校验")
     parser.add_argument("--public-base-url", default="",
                         help="平台可达的服务基址，如 http://10.102.96.20:8770；"
                              "留空则按请求 Host 推导")
@@ -1211,7 +1266,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     server = IntranetServer(
         (args.host, args.port), manager, token, secret,
         public_base_url=args.public_base_url, log_path=args.log,
-        artifact_ttl=args.artifact_ttl, simple_key=args.simple_key)
+        artifact_ttl=args.artifact_ttl, simple_key=args.simple_key,
+        notify_token=args.notify_token)
     host, port = server.server_address[:2]
     print("[OK] WT 内网作业服务已启动：http://{}:{}".format(host, port))
     print("     作业根目录：{}".format(manager.work_root))
@@ -1220,11 +1276,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         config.get("send_cfd"), config.get("send_synthesis")))
     print("     控制面：Authorization: Bearer <token>")
     print("     下载面：签名 URL（artifact ttl {}s）".format(args.artifact_ttl))
+    base = str(args.public_base_url or "").rstrip("/")
+    if not base:
+        base = "http://<执行机IP>:{}".format(port)
+    print("     平台自动信号：POST {}/platform/signal（X-Notify-Token: {}）".format(
+        base, "已启用" if str(args.notify_token or "").strip() else "未配置校验"))
     simple_key = str(args.simple_key or "").strip()
     if simple_key:
-        base = str(args.public_base_url or "").rstrip("/")
-        if not base:
-            base = "http://<执行机IP>:{}".format(port)
         print("     简单联调：已启用")
         print("       固定结果链接：{}/simple/result.zip?key={}".format(
             base, urllib.parse.quote(simple_key, safe="")))

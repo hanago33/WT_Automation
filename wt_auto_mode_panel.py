@@ -39,8 +39,8 @@ def build_auto_mode_tab(app, parent, error=""):
     ).pack(fill=tk.X)
     tk.Label(
         frame,
-        text="服务随开关启动；token / signing-secret / simple-key 只保存在本机 "
-             "logs/wt_auto_mode.json（logs/ 已 gitignore）。",
+        text="服务随开关启动；token / signing-secret / simple-key / 平台 API Key "
+             "只保存在本机 logs/wt_auto_mode.json（logs/ 已 gitignore）。",
         bg=bg, fg=muted, font=("Microsoft YaHei UI", 9),
         anchor="w", justify="left", wraplength=wt_dpi.scale(880),
     ).pack(fill=tk.X, pady=(2, 6))
@@ -65,7 +65,8 @@ def build_auto_mode_tab(app, parent, error=""):
         body.pack(fill=tk.X)
         return body
 
-    def _entry(section, key, label, value="", browse=False, hint=""):
+    def _entry(section, key, label, value="", browse=False, hint="",
+               secret=False):
         row = tk.Frame(section, bg=bg)
         row.pack(fill=tk.X, pady=(2, 0))
         tk.Label(
@@ -77,7 +78,7 @@ def build_auto_mode_tab(app, parent, error=""):
         tk.Entry(
             row, textvariable=var, font=("Microsoft YaHei UI", 9),
             relief=tk.FLAT, highlightthickness=1, highlightbackground=border,
-            bg="#ffffff", fg=text,
+            bg="#ffffff", fg=text, show=("*" if secret else ""),
         ).pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=3)
         if browse:
             def _browse(v=var):
@@ -134,6 +135,19 @@ def build_auto_mode_tab(app, parent, error=""):
            hint="如 http://<执行机IP>:8770；留空按本机内网 IP 推导。")
     _entry(service, "simple_key", "平台简单联调 key", cfg.simple_key,
            hint="平台 POST /simple/jobs?key=...，结果固定链接也用它。")
+    _entry(
+        service, "platform_base_url", "平台 API 基址（BASE_URL）",
+        cfg.platform_base_url,
+        hint="平台开放接口基址，如 http://<平台地址>；实际调用 "
+             "{BASE_URL}/open/v1/...（文件清单/下载/上传/任务）。")
+    _entry(
+        service, "platform_api_key", "平台 X-API-Key", cfg.platform_api_key,
+        secret=True,
+        hint="平台开放接口鉴权密钥（请求头 X-API-Key）；只保存在本机配置。")
+    _entry(
+        service, "notify_token", "信号校验 X-Notify-Token（可选）",
+        cfg.notify_token, secret=True,
+        hint="平台 POST /platform/signal 携带；留空则不校验该请求头。")
 
     policy = _section("③ 执行策略")
     opts = tk.Frame(policy, bg=bg)
@@ -141,12 +155,24 @@ def build_auto_mode_tab(app, parent, error=""):
     prod_var = tk.BooleanVar(value=bool(cfg.allow_production_write))
     dry_var = tk.BooleanVar(value=bool(cfg.dry_run_first))
     skip_var = tk.BooleanVar(value=bool(cfg.skip_mapping_wait))
+    corrected_var = tk.BooleanVar(value=bool(cfg.platform_fetch_corrected))
+    matrix_var = tk.BooleanVar(value=bool(cfg.platform_fetch_matrix))
     for label, var in (
             ("允许写入主库", prod_var),
             ("先 dry-run 再正式写库", dry_var),
             ("跳过等待综合4 Mapping", skip_var)):
         tk.Checkbutton(
             opts, text=label, variable=var, bg=bg, fg=text,
+            selectcolor="#ffffff", activebackground=bg, activeforeground=text,
+            font=("Microsoft YaHei UI", 9), cursor="hand2",
+        ).pack(side=tk.LEFT, padx=(0, 14))
+    platform_opts = tk.Frame(policy, bg=bg)
+    platform_opts.pack(fill=tk.X, pady=(0, 2))
+    for label, var in (
+            ("自动提交平台订正测风数据任务", corrected_var),
+            ("自动提交平台湍流矩阵任务", matrix_var)):
+        tk.Checkbutton(
+            platform_opts, text=label, variable=var, bg=bg, fg=text,
             selectcolor="#ffffff", activebackground=bg, activeforeground=text,
             font=("Microsoft YaHei UI", 9), cursor="hand2",
         ).pack(side=tk.LEFT, padx=(0, 14))
@@ -204,9 +230,17 @@ def build_auto_mode_tab(app, parent, error=""):
             new_cfg.public_base_url = str(
                 vars_["public_base_url"].get() or "").strip()
             new_cfg.simple_key = str(vars_["simple_key"].get() or "").strip()
+            new_cfg.platform_base_url = str(
+                vars_["platform_base_url"].get() or "").strip()
+            new_cfg.platform_api_key = str(
+                vars_["platform_api_key"].get() or "").strip()
+            new_cfg.notify_token = str(
+                vars_["notify_token"].get() or "").strip()
             new_cfg.allow_production_write = bool(prod_var.get())
             new_cfg.dry_run_first = bool(dry_var.get())
             new_cfg.skip_mapping_wait = bool(skip_var.get())
+            new_cfg.platform_fetch_corrected = bool(corrected_var.get())
+            new_cfg.platform_fetch_matrix = bool(matrix_var.get())
             new_cfg.send_timeout_min = max(
                 1.0, float(str(timeout_var.get() or "24").strip()) * 60.0)
             new_cfg.send_priority = str(priority_var.get() or "MEDIUM")

@@ -175,6 +175,9 @@ class AutoModeProfileDialogTests(unittest.TestCase):
         self.assertIn("host", vars_)
         self.assertIn("port", vars_)
         self.assertIn("simple_key", vars_)
+        self.assertIn("platform_base_url", vars_)
+        self.assertIn("platform_api_key", vars_)
+        self.assertIn("notify_token", vars_)
         self.assertEqual(vars_["host"].get(), "0.0.0.0")
 
 

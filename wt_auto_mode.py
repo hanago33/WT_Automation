@@ -66,6 +66,15 @@ class AutoModeConfig:
     # 自动模式粗糙度：索引固定 ESA2020.txt，只选 3° 的 ESA WorldCover 分幅。
     roughness_index: str = "ESA2020.txt"
     roughness_tile_span_degrees: float = 3.0
+    # 内网风资源平台开放接口（平台自动化执行实现 v2.0）：
+    #   {platform_base_url}/open/v1 + X-API-Key；notify_token 校验 X-Notify-Token。
+    platform_base_url: str = ""
+    platform_api_key: str = ""
+    notify_token: str = ""
+    platform_fetch_corrected: bool = True
+    platform_fetch_matrix: bool = True
+    platform_task_timeout_min: float = 30.0
+    platform_task_poll_seconds: float = 2.0
 
     @classmethod
     def load(cls, path: str | os.PathLike = DEFAULT_CONFIG_PATH) -> "AutoModeConfig":
@@ -116,6 +125,28 @@ class AutoModeConfig:
             timeout = 0.0
         if timeout <= 0:
             problems.append("计算等待上限必须大于 0 分钟")
+        platform_base = str(self.platform_base_url or "").strip()
+        platform_key = str(self.platform_api_key or "").strip()
+        if platform_base and not platform_key:
+            problems.append("已填写平台 API 基址但缺少平台 X-API-Key")
+        if platform_key and not platform_base:
+            problems.append("已填写平台 X-API-Key 但缺少平台 API 基址")
+        if platform_base:
+            parsed = urllib.parse.urlsplit(platform_base)
+            if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+                problems.append("平台 API 基址必须是 http/https 地址")
+        try:
+            task_timeout = float(self.platform_task_timeout_min or 0)
+        except (TypeError, ValueError):
+            task_timeout = 0.0
+        if task_timeout <= 0:
+            problems.append("平台任务等待上限必须大于 0 分钟")
+        try:
+            poll_seconds = float(self.platform_task_poll_seconds or 0)
+        except (TypeError, ValueError):
+            poll_seconds = -1.0
+        if poll_seconds < 0:
+            problems.append("平台任务轮询间隔不能为负数")
         return problems
 
 
@@ -264,6 +295,54 @@ class AutoJobManager(intranet_server.JobManager):
                 raise job.JobRejected(duplicate)
             return super().submit(raw)
 
+    def _platform_existing(self, task_id: str) -> Optional[dict]:
+        status = self.get_status(task_id)
+        if status is not None:
+            return status
+        try:
+            incomplete = (self.work_root / task_id / "job.json").is_file()
+        except OSError:
+            incomplete = False
+        if incomplete:
+            return {"taskId": task_id, "status": job.STATUS_PENDING,
+                    "statusMissing": True}
+        return None
+
+    def submit_platform_signal(self, payload: dict) -> dict:
+        """接收平台 4.1 流程完成信号：按 projectId+projectVersion 幂等。
+
+        首次：生成确定性 taskId 并提交平台作业；重复：直接返回已有作业状态，
+        不重复下载、不重复执行（平台失败最多重试 4 次，均返回 2xx）。
+        """
+        identity = job.normalize_platform_signal(payload)
+        task_id = job.platform_task_id(
+            identity["projectId"], identity["projectVersion"])
+        with self._lock:
+            existing = self._platform_existing(task_id)
+            if existing is not None:
+                existing["platformDuplicate"] = True
+                self._log(
+                    "平台信号重复，直接返回已有作业：projectId={} "
+                    "projectVersion={} taskId={}".format(
+                        identity["projectId"],
+                        identity["projectVersion"], task_id))
+                return existing
+            job_payload = {
+                "taskId": task_id,
+                "platform": identity,
+                "projectName": identity["projectName"],
+                "projectVersion": identity["projectVersion"],
+                "idempotencyKey": "platform:{}:{}".format(
+                    identity["projectId"], identity["projectVersion"]),
+            }
+            status = self.submit(job_payload)
+            status["platformDuplicate"] = False
+            self._log("受理平台流程完成信号：projectId={} projectVersion={} "
+                      "projectName={} taskId={}".format(
+                          identity["projectId"], identity["projectVersion"],
+                          identity["projectName"], task_id))
+            return status
+
 
 class AutoModeController:
     """自动模式生命周期：启动/停止 HTTP 服务，给总控台提供状态快照。"""
@@ -328,6 +407,12 @@ class AutoModeController:
                 "case_name_template": cfg.case_name_template,
                 "auto_roughness_index": cfg.roughness_index,
                 "auto_roughness_tile_span": float(cfg.roughness_tile_span_degrees),
+                "platform_base_url": cfg.platform_base_url,
+                "platform_api_key": cfg.platform_api_key,
+                "platform_fetch_corrected": bool(cfg.platform_fetch_corrected),
+                "platform_fetch_matrix": bool(cfg.platform_fetch_matrix),
+                "platform_task_timeout_min": float(cfg.platform_task_timeout_min),
+                "platform_task_poll_seconds": float(cfg.platform_task_poll_seconds),
             }
             manager = None
             try:
@@ -338,7 +423,8 @@ class AutoModeController:
                     cfg.token, cfg.signing_secret,
                     public_base_url=cfg.public_base_url,
                     log_path=str(log_path),
-                    simple_key=cfg.simple_key)
+                    simple_key=cfg.simple_key,
+                    notify_token=cfg.notify_token)
             except Exception as exc:  # noqa: BLE001 —— 端口占用/配置错误统一收敛
                 if manager is not None:
                     try:
@@ -415,6 +501,10 @@ class AutoModeController:
             public_config["token"] = "***" if public_config.get("token") else ""
             public_config["signing_secret"] = (
                 "***" if public_config.get("signing_secret") else "")
+            public_config["platform_api_key"] = (
+                "***" if public_config.get("platform_api_key") else "")
+            public_config["notify_token"] = (
+                "***" if public_config.get("notify_token") else "")
             out = {
                 "running": self.running,
                 "startedAt": self._started_at,
@@ -424,6 +514,7 @@ class AutoModeController:
                 "fixedResultUrl": "{}/simple/result.zip?key={}".format(base, key),
                 "submitUrl": "{}/simple/jobs?key={}".format(base, key),
                 "apiSubmitUrl": "{}/api/jobs".format(base),
+                "platformSignalUrl": "{}/platform/signal".format(base),
             }
             if not self.running or self._manager is None:
                 out.update({"latest": None, "recent": [], "counts": {}})
