@@ -294,6 +294,136 @@ def wizard_adv_entry(app, parent, row, label, variable, browse=False):
             row=row, column=2, padx=(6, 0))
 
 
+class AutoModeSwitch(tk.Canvas):
+    """手动 / 自动滑动开关（圆角轨道 + 滑动滑块 + 平滑动画）。
+
+    点击或键盘空格/回车切换；状态由 LauncherApp._auto_mode_paint_toggle
+    通过 ``set_enabled`` 同步。保留 ``auto_mode_var`` 作为逻辑状态来源。
+    """
+
+    def __init__(self, parent, app, **kwargs):
+        self.app = app
+        self.theme = getattr(app, "theme", {}) or {}
+        self._enabled = bool(getattr(app, "auto_mode_enabled", False))
+        self._pos = 1.0 if self._enabled else 0.0
+        self._anim_id = None
+        self._width_px = wt_dpi.scale(132)
+        self._height_px = wt_dpi.scale(30)
+        bg = self.theme.get("bg", "#f8fafc")
+        super().__init__(
+            parent, width=self._width_px, height=self._height_px, bg=bg,
+            highlightthickness=0, bd=0, relief=tk.FLAT, cursor="hand2",
+            takefocus=1)
+        self.bind("<Button-1>", self._on_toggle)
+        self.bind("<space>", self._on_toggle)
+        self.bind("<Return>", self._on_toggle)
+        self.bind("<Destroy>", self._on_destroy, add="+")
+        self._redraw()
+
+    def enabled(self) -> bool:
+        return bool(self._enabled)
+
+    def _on_destroy(self, _event=None):
+        self._cancel_animation()
+
+    def _on_toggle(self, _event=None):
+        handler = getattr(self.app, "_auto_mode_switch", None)
+        if callable(handler):
+            handler(not bool(getattr(self.app, "auto_mode_enabled", False)))
+        return "break"
+
+    def _cancel_animation(self):
+        if self._anim_id is not None:
+            try:
+                self.after_cancel(self._anim_id)
+            except Exception:  # noqa: BLE001
+                pass
+            self._anim_id = None
+
+    def set_enabled(self, enabled, animate=True):
+        enabled = bool(enabled)
+        target = 1.0 if enabled else 0.0
+        if enabled == self._enabled and abs(self._pos - target) < 1e-3:
+            self._redraw()
+            return
+        self._enabled = enabled
+        self._cancel_animation()
+        if not animate or abs(self._pos - target) < 1e-3:
+            self._pos = target
+            self._redraw()
+            return
+        start = self._pos
+        steps = 8
+
+        def _step(index=1):
+            self._anim_id = None
+            progress = float(index) / float(steps)
+            eased = 1.0 - (1.0 - progress) ** 3
+            self._pos = start + (target - start) * eased
+            try:
+                self._redraw()
+            except tk.TclError:
+                return
+            if index < steps:
+                try:
+                    self._anim_id = self.after(16, lambda: _step(index + 1))
+                except tk.TclError:
+                    self._anim_id = None
+
+        try:
+            self._anim_id = self.after(16, _step)
+        except tk.TclError:
+            self._pos = target
+            self._redraw()
+
+    def _round_shape(self, x1, y1, x2, y2, color, tag):
+        radius = max(1.0, (y2 - y1) / 2.0)
+        self.create_oval(x1, y1, x1 + 2 * radius, y2, fill=color,
+                         outline=color, tags=tag)
+        self.create_oval(x2 - 2 * radius, y1, x2, y2, fill=color,
+                         outline=color, tags=tag)
+        self.create_rectangle(x1 + radius, y1, x2 - radius, y2, fill=color,
+                              outline=color, tags=tag)
+
+    def _redraw(self):
+        self.delete("all")
+        width = max(80, int(self._width_px))
+        height = max(22, int(self._height_px))
+        pad = wt_dpi.scale(3)
+        knob_width = wt_dpi.scale(58)
+        theme = self.theme
+        enabled = bool(self._enabled)
+        track_color = (theme.get("primary", "#2563eb") if enabled
+                       else theme.get("secondary_active", "#e2e8f0"))
+        knob_x = pad + max(0.0, (width - 2 * pad - knob_width) * self._pos)
+        knob_y1 = pad
+        knob_y2 = height - pad
+        self._round_shape(0, 0, width, height, track_color, "track")
+        edge = theme.get("border_dark", "#cbd5e1") if not enabled \
+            else theme.get("primary_hover", "#1d4ed8")
+        self._round_shape(knob_x, knob_y1, knob_x + knob_width, knob_y2,
+                          edge, "knob_edge")
+        self._round_shape(knob_x + 1, knob_y1 + 1,
+                          knob_x + knob_width - 1, knob_y2 - 1,
+                          "#ffffff", "knob")
+        center_y = height / 2.0
+        knob_mid = knob_x + knob_width / 2.0
+        knob_on_left = knob_mid < width / 2.0
+        if enabled:
+            inside_color = theme.get("primary", "#2563eb")
+            outside_color = "#dbeafe"
+        else:
+            inside_color = theme.get("text", "#0f172a")
+            outside_color = theme.get("text_secondary", "#334155")
+        font = ("Microsoft YaHei UI", 9, "bold")
+        self.create_text(
+            width / 4.0, center_y, text="手动",
+            fill=inside_color if knob_on_left else outside_color, font=font)
+        self.create_text(
+            width * 3.0 / 4.0, center_y, text="自动",
+            fill=outside_color if knob_on_left else inside_color, font=font)
+
+
 def build_wizard_panel(app, parent, progress_bar, wheel_router,
                        summary_unset, scrollregion_scheduler):
     """全链构建页：三步向导 + 进度行 + 人话结果。
@@ -338,58 +468,35 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
         title_row, text="🚀 项目构建", font=("Microsoft YaHei UI", 19, "bold"),
         bg=theme["bg"], fg=theme["text"],
     ).pack(side=tk.LEFT)
-    # 手动/自动开关：自动模式由平台 POST 触发，服务随开关启动/停止。
+    # 手动/自动滑动开关：自动模式由平台 POST 触发，服务随开关启动/停止。
     if not hasattr(app, "auto_mode_var"):
         app.auto_mode_var = tk.BooleanVar(
             value=bool(getattr(app, "auto_mode_enabled", False)))
     _auto_toggle = tk.Frame(
-        title_row, bg=theme["bg"], padx=wt_dpi.scale(10), pady=0)
-    _auto_toggle.pack(side=tk.LEFT, padx=(wt_dpi.scale(12), 0))
-    app.auto_manual_btn = tk.Button(
-        _auto_toggle, text="手动",
-        command=lambda: app._auto_mode_switch(False),
-        bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
-        padx=wt_dpi.scale(12), pady=wt_dpi.scale(3), cursor="hand2",
-        font=("Microsoft YaHei UI", 9, "bold"),
-        activebackground=theme["secondary_active"],
-    )
-    app.auto_manual_btn.pack(side=tk.LEFT)
-    app.auto_auto_btn = tk.Button(
-        _auto_toggle, text="自动",
-        command=lambda: app._auto_mode_switch(True),
-        bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
-        padx=wt_dpi.scale(12), pady=wt_dpi.scale(3), cursor="hand2",
-        font=("Microsoft YaHei UI", 9, "bold"),
-        activebackground=theme["secondary_active"],
-    )
-    app.auto_auto_btn.pack(side=tk.LEFT, padx=(wt_dpi.scale(4), 0))
-    app.btn_auto_settings = tk.Button(
-        _auto_toggle, text="⚙ 自动设置",
-        command=app._auto_mode_open_settings,
-        bg=theme["card"], fg=theme["muted"], relief=tk.FLAT,
-        padx=wt_dpi.scale(8), pady=wt_dpi.scale(3), cursor="hand2",
-        font=("Microsoft YaHei UI", 8),
-        activebackground=theme["secondary_active"],
-    )
-    app.btn_auto_settings.pack(side=tk.LEFT, padx=(wt_dpi.scale(8), 0))
-    app.btn_auto_resume = tk.Button(
-        _auto_toggle, text="↻ 继续此任务",
-        command=app._auto_mode_resume,
-        bg=theme["card"], fg=theme["muted"], relief=tk.FLAT,
-        padx=wt_dpi.scale(8), pady=wt_dpi.scale(3), cursor="hand2",
-        font=("Microsoft YaHei UI", 8),
-        activebackground=theme["secondary_active"],
-        state=tk.DISABLED,
-    )
-    app.btn_auto_resume.pack(side=tk.LEFT, padx=(wt_dpi.scale(6), 0))
+        title_row, bg=theme["bg"], padx=wt_dpi.scale(6), pady=0)
+    _auto_toggle.pack(side=tk.LEFT, padx=(wt_dpi.scale(14), 0))
+    app.auto_mode_switch = AutoModeSwitch(_auto_toggle, app)
+    app.auto_mode_switch.pack(side=tk.LEFT, pady=wt_dpi.scale(2))
     if not hasattr(app, "auto_mode_status_var"):
         app.auto_mode_status_var = tk.StringVar(value="手动模式：使用下方向导构建。")
+    app.auto_mode_status_row = tk.Frame(left, bg=theme["bg"])
+    app.auto_mode_status_row.pack(anchor="w", pady=(wt_dpi.scale(4), 0))
     app.auto_mode_status_label = tk.Label(
-        left, textvariable=app.auto_mode_status_var, bg=theme["bg"],
+        app.auto_mode_status_row, textvariable=app.auto_mode_status_var, bg=theme["bg"],
         fg=theme["muted"], font=("Microsoft YaHei UI", 9),
-        anchor="w", justify="left", wraplength=wt_dpi.scale(760),
+        anchor="w", justify="left", wraplength=wt_dpi.scale(700),
     )
-    app.auto_mode_status_label.pack(anchor="w", pady=(wt_dpi.scale(3), 0))
+    app.auto_mode_status_label.pack(side=tk.LEFT, anchor="w")
+    app.btn_auto_resume = tk.Button(
+        app.auto_mode_status_row, text="↻ 继续此任务",
+        command=app._auto_mode_resume,
+        bg=theme.get("warning", "#d97706"), fg="#ffffff", relief=tk.FLAT,
+        padx=wt_dpi.scale(10), pady=wt_dpi.scale(2), cursor="hand2",
+        font=("Microsoft YaHei UI", 8, "bold"),
+        activebackground=theme.get("warning_hover", "#b45309"),
+        activeforeground="#ffffff",
+    )
+    # 仅 blocked 时由 _auto_mode_update_status 显示，平时不占位。
     app._auto_mode_paint_toggle()
     right = tk.Frame(top, bg=theme["bg"])
     right.pack(side=tk.RIGHT)
@@ -407,6 +514,12 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
         activebackground=theme["secondary_active"],
     )
     app.btn_wizard_profile.pack(side=tk.RIGHT)
+
+    # 以下三步向导/进度/结果都放进独立容器，自动模式时整块遮罩锁定。
+    wizard_body = tk.Frame(outer, bg=theme["bg"])
+    wizard_body.pack(fill=tk.BOTH, expand=True)
+    outer = wizard_body
+    app._wizard_manual_frame = wizard_body
 
     # ── 1. 项目文件夹 ──
     app._wizard_step1_card, step1 = wizard_card(
@@ -1205,6 +1318,41 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
         (app._wizard_step3_card, "card_step3", "card_step3_border"),
     ):
         _tint_subtree(card_widget, theme.get(tint_key), theme.get(border_key), theme)
+
+    # 自动模式遮罩：覆盖整个向导手工区域，避免运行中误改参数。
+    mask = tk.Frame(wizard_body, bg=theme["bg"], takefocus=1)
+    mask_card = tk.Frame(
+        mask, bg=theme["card"], padx=wt_dpi.scale(36), pady=wt_dpi.scale(26),
+        highlightthickness=1,
+        highlightbackground=theme.get("border_dark", "#cbd5e1"),
+    )
+    mask_card.place(relx=0.5, y=wt_dpi.scale(110), anchor="n")
+    tk.Label(
+        mask_card, text="🔒",
+        font=("Segoe UI Emoji", 30), bg=theme["card"],
+        fg=theme.get("primary", "#2563eb"),
+    ).pack()
+    tk.Label(
+        mask_card, text="自动模式运行中",
+        font=("Microsoft YaHei UI", 15, "bold"),
+        bg=theme["card"], fg=theme.get("text", "#0f172a"),
+    ).pack(pady=(wt_dpi.scale(6), wt_dpi.scale(4)))
+    tk.Label(
+        mask_card,
+        text="项目构建向导已锁定，手动参数与运行选项暂时不可编辑。\n"
+             "平台任务会自动执行；如需调整参数，请把上方开关切回「手动」。",
+        font=("Microsoft YaHei UI", 9),
+        bg=theme["card"], fg=theme.get("muted", "#64748b"),
+        justify="center", wraplength=wt_dpi.scale(430),
+    ).pack()
+    app._wizard_auto_mask = mask
+    app._wizard_mask_takefocus = {}
+    apply_mask = getattr(app, "_wizard_apply_auto_mask", None)
+    if callable(apply_mask):
+        try:
+            apply_mask(bool(getattr(app, "auto_mode_enabled", False)))
+        except Exception:  # noqa: BLE001 —— 遮罩失败不阻断面板
+            pass
     sync_more = getattr(app, "_wizard_sync_more_menu_state", None)
     if callable(sync_more):
         try:

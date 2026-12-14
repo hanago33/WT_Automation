@@ -335,7 +335,9 @@ class MupProfileDialog(tk.Toplevel):
     """
 
     def __init__(self, parent, *, on_applied: Callable[[dict], None] | None = None,
-                 can_apply: Callable[[], bool] | None = None, theme: dict | None = None):
+                 can_apply: Callable[[], bool] | None = None, theme: dict | None = None,
+                 extra_tabs: list[tuple[str, Callable[[tk.Frame], None]]] | None = None,
+                 initial_tab: int = 0):
         if mp is None:
             raise RuntimeError("mup_profiles 模块不可用，无法打开连接配置。")
         super().__init__(parent)
@@ -343,6 +345,8 @@ class MupProfileDialog(tk.Toplevel):
         self.on_applied = on_applied
         self.can_apply = can_apply or (lambda: True)
         self.theme = theme or (getattr(wt_theme, "THEME", None) or {})
+        self.extra_tabs = list(extra_tabs or [])
+        self.initial_tab = int(initial_tab or 0)
         self.title("MUP 连接配置")
         self.transient(parent)
         self.resizable(True, True)
@@ -375,6 +379,11 @@ class MupProfileDialog(tk.Toplevel):
         pad = {"padx": 6, "pady": 3}
         outer = tk.Frame(self)
         outer.pack(fill=tk.BOTH, expand=True, padx=12, pady=10)
+        self.notebook = ttk.Notebook(outer)
+        self.notebook.pack(fill=tk.BOTH, expand=True)
+        self.profile_page = tk.Frame(self.notebook)
+        self.notebook.add(self.profile_page, text="  🔌 连接配置  ")
+        outer = self.profile_page
 
         header = tk.Frame(outer)
         header.pack(fill=tk.X, pady=(0, 8))
@@ -502,6 +511,24 @@ class MupProfileDialog(tk.Toplevel):
         tk.Label(outer, textvariable=self.status_var, anchor="w", justify=tk.LEFT,
                  fg="#334155", wraplength=1100,
                  font=("Microsoft YaHei UI", 9)).pack(fill=tk.X, pady=(6, 0))
+
+        for title, builder in self.extra_tabs:
+            page_bg = (self.theme or {}).get("bg", "#f8fafc")
+            page = tk.Frame(self.notebook, bg=page_bg)
+            self.notebook.add(page, text="  {}  ".format(title))
+            try:
+                builder(page)
+            except Exception as exc:  # noqa: BLE001 —— 单个页签失败不影响连接配置
+                tk.Label(
+                    page, text="加载失败：{}".format(exc), bg=page_bg,
+                    fg="#dc2626", justify=tk.LEFT, wraplength=900,
+                    font=("Microsoft YaHei UI", 9),
+                ).pack(fill=tk.X, padx=16, pady=16)
+        try:
+            last = max(0, self.notebook.index("end") - 1)
+            self.notebook.select(min(max(0, self.initial_tab), last))
+        except Exception:  # noqa: BLE001
+            pass
 
     def _entry(self, parent, label: str, key: str, row: int, col: int = 0, width: int = 24,
                state: str = "normal"):
@@ -775,7 +802,9 @@ class MupProfileDialog(tk.Toplevel):
 
 def open_dialog(parent, *, on_applied: Callable[[dict], None] | None = None,
                 can_apply: Callable[[], bool] | None = None,
-                theme: dict | None = None) -> MupProfileDialog | None:
+                theme: dict | None = None,
+                extra_tabs: list[tuple[str, Callable[[tk.Frame], None]]] | None = None,
+                initial_tab: int = 0) -> MupProfileDialog | None:
     """启动器/控制台共用入口。模块不可用时提示并返回 None。"""
     if mp is None:
         try:
@@ -783,7 +812,9 @@ def open_dialog(parent, *, on_applied: Callable[[dict], None] | None = None,
         except Exception:  # noqa: BLE001
             pass
         return None
-    return MupProfileDialog(parent, on_applied=on_applied, can_apply=can_apply, theme=theme)
+    return MupProfileDialog(
+        parent, on_applied=on_applied, can_apply=can_apply, theme=theme,
+        extra_tabs=extra_tabs, initial_tab=initial_tab)
 
 
 if __name__ == "__main__":  # 允许单独打开调试（正常入口在启动器工具条）
